@@ -73,6 +73,14 @@ def test_prefill_coalesce_range_is_enforced_at_validation() -> None:
         FactoryArgs(prefill_coalesce_wait_ms=0.0)
 
 
+def test_max_running_video_requests_range_is_enforced_at_validation() -> None:
+    """A negative video request limit passed validation and failed only when the stage built its thread pools."""
+    assert FactoryArgs(max_running_video_requests=0).max_running_video_requests == 0
+
+    with pytest.raises(ValueError, match="max_running_video_requests"):
+        FactoryArgs(max_running_video_requests=-1)
+
+
 def test_prefill_coalesce_requests_of_one_warns(caplog) -> None:
     with caplog.at_level("WARNING", logger="sglang_omni.config.schema"):
         FactoryArgs(prefill_coalesce_requests=1)

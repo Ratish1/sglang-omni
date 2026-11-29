@@ -265,6 +265,7 @@ class FactoryArgs(BaseModel):
     max_new_tokens: int | None = Field(default=None, gt=0)
     context_length: int | None = Field(default=None, gt=0)
     max_concurrency: int | None = Field(default=None, ge=1)
+    max_running_video_requests: int | None = Field(default=None, ge=0)
     max_batch_size: int | None = Field(default=None, ge=1)
     max_batch_wait_ms: float | None = Field(default=None, ge=0)
     enable_async_decode: bool | None = None
