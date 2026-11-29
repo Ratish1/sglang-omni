@@ -13,6 +13,7 @@ Any request that finishes generating before its first decode starts is affected:
 
 - The payload sets a stream's first-chunk width only while no codec frame has arrived. Once one has, the first chunk's metadata owns the width.
 - The engine writes the request's `initial_codec_chunk_frames` and the eligibility flag into that metadata from the same request parameters, so a stream that is not eligible keeps the width it had before.
+- The payload sets the width only when the request names one. A stream starts at the configured width, and re-resolving it from the payload clamped a configured `initial_chunk_frames` above `stream_stride` to the stride only when the payload landed first. Every shipped width is at or below the stride, where that write changed nothing.
 - The live-stream limit on the trim (`suppress_bootstrap_max_streams`, 24) is unchanged.
 
 ## Results
@@ -42,4 +43,5 @@ SeedTTS EN sends no language, so no request is eligible, and the payload branch 
 
 ## Tests
 
-- `test_qwen3_tts_bootstrap_suppression_keeps_the_extra_frame_when_the_payload_lands_before_the_first_decode` sends an eligible stream's first two codec frames through the chunk path, delivers stream done and then the payload, and runs the first decode from the queue. The first message must hold only the second frame's audio. On main it holds the silent frame.
+- `test_qwen3_tts_bootstrap_suppression_keeps_the_extra_frame_when_the_payload_lands_before_the_first_decode` builds five codec frames of an eligible stream with `initial_codec_chunk_frames: 4` through the engine's stream adapter, delivers them, then stream done and the payload, and runs the first decode from the queue. The first message must hold the four frames after the silent one. On main it holds three.
+- `test_qwen3_tts_configured_initial_chunk_is_message_order_independent` configures `initial_chunk_frames: 6` with `stream_stride: 4`. A stream whose payload lands first and one whose chunk lands first must both start at six frames. On main the payload-first stream starts at four.
