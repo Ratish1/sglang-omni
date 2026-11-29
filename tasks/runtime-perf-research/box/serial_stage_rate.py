@@ -10,6 +10,7 @@ process), and each request's output tensor hashes, so two trees' outputs can be 
 """
 
 import argparse
+import gc
 import inspect
 import json
 import os
@@ -57,6 +58,36 @@ def backlogs() -> dict[str, list[dict[str, object]]]:
         for sample in load_seedtts_samples(SEEDTTS, BACKLOG["speech"], split="en")
     ]
     return {"audio": audio, "image": image, "speech": speech}
+
+
+class GcClock:
+    """Garbage collection pauses since restart, per generation: their count and total ms."""
+
+    def __init__(self) -> None:
+        self.started_s: dict[int, float] = {}
+        self.count = [0, 0, 0]
+        self.total_s = [0.0, 0.0, 0.0]
+        gc.callbacks.append(self.on_gc)
+
+    def on_gc(self, phase: str, info: dict[str, int]) -> None:
+        generation = info["generation"]
+        if phase == "start":
+            self.started_s[generation] = time.perf_counter()
+        else:
+            self.count[generation] += 1
+            self.total_s[generation] += time.perf_counter() - self.started_s.pop(
+                generation, time.perf_counter()
+            )
+
+    def restart(self) -> None:
+        self.count = [0, 0, 0]
+        self.total_s = [0.0, 0.0, 0.0]
+
+    def totals(self) -> dict[str, list[float]]:
+        return {
+            "gc_count": list(self.count),
+            "gc_ms": [round(seconds * 1e3, 1) for seconds in self.total_s],
+        }
 
 
 def drain(
@@ -112,6 +143,11 @@ def main() -> None:
         default=None,
         help="processor copies the factory's preprocessor makes, in place of its own count (a tree with copies)",
     )
+    parser.add_argument(
+        "--freeze",
+        action="store_true",
+        help="collect and freeze the heap before the read pass, as a served stage is after its warmup",
+    )
     args = parser.parse_args()
     factory = qwen_stages.create_preprocessing_executor
     kwargs = {"max_seq_len": 32768}
@@ -133,18 +169,29 @@ def main() -> None:
     worker = threading.Thread(target=scheduler.start, daemon=True)
     worker.start()
     inputs = backlogs()
-    passes = [
-        {
-            name: drain(scheduler, f"pass{index}-{name}", items)
-            for name, items in inputs.items()
-        }
-        for index in range(PASSES)
-    ]
+    gc_clock = GcClock()
+    passes = []
+    for index in range(PASSES):
+        if args.freeze and index == PASSES - 1:
+            # note (ratish): the launcher collects and freezes every stage's heap once its warmup is served (freeze_serving_gc), so the read pass follows the same.
+            gc.collect()
+            gc.freeze()
+        else:
+            pass
+        results = {}
+        for name, items in inputs.items():
+            gc_clock.restart()
+            results[name] = {
+                **drain(scheduler, f"pass{index}-{name}", items),
+                **gc_clock.totals(),
+            }
+        passes.append(results)
     scheduler.stop()
     record = {
         "scheduler": type(scheduler).__name__,
         "limit": args.limit,
         "copies": args.copies,
+        "freeze": args.freeze,
         "cpus": len(os.sched_getaffinity(0)),
         "omp": os.environ.get("OMP_NUM_THREADS"),
         "peak_rss_gb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6,
