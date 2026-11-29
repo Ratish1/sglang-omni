@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 11-29 lease, node-0001, after q1129_g: where the two rows m1 and m2 found worse in both blocks spend their time, per
+# 11-29 lease, node-0001, after q1129_b: where the two rows m1 and m2 found worse in both blocks spend their time, per
 # request state and modality (request_states.py over request events and the probe's media records). h1: MMMU 300 at
 # c16 beside 8 looping videos on H20 bytes (m2: dev -5.1 % QPS). h2: MMSU c64 alone on the colocated H200 config (m1:
 # dev -3.2 % QPS). Main 3718a9855 against dev 9d45b85a8, same-time pairs swapped.
@@ -10,7 +10,7 @@ M=/workspace/main D=/workspace/dev
 export SGLANG_OMNI_STARTUP_TIMEOUT=3600
 export OMNI_HOP_PROBE_TALKER_BATCHES=1
 log() { echo "$* $(date -u +%T)" >> $O/queue.log; }
-until grep -q "q1129_g done" $O/queue.log; do sleep 30; done
+until grep -q "q1129_b done" $O/queue.log; do sleep 30; done
 log "q1129_h start"
 python3 $K/verify_pair.py --out $O/h1 --arm main=$M --arm dev=$D --preset colocated_h20 --probe --events \
   --cells warm,image_beside_videos

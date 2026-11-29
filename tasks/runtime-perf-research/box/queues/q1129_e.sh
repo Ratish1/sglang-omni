@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 11-29 lease, node-0001, after q1129_b: the thinker speech cadence fix on its own and on the PR.
+# 11-29 lease, node-0001, after q1129_g: the thinker speech cadence fix on its own and on the PR.
 #   cadence  dev/qwen3-omni-thinker-speech-cadence 5a813a0cd (main 3718a9855 plus thinker prefill deferred, after a
 #            step longer than an 80 ms codec frame while a row feeding the talker decodes, for the decode rounds
 #            that bring it back to a token a frame, sized from the measured step and decode round)
@@ -12,7 +12,7 @@ K=/workspace/kit/tasks/runtime-perf-research/box
 M=/workspace/main C=/workspace/cadence S=/workspace/stack
 export SGLANG_OMNI_STARTUP_TIMEOUT=3600
 log() { echo "$* $(date -u +%T)" >> $O/queue.log; }
-until grep -q "q1129_b done" $O/queue.log; do sleep 30; done
+until grep -q "q1129_g done" $O/queue.log; do sleep 30; done
 log "q1129_e start"
 for tree in cadence stack; do
   cd /workspace/$tree
