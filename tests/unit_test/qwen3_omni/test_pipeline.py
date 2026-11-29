@@ -2330,6 +2330,7 @@ def decoded_audio_preprocessor(monkeypatch):
     pre.max_seq_len = None
     pre.processor = Processor()
     pre.request_processors = mod.ThreadProcessors(pre.processor, copies=0)
+    pre.video_lane_processors = mod.ThreadProcessors(pre.processor, copies=0)
     for name in ("fps", "max_frames", "min_pixels", "max_pixels", "total_pixels"):
         setattr(pre, "default_video_" + name, None)
     pre.video_decode_threads = 16
@@ -3943,6 +3944,7 @@ def test_threaded_preprocessing_loads_repeated_remote_images(monkeypatch):
     pre.max_seq_len = None
     pre.processor = Processor()
     pre.request_processors = mod.ThreadProcessors(pre.processor, copies=0)
+    pre.video_lane_processors = mod.ThreadProcessors(pre.processor, copies=0)
     for name in ("fps", "max_frames", "min_pixels", "max_pixels", "total_pixels"):
         setattr(pre, "default_video_" + name, None)
     pre.video_decode_threads = 16
