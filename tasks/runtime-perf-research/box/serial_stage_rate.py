@@ -1,0 +1,164 @@
+"""Requests without video through the Qwen3-Omni preprocessing stage, CPU only: how fast its serial path drains a backlog.
+
+usage: OMP_NUM_THREADS=8 PYTHONPATH=<tree> taskset -c <cpus> python3 serial_stage_rate.py --out x.json [--limit 8]
+
+The served MMSU c64 cell keeps more requests waiting at preprocessing than one thread can run, so the stage's serial
+drain rate bounds it. The stage is built by the tree's own factory (--limit is max_running_video_requests on a tree that
+has it; without it the factory's defaults) and fed one backlog per modality: MMSU audio, MMMU validation images, SeedTTS
+EN speech with its reference voice. Two passes; the second is read: requests a second, CPU ms a request (the whole
+process), and each request's output tensor hashes, so two trees' outputs can be compared request by request.
+"""
+
+import argparse
+import inspect
+import json
+import os
+import resource
+import threading
+import time
+from pathlib import Path
+
+from preprocess_stage_bench import MODEL, tensor_hashes
+
+import sglang_omni.models.qwen3_omni.stages as qwen_stages
+from benchmarks.dataset.mmmu import load_mmmu_samples
+from benchmarks.dataset.mmsu import load_mmsu_samples
+from benchmarks.dataset.seedtts import load_seedtts_samples
+from sglang_omni.proto.request import OmniRequest, StagePayload
+from sglang_omni.scheduling.message import IncomingMessage
+
+MMSU = "ddwang2000/MMSU"
+SEEDTTS = "zhaochenyang20/seed-tts-eval-arrow"
+BACKLOG = {"audio": 600, "image": 200, "speech": 400}
+PASSES = 2
+
+
+def backlogs() -> dict[str, list[dict[str, object]]]:
+    """Each modality's request inputs, in the forms preprocess_threads.py sends."""
+    audio = [
+        {
+            "messages": [{"role": "user", "content": sample.question}],
+            "audios": [sample.audio_path],
+        }
+        for sample in load_mmsu_samples(BACKLOG["audio"], repo_id=MMSU)
+    ]
+    image = [
+        {
+            "messages": [{"role": "user", "content": sample.prompt}],
+            "images": list(sample.image_data_uris),
+        }
+        for sample in load_mmmu_samples()[: BACKLOG["image"]]
+    ]
+    speech = [
+        {
+            "messages": [{"role": "user", "content": sample.target_text}],
+            "audios": [sample.ref_audio],
+        }
+        for sample in load_seedtts_samples(SEEDTTS, BACKLOG["speech"], split="en")
+    ]
+    return {"audio": audio, "image": image, "speech": speech}
+
+
+def drain(
+    scheduler: object, name: str, inputs: list[dict[str, object]]
+) -> dict[str, object]:
+    usage_before = resource.getrusage(resource.RUSAGE_SELF)
+    started = time.perf_counter()
+    for index, request_inputs in enumerate(inputs):
+        request_id = f"{name}:{index}"
+        scheduler.inbox.put(
+            IncomingMessage(
+                request_id=request_id,
+                type="new_request",
+                data=StagePayload(
+                    request_id=request_id,
+                    request=OmniRequest(inputs=request_inputs, params={}),
+                    data={},
+                ),
+            )
+        )
+    hashes = {}
+    for _ in inputs:
+        message = scheduler.outbox.get(timeout=600)
+        assert message.type == "result", repr(message.data)
+        hashes[message.request_id.split(":")[1]] = tensor_hashes(message.data.data)
+    wall_seconds = time.perf_counter() - started
+    usage_after = resource.getrusage(resource.RUSAGE_SELF)
+    cpu_seconds = (
+        usage_after.ru_utime
+        + usage_after.ru_stime
+        - usage_before.ru_utime
+        - usage_before.ru_stime
+    )
+    return {
+        "requests_per_second": len(inputs) / wall_seconds,
+        "cpu_ms_per_request": cpu_seconds / len(inputs) * 1e3,
+        "hashes": hashes,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--against",
+        default="",
+        help="another run's output: print, per modality, the requests whose hashes differ",
+    )
+    args = parser.parse_args()
+    factory = qwen_stages.create_preprocessing_executor
+    kwargs = {"max_seq_len": 32768}
+    if args.limit is not None:
+        assert "max_running_video_requests" in inspect.signature(factory).parameters
+        kwargs["max_running_video_requests"] = args.limit
+    else:
+        pass
+    scheduler = factory(MODEL, **kwargs)
+    worker = threading.Thread(target=scheduler.start, daemon=True)
+    worker.start()
+    inputs = backlogs()
+    passes = [
+        {
+            name: drain(scheduler, f"pass{index}-{name}", items)
+            for name, items in inputs.items()
+        }
+        for index in range(PASSES)
+    ]
+    scheduler.stop()
+    record = {
+        "scheduler": type(scheduler).__name__,
+        "limit": args.limit,
+        "cpus": len(os.sched_getaffinity(0)),
+        "omp": os.environ.get("OMP_NUM_THREADS"),
+        "peak_rss_gb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6,
+        "modalities": passes[-1],
+    }
+    Path(args.out).write_text(json.dumps(record), encoding="utf-8")
+    print(
+        json.dumps(
+            {
+                name: {key: value for key, value in result.items() if key != "hashes"}
+                for name, result in record["modalities"].items()
+            }
+        ),
+        flush=True,
+    )
+    if args.against:
+        other = json.loads(Path(args.against).read_text(encoding="utf-8"))
+        for name, result in record["modalities"].items():
+            theirs = other["modalities"][name]["hashes"]
+            differing = sum(
+                1 for key, value in result["hashes"].items() if theirs.get(key) != value
+            )
+            print(
+                f"{name}: {differing} of {len(result['hashes'])} requests differ",
+                flush=True,
+            )
+    else:
+        pass
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    main()
