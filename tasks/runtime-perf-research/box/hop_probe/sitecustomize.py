@@ -20,9 +20,11 @@ clock of the request event recorder, so records join its events per request.
               ids, at the decode prep's start (QwenTalkerModelRunner.before_decode)
   kind "tr"   with OMNI_HOP_PROBE_TALKER_BATCHES=1, each talker step's result processing (decode and prefill): its
               forward mode and rows as it starts (ns0) and its end (ns), after the step's outputs reached the host
-  kind "te"   with OMNI_HOP_PROBE_TALKER_BATCHES=1, each talker decode batch update with a row not ready: its rows and,
-              per row not ready, its request id and what it waits for (its feedback row, its next text, the pad that
-              follows the thinker's last text)
+  kind "te"   with OMNI_HOP_PROBE_TALKER_BATCHES=1, each talker decode batch update with a row not ready: its rows, the
+              requests waiting for admission, and per row not ready, its request id and what it waits for (its
+              feedback row, its next text, the pad that follows the thinker's last text)
+  kind "aq"   with OMNI_HOP_PROBE_TALKER_BATCHES=1, each request the talker puts in its waiting queue: its id and
+              whether it was retracted from the running batch to free KV
   kind "req"  with OMNI_HOP_PROBE_TALKER_BATCHES=1, each Qwen3-Omni request at preprocessing: its id and the text of
               its last message, which joins a benchmark sample to its request id
   kind "ts"   with OMNI_HOP_PROBE_THINKER_STEPS=1, each thinker step run on the synchronous path (prefill, mixed, and
@@ -558,7 +560,14 @@ def patch_talker_scheduler(module):
                 if (wait := talker_row_wait(getattr(request, "omni_data", None)))
             ]
             if waits:
-                record({"k": "te", "rows": len(batch.reqs), "waits": waits})
+                record(
+                    {
+                        "k": "te",
+                        "rows": len(batch.reqs),
+                        "waiting": len(self.waiting_queue),
+                        "waits": waits,
+                    }
+                )
             else:
                 pass
         else:
@@ -566,6 +575,14 @@ def patch_talker_scheduler(module):
         return update_running_batch(self, batch)
 
     scheduler.update_running_batch = update_running_batch_recorded
+    add_request_to_queue = scheduler._add_request_to_queue
+
+    @functools.wraps(add_request_to_queue)
+    def add_request_to_queue_recorded(self, req, is_retracted=False):
+        record({"k": "aq", "rid": req.rid, "retracted": bool(is_retracted)})
+        return add_request_to_queue(self, req, is_retracted=is_retracted)
+
+    scheduler._add_request_to_queue = add_request_to_queue_recorded
 
     @functools.wraps(process)
     def process_recorded(self, batch, result):
