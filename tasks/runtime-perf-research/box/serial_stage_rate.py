@@ -14,6 +14,7 @@ import gc
 import inspect
 import json
 import os
+import re
 import resource
 import threading
 import time
@@ -26,11 +27,13 @@ import sglang_omni.models.qwen3_omni.stages as qwen_stages
 from benchmarks.dataset.mmmu import load_mmmu_samples
 from benchmarks.dataset.mmsu import load_mmsu_samples
 from benchmarks.dataset.seedtts import load_seedtts_samples
+from benchmarks.dataset.videomme import load_videomme_samples
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.scheduling.message import IncomingMessage
 
 MMSU = "ddwang2000/MMSU"
 SEEDTTS = "zhaochenyang20/seed-tts-eval-arrow"
+VIDEOMME_CI = "zhaochenyang20/Video_MME_ci"
 BACKLOG = {"audio": 600, "image": 200, "speech": 400}
 PASSES = 2
 
@@ -139,6 +142,70 @@ class CallClock:
         }
 
 
+SERIAL_THREAD_NAME = "stage-serial"
+
+
+def run_scheduler(scheduler: object) -> None:
+    # note (ratish): a native thread starts with its creator's name, so naming this thread before its first torch op names the OpenMP workers it starts.
+    Path(f"/proc/self/task/{threading.get_native_id()}/comm").write_text(
+        SERIAL_THREAD_NAME
+    )
+    scheduler.start()
+
+
+def thread_switches() -> dict[int, tuple[str, int, int]]:
+    """Each thread of this process: its group (py: and the Python name for a Python thread, native: and the native name
+    for any other, such as an OpenMP worker), its voluntary and its involuntary context switches so far.
+    """
+    python_names = {thread.native_id: thread.name for thread in threading.enumerate()}
+    threads = {}
+    for task in Path("/proc/self/task").iterdir():
+        tid = int(task.name)
+        try:
+            comm = (task / "comm").read_text().strip()
+            status = dict(
+                line.split(":\t", 1)
+                for line in (task / "status").read_text().splitlines()
+                if ":\t" in line
+            )
+        except FileNotFoundError:
+            continue
+        name = f"py:{python_names[tid]}" if tid in python_names else f"native:{comm}"
+        threads[tid] = (
+            re.sub(r"[_-]?\d+$", "", name),
+            int(status["voluntary_ctxt_switches"]),
+            int(status["nonvoluntary_ctxt_switches"]),
+        )
+    return threads
+
+
+def switch_counts(
+    before: dict[int, tuple[str, int, int]], after: dict[int, tuple[str, int, int]]
+) -> dict[str, dict[str, int]]:
+    """Per thread group: threads alive at the end, and their voluntary and involuntary context switches between."""
+    groups: dict[str, dict[str, int]] = {}
+    for tid, (group, voluntary, involuntary) in after.items():
+        _, voluntary_before, involuntary_before = before.get(tid, (group, 0, 0))
+        counts = groups.setdefault(
+            group, {"threads": 0, "voluntary": 0, "involuntary": 0}
+        )
+        counts["threads"] += 1
+        counts["voluntary"] += voluntary - voluntary_before
+        counts["involuntary"] += involuntary - involuntary_before
+    return dict(sorted(groups.items(), key=lambda item: -item[1]["voluntary"]))
+
+
+def warm_videos(count: int) -> list[dict[str, object]]:
+    """The first count Video-MME CI requests, as the served warm cell sends them."""
+    return [
+        {
+            "messages": [{"role": "user", "content": sample.prompt or sample.question}],
+            "videos": [sample.video_path],
+        }
+        for sample in load_videomme_samples(count, repo_id=VIDEOMME_CI)
+    ]
+
+
 def drain(
     scheduler: object, name: str, inputs: list[dict[str, object]]
 ) -> dict[str, object]:
@@ -171,6 +238,7 @@ def drain(
         - usage_before.ru_stime
     )
     return {
+        "requests": len(inputs),
         "requests_per_second": len(inputs) / wall_seconds,
         "cpu_ms_per_request": cpu_seconds / len(inputs) * 1e3,
         "hashes": hashes,
@@ -202,6 +270,17 @@ def main() -> None:
         action="store_true",
         help="time each request's preprocess call, its HF processor call and its audio loads",
     )
+    parser.add_argument(
+        "--warm-videos",
+        type=int,
+        default=0,
+        help="Video-MME CI requests sent at once before the passes, as the served warm cell sends videos",
+    )
+    parser.add_argument(
+        "--thread-stats",
+        action="store_true",
+        help="per thread group, threads and context switches over each modality's drain",
+    )
     args = parser.parse_args()
     call_clock = CallClock() if args.time_calls else None
     factory = qwen_stages.create_preprocessing_executor
@@ -221,9 +300,14 @@ def main() -> None:
     else:
         pass
     scheduler = factory(MODEL, **kwargs)
-    worker = threading.Thread(target=scheduler.start, daemon=True)
+    worker = threading.Thread(target=run_scheduler, args=(scheduler,), daemon=True)
     worker.start()
     inputs = backlogs()
+    warm = (
+        drain(scheduler, "warm-videos", warm_videos(args.warm_videos))
+        if args.warm_videos
+        else None
+    )
     gc_clock = GcClock()
     passes = []
     for index in range(PASSES):
@@ -240,10 +324,16 @@ def main() -> None:
                 call_clock.restart()
             else:
                 pass
+            switches_before = thread_switches() if args.thread_stats else {}
             results[name] = {
                 **drain(scheduler, f"pass{index}-{name}", items),
                 **gc_clock.totals(),
                 **({} if call_clock is None else call_clock.totals(len(items))),
+                **(
+                    {"threads": switch_counts(switches_before, thread_switches())}
+                    if args.thread_stats
+                    else {}
+                ),
             }
         passes.append(results)
     scheduler.stop()
@@ -252,6 +342,14 @@ def main() -> None:
         "limit": args.limit,
         "copies": args.copies,
         "freeze": args.freeze,
+        "warm_videos": (
+            None
+            if warm is None
+            else {
+                "count": args.warm_videos,
+                "requests_per_second": warm["requests_per_second"],
+            }
+        ),
         "cpus": len(os.sched_getaffinity(0)),
         "omp": os.environ.get("OMP_NUM_THREADS"),
         "peak_rss_gb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6,
