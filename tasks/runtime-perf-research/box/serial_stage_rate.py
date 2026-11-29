@@ -21,6 +21,7 @@ from pathlib import Path
 
 from preprocess_stage_bench import MODEL, tensor_hashes
 
+import sglang_omni.models.qwen3_omni.components.preprocessor as preprocessor_module
 import sglang_omni.models.qwen3_omni.stages as qwen_stages
 from benchmarks.dataset.mmmu import load_mmmu_samples
 from benchmarks.dataset.mmsu import load_mmsu_samples
@@ -90,6 +91,54 @@ class GcClock:
         }
 
 
+class CallClock:
+    """Wall ms a request spends in the preprocess call, the HF processor call and the audio loads, wrapped on their
+    classes and module, so the shared processor and every copy are timed alike."""
+
+    def __init__(self) -> None:
+        self.seconds = {"process": 0.0, "processor": 0.0, "audio_load": 0.0}
+        preprocessor_class = preprocessor_module.Qwen3OmniPreprocessor
+        processor_class = preprocessor_module.Qwen3OmniMoeProcessor
+        call_impl = preprocessor_class.call_impl
+        processor_call = processor_class.__call__
+        load_audio = preprocessor_module.ensure_audio_list_async
+        clock = self
+
+        async def timed_call_impl(self, *args, **kwargs):
+            started = time.perf_counter()
+            try:
+                return await call_impl(self, *args, **kwargs)
+            finally:
+                clock.seconds["process"] += time.perf_counter() - started
+
+        def timed_processor_call(self, *args, **kwargs):
+            started = time.perf_counter()
+            try:
+                return processor_call(self, *args, **kwargs)
+            finally:
+                clock.seconds["processor"] += time.perf_counter() - started
+
+        async def timed_load_audio(*args, **kwargs):
+            started = time.perf_counter()
+            try:
+                return await load_audio(*args, **kwargs)
+            finally:
+                clock.seconds["audio_load"] += time.perf_counter() - started
+
+        preprocessor_class.call_impl = timed_call_impl
+        processor_class.__call__ = timed_processor_call
+        preprocessor_module.ensure_audio_list_async = timed_load_audio
+
+    def restart(self) -> None:
+        self.seconds = dict.fromkeys(self.seconds, 0.0)
+
+    def totals(self, requests: int) -> dict[str, float]:
+        return {
+            f"{name}_ms_per_request": round(seconds / requests * 1e3, 3)
+            for name, seconds in self.seconds.items()
+        }
+
+
 def drain(
     scheduler: object, name: str, inputs: list[dict[str, object]]
 ) -> dict[str, object]:
@@ -148,7 +197,13 @@ def main() -> None:
         action="store_true",
         help="collect and freeze the heap before the read pass, as a served stage is after its warmup",
     )
+    parser.add_argument(
+        "--time-calls",
+        action="store_true",
+        help="time each request's preprocess call, its HF processor call and its audio loads",
+    )
     args = parser.parse_args()
+    call_clock = CallClock() if args.time_calls else None
     factory = qwen_stages.create_preprocessing_executor
     kwargs = {"max_seq_len": 32768}
     if args.limit is not None:
@@ -181,9 +236,14 @@ def main() -> None:
         results = {}
         for name, items in inputs.items():
             gc_clock.restart()
+            if call_clock is not None:
+                call_clock.restart()
+            else:
+                pass
             results[name] = {
                 **drain(scheduler, f"pass{index}-{name}", items),
                 **gc_clock.totals(),
+                **({} if call_clock is None else call_clock.totals(len(items))),
             }
         passes.append(results)
     scheduler.stop()
