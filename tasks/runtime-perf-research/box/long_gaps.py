@@ -9,8 +9,9 @@ time between two code2wav outputs of one stream. Gaps at or over --min-ms are re
             prefill steps and their time
   sat out   decode steps the stream was not in, and the talker batch updates that excluded it waiting for its
             feedback row, its next text or the pad after the thinker's last text ("te"), with its retractions ("aq")
-  text      whether the thinker was still sending text, and where the stream's end of text ("stream_done") was: in the
-            talker inbox before the gap, reaching it inside the gap, after the gap, or never inside the window
+  text      whether the thinker was still sending text, and where the stream's last text chunk ("stream_chunk") and its
+            end of text ("stream_done") were: in the talker inbox before the gap, reaching it inside the gap, after the
+            gap, or never inside the window
   thinker   busy share, longest step and prefill tokens inside the gap
   loops     the thinker and talker stage loops' longest wake-up delay inside the gap
 
@@ -36,6 +37,18 @@ def in_window(times: list[int], start_ns: float, end_ns: float) -> slice:
     return slice(
         bisect.bisect_right(times, start_ns), bisect.bisect_right(times, end_ns)
     )
+
+
+def place(ns: int | None, start_ns: int, end_ns: int) -> str:
+    """Where an arrival falls against a gap: before it, inside it, after it, or not inside the window."""
+    if ns is None:
+        return "missing"
+    elif ns <= start_ns:
+        return "before"
+    elif ns <= end_ns:
+        return "inside"
+    else:
+        return "after"
 
 
 class BootRecords:
@@ -69,6 +82,7 @@ class BootRecords:
         }
         self.outputs = collections.defaultdict(list)
         self.last_text_put = {}
+        self.last_text_arrival = {}
         self.done_put = {}
         self.done_read = {}
         for item in queue:
@@ -77,6 +91,8 @@ class BootRecords:
                 self.outputs[rid].append(item[0])
             elif label == "thinker.out" and op == "put" and target == "talker_ar":
                 self.last_text_put[rid] = item[0]
+            elif label == "talker_ar.in" and kind == "stream_chunk" and op == "put":
+                self.last_text_arrival[rid] = item[0]
             elif label == "talker_ar.in" and kind == "stream_done" and op == "put":
                 self.done_put.setdefault(rid, item[0])
             elif label == "talker_ar.in" and kind == "stream_done" and op == "get":
@@ -106,14 +122,7 @@ class BootRecords:
             if step["ns"] > start_ns
         ]
         done_ns = self.done_put.get(rid)
-        if done_ns is None:
-            done_place = "missing"
-        elif done_ns <= start_ns:
-            done_place = "before"
-        elif done_ns <= end_ns:
-            done_place = "inside"
-        else:
-            done_place = "after"
+        done_place = place(done_ns, start_ns, end_ns)
         with_stream = sum(rid in step["rids"] for step in steps)
         return {
             "gap_ms": (end_ns - start_ns) / 1e6,
@@ -134,6 +143,7 @@ class BootRecords:
             )
             / 1e6,
             "thinker_sending": self.last_text_put.get(rid, 0) >= end_ns,
+            "text_place": place(self.last_text_arrival.get(rid), start_ns, end_ns),
             "done_place": done_place,
             "done_after_gap_start_ms": (
                 (done_ns - start_ns) / 1e6 if done_place == "inside" else None
@@ -198,6 +208,7 @@ def summary(label: str, reads: list[dict]) -> None:
         return statistics.fmean(float(read[key]) for read in reads)
 
     places = collections.Counter(read["done_place"] for read in reads)
+    text_places = collections.Counter(read["text_place"] for read in reads)
     done_inside = [
         read["done_after_gap_start_ms"]
         for read in reads
@@ -211,8 +222,10 @@ def summary(label: str, reads: list[dict]) -> None:
         f"    sat out {mean('sat_out'):.1f} steps; updates excluding it waiting for "
         + ", ".join(f"{wait} {mean('wait_' + wait):.1f}" for wait in WAITS)
         + f"; retractions {mean('retracted'):.2f}\n"
-        f"    text: thinker still sending {100 * mean('thinker_sending'):.0f} %; end of text in the talker inbox "
-        + ", ".join(f"{place} {places[place]}" for place in DONE_PLACES)
+        f"    text: thinker still sending {100 * mean('thinker_sending'):.0f} %; last text chunk in the talker inbox "
+        + ", ".join(f"{where} {text_places[where]}" for where in DONE_PLACES)
+        + "; end of text "
+        + ", ".join(f"{where} {places[where]}" for where in DONE_PLACES)
         + (
             f", reaching it {statistics.fmean(done_inside):.0f} ms into the gap"
             if done_inside
@@ -227,6 +240,11 @@ def summary(label: str, reads: list[dict]) -> None:
 
 
 def end_of_text_paths(records: BootRecords) -> None:
+    text_to_inbox = [
+        (records.last_text_arrival[rid] - records.last_text_put[rid]) / 1e6
+        for rid in records.last_text_arrival
+        if rid in records.last_text_put
+    ]
     to_inbox = [
         (records.done_put[rid] - records.last_text_put[rid]) / 1e6
         for rid in records.done_put
@@ -238,6 +256,7 @@ def end_of_text_paths(records: BootRecords) -> None:
         if rid in records.done_put
     ]
     print(
+        f"  last text: thinker put to talker inbox put {quantiles(text_to_inbox)}\n"
         f"  end of text: last thinker text put to talker inbox put {quantiles(to_inbox)}; inbox put to talker read "
         f"{quantiles(to_read)}"
     )
