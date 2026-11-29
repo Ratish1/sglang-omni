@@ -1084,20 +1084,18 @@ class PreprocessingScheduler(SimpleScheduler[StagePayload, StagePayload]):
             )
         )
         self.preprocessor = preprocessor
-        # note (ratish): a running video decodes on at least one of the stage's CPUs, so videos past them would only hold their frames while they wait for one.
-        video_worker_count = min(video_request_worker_count, stage_cpu_count)
         # note (ratish): Linux keeps 15 bytes of a thread's name, so the video lane's pools take short prefixes that stay apart in top and traces.
         self.video_executor = ThreadPoolExecutor(
-            max_workers=video_worker_count,
+            max_workers=video_request_worker_count,
             thread_name_prefix="prep-video",
             initializer=name_native_thread,
         )
         # note (ratish): a lone video's frame slices keep every frame thread busy at once, so the frame threads split the stage's CPUs, each with at most the stage's intra-op threads.
         video_intraop_threads = min(
-            stage_intraop_threads, stage_cpu_count // video_worker_count
+            stage_intraop_threads, stage_cpu_count // video_request_worker_count
         )
         self.media_executor = thread_pool_with_intraop_threads(
-            max_workers=video_worker_count,
+            max_workers=video_request_worker_count,
             intraop_threads=video_intraop_threads,
             thread_name_prefix="prep-media",
         )
@@ -1109,17 +1107,17 @@ class PreprocessingScheduler(SimpleScheduler[StagePayload, StagePayload]):
         )
         self.frame_pool = FramePool(
             decode_executor=thread_pool_with_intraop_threads(
-                max_workers=video_worker_count
+                max_workers=video_request_worker_count
                 * max(1 + lone_video_decode_threads - reader_ffmpeg_threads(), 1),
                 intraop_threads=1,
                 thread_name_prefix="prep-decode",
             ),
             frame_executor=thread_pool_with_intraop_threads(
-                max_workers=video_worker_count,
+                max_workers=video_request_worker_count,
                 intraop_threads=video_intraop_threads,
                 thread_name_prefix="prep-frames",
             ),
-            frame_workers=video_worker_count,
+            frame_workers=video_request_worker_count,
         )
         self.stage_cpu_count = stage_cpu_count
         self.video_decode_threads = video_decode_threads
@@ -1251,6 +1249,9 @@ def create_preprocessing_executor(
     SimpleScheduler[StagePayload, StagePayload]
     | ThreadedSimpleScheduler[StagePayload, StagePayload]
 ):
+    stage_cpu_count = effective_cpu_count()
+    # note (ratish): a running video decodes on at least one of the stage's CPUs, so videos past them would only hold their frames while they wait for one.
+    video_request_worker_count = min(max_running_video_requests, stage_cpu_count)
     # note (ratish): a video off the video lane decodes beside the other requests the stage runs at once, so they split the automatic thread count.
     preprocessor = Qwen3OmniPreprocessor(
         model_path=model_path,
@@ -1266,7 +1267,7 @@ def create_preprocessing_executor(
             else video_decode_threads
         ),
         # note (ratish): each video's frame thread and each thread running requests without video calls the HF processor, so all but one of them get a copy.
-        processor_copies=max_running_video_requests + max(max_concurrency, 1) - 1,
+        processor_copies=video_request_worker_count + max(max_concurrency, 1) - 1,
     )
 
     if max_running_video_requests == 0 and max_concurrency <= 1:
@@ -1280,9 +1281,9 @@ def create_preprocessing_executor(
 
     return PreprocessingScheduler(
         preprocessor,
-        video_request_worker_count=max_running_video_requests,
+        video_request_worker_count=video_request_worker_count,
         stage_intraop_threads=torch.get_num_threads(),
-        stage_cpu_count=effective_cpu_count(),
+        stage_cpu_count=stage_cpu_count,
         video_decode_threads=video_decode_threads,
         request_worker_count=max_concurrency,
     )

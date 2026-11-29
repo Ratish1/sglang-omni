@@ -3136,7 +3136,7 @@ def test_thread_processors_give_each_calling_thread_its_own_copy_then_the_shared
 
 @pytest.mark.parametrize(
     ("max_running_video_requests", "max_concurrency", "processor_copies"),
-    [(0, 1, 0), (0, 3, 2), (2, 1, 2), (2, 3, 4)],
+    [(0, 1, 0), (0, 3, 2), (2, 1, 2), (2, 3, 4), (16, 1, 4), (16, 3, 6)],
 )
 def test_preprocessing_executor_copies_the_processor_for_every_calling_thread_but_one(
     monkeypatch: pytest.MonkeyPatch,
@@ -3144,6 +3144,7 @@ def test_preprocessing_executor_copies_the_processor_for_every_calling_thread_bu
     max_concurrency: int,
     processor_copies: int,
 ) -> None:
+    """Copies followed the video request limit, not the video threads the stage's CPUs allow, so a limit above them copied the processor for threads that never start."""
     built: dict[str, object] = {}
 
     def build_preprocessor(**kwargs: object) -> object:
@@ -3151,6 +3152,7 @@ def test_preprocessing_executor_copies_the_processor_for_every_calling_thread_bu
         return object()
 
     monkeypatch.setattr(qwen_stages, "Qwen3OmniPreprocessor", build_preprocessor)
+    monkeypatch.setattr(qwen_stages, "effective_cpu_count", lambda: 4)
     scheduler = qwen_stages.create_preprocessing_executor(
         "model",
         max_running_video_requests=max_running_video_requests,
@@ -3219,10 +3221,12 @@ def test_image_encoder_batches_images_together_and_each_video_alone() -> None:
 
 
 @pytest.mark.parametrize(
-    ("video_request_worker_count", "stage_cpu_count"), [(2, 8), (4, 2)]
+    ("max_running_video_requests", "stage_cpu_count"), [(2, 8), (4, 2)]
 )
 def test_preprocessing_runs_no_more_videos_than_its_limit_or_the_stage_cpus(
-    video_request_worker_count: int, stage_cpu_count: int
+    monkeypatch: pytest.MonkeyPatch,
+    max_running_video_requests: int,
+    stage_cpu_count: int,
 ) -> None:
     """A stage with fewer CPUs than its video request limit ran a video for each request up to the limit, each opening its own decoders on CPUs the running videos already filled."""
     entered = threading.Semaphore(0)
@@ -3242,13 +3246,13 @@ def test_preprocessing_runs_no_more_videos_than_its_limit_or_the_stage_cpus(
                 pass
             return payload.request_id
 
+    monkeypatch.setattr(
+        qwen_stages, "Qwen3OmniPreprocessor", lambda **kwargs: Preprocessor()
+    )
+    monkeypatch.setattr(qwen_stages, "effective_cpu_count", lambda: stage_cpu_count)
     threads_before = set(threading.enumerate())
-    scheduler = qwen_stages.PreprocessingScheduler(
-        Preprocessor(),
-        video_request_worker_count=video_request_worker_count,
-        stage_intraop_threads=1,
-        stage_cpu_count=stage_cpu_count,
-        video_decode_threads=None,
+    scheduler = qwen_stages.create_preprocessing_executor(
+        "model", max_running_video_requests=max_running_video_requests
     )
     worker = threading.Thread(target=scheduler.start, daemon=True)
     worker.start()
