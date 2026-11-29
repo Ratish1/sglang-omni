@@ -77,7 +77,6 @@ from sglang_omni.models.qwen3_omni.request_builders import (
 from sglang_omni.preprocessing import video as video_mod
 from sglang_omni.preprocessing.audio import decode_audio_bytes, ensure_audio_list_async
 from sglang_omni.preprocessing.resource_connector import (
-    MEDIA_DECODE_THREADS,
     FramePool,
     MultiModalResourceConnector,
 )
@@ -3308,7 +3307,7 @@ def test_preprocessing_runs_no_more_videos_than_its_limit_or_the_stage_cpus(
     ),
     [
         (8, 6, None, (6, 3), 2, 1),
-        (8, 70, None, (16, 16), 2, 4),
+        (8, 14, None, (14, 7), 2, 4),
         (2, 64, 5, (5, 5), 2, 2),
         (8, 2, None, (2, 1), 2, 1),
     ],
@@ -3459,9 +3458,9 @@ def test_preprocessing_video_lane_leaves_later_threads_the_process_intraop_threa
         "frame_intraop_threads",
     ),
     [
-        (112, 8, 1, 8, 7),
-        (112, 8, 3, 8, 5),
-        (224, 8, 1, 8, 8),
+        (112, 8, 1, 8, 8),
+        (56, 8, 1, 8, 7),
+        (40, 8, 3, 8, 3),
         (64, 2, 1, 2, 2),
         (6, 8, 1, 2, 1),
         (112, 1, 1, 8, 1),
@@ -3484,9 +3483,7 @@ def test_frame_intraop_threads_keep_the_stage_openmp_threads_within_its_cpus(
         )
         == frame_intraop_threads
     )
-    held_workers = (request_worker_count + MEDIA_DECODE_THREADS) * (
-        stage_intraop_threads - 1
-    )
+    held_workers = request_worker_count * (stage_intraop_threads - 1)
     if frame_intraop_threads > 1:
         assert (
             1 + held_workers + video_request_worker_count * (frame_intraop_threads - 1)

@@ -48,7 +48,7 @@ from sglang_omni.models.qwen3_omni.request_builders import (
     apply_encoder_result,
     build_encoder_request,
 )
-from sglang_omni.preprocessing.resource_connector import MEDIA_DECODE_THREADS, FramePool
+from sglang_omni.preprocessing.resource_connector import FramePool
 from sglang_omni.preprocessing.video import reader_ffmpeg_threads
 from sglang_omni.profiler.event_recorder import emit as _emit_event
 from sglang_omni.proto import StagePayload
@@ -1067,13 +1067,11 @@ def frame_intraop_threads(
     request_worker_count: int,
     video_request_worker_count: int,
 ) -> int:
-    """Intra-op threads for each video lane frame thread: the CPUs left after the OpenMP teams the stage's other threads may hold.
+    """Intra-op threads for each video lane frame thread: the CPUs left after the OpenMP teams of the threads running requests without video.
 
-    libgomp counts the workers of every thread's team, and once they outnumber the process's CPUs it cuts each worker's spin before sleeping from 300,000 rounds to 100 (GOMP_SPINCOUNT), so every team wakes its workers for each parallel op. The threads running requests and the media decode threads may each hold a team of the stage's intra-op threads.
+    libgomp counts the workers of every thread's team, and once they outnumber the process's CPUs it cuts each worker's spin before sleeping from 300,000 rounds to 100 (GOMP_SPINCOUNT), so every team wakes its workers for each parallel op. Each thread running requests without video holds a team of the stage's intra-op threads, those requests load their media without torch ops, and the lane's other threads run torch on one thread.
     """
-    held_workers = (max(request_worker_count, 1) + MEDIA_DECODE_THREADS) * (
-        stage_intraop_threads - 1
-    )
+    held_workers = max(request_worker_count, 1) * (stage_intraop_threads - 1)
     free_workers = max(stage_cpu_count - 1 - held_workers, 0)
     return max(
         1,
