@@ -440,7 +440,8 @@ class Qwen3OmniPreprocessor:
         video_max_pixels: int | None = None,
         video_total_pixels: int | None = None,
         video_decode_threads: int,
-        processor_copies: int = 0,
+        request_processor_copies: int = 0,
+        video_lane_processor_copies: int = 0,
     ) -> None:
         self.model_path = model_path
         self.video_decode_threads = video_decode_threads
@@ -526,8 +527,11 @@ class Qwen3OmniPreprocessor:
         else:
             pass
         # note (ratish): a copy takes about 360 ms, so threads get theirs before serving rather than on their first request.
-        self.thread_processors = ThreadProcessors(
-            self.processor, copies=processor_copies
+        self.request_processors = ThreadProcessors(
+            self.processor, copies=request_processor_copies
+        )
+        self.video_lane_processors = ThreadProcessors(
+            self.processor, copies=video_lane_processor_copies
         )
 
     def validate_prompt_text_len(
@@ -1066,9 +1070,15 @@ class Qwen3OmniPreprocessor:
         else:
             pass
 
-        # note (ratish): rendering the chat template above only reads the shared processor, while this call runs the tokenizer and feature extractors, so it takes the running thread's own copy.
+        # note (ratish): rendering the chat template above only reads the shared processor, while this call runs the tokenizer and feature extractors, so it takes the running thread's own processor from the pool of its kind of thread.
+        thread_processors = (
+            self.request_processors
+            if video_lane is None
+            else self.video_lane_processors
+        )
+
         def run_processor() -> BatchFeature:
-            return self.thread_processors.get()(
+            return thread_processors.get()(
                 text=prompt_text,
                 images=images or None,
                 videos=videos or None,

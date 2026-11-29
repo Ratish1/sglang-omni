@@ -463,7 +463,7 @@ def test_qwen_preprocessor_two_videos_and_audio_with_real_processor(
     pre.default_video_total_pixels = total_pixels
     pre.video_decode_threads = 16
     pre.processor = processor
-    pre.thread_processors = preprocessor_mod.ThreadProcessors(pre.processor, copies=0)
+    pre.request_processors = preprocessor_mod.ThreadProcessors(pre.processor, copies=0)
     payload = StagePayload(
         request_id="two-videos-and-audio",
         request=OmniRequest(
@@ -560,7 +560,7 @@ def test_qwen_preprocessor_passes_embedded_video_audio_to_processor(
     pre.default_video_total_pixels = None
     pre.video_decode_threads = 16
     pre.processor = FakeProcessor()
-    pre.thread_processors = preprocessor_mod.ThreadProcessors(pre.processor, copies=0)
+    pre.request_processors = preprocessor_mod.ThreadProcessors(pre.processor, copies=0)
     payload = StagePayload(
         request_id="embedded-audio",
         request=OmniRequest(
@@ -794,7 +794,7 @@ def test_qwen_preprocessor_rejects_text_too_long_to_fit_before_tokenizing(
         setattr(pre, "default_video_" + name, None)
     pre.video_decode_threads = 16
     pre.processor = FakeProcessor()
-    pre.thread_processors = preprocessor_mod.ThreadProcessors(pre.processor, copies=0)
+    pre.request_processors = preprocessor_mod.ThreadProcessors(pre.processor, copies=0)
     payload = StagePayload(
         request_id="long-text",
         request=OmniRequest(
@@ -841,7 +841,7 @@ def test_qwen_preprocessor_rejects_text_too_long_to_fit_before_loading_media(
     for name in ("fps", "max_frames", "min_pixels", "max_pixels", "total_pixels"):
         setattr(pre, "default_video_" + name, None)
     pre.processor = FakeProcessor()
-    pre.thread_processors = preprocessor_mod.ThreadProcessors(pre.processor, copies=0)
+    pre.request_processors = preprocessor_mod.ThreadProcessors(pre.processor, copies=0)
     payload = StagePayload(
         request_id="long-text-with-media",
         request=OmniRequest(
@@ -2329,7 +2329,7 @@ def decoded_audio_preprocessor(monkeypatch):
     pre = object.__new__(mod.Qwen3OmniPreprocessor)
     pre.max_seq_len = None
     pre.processor = Processor()
-    pre.thread_processors = mod.ThreadProcessors(pre.processor, copies=0)
+    pre.request_processors = mod.ThreadProcessors(pre.processor, copies=0)
     for name in ("fps", "max_frames", "min_pixels", "max_pixels", "total_pixels"):
         setattr(pre, "default_video_" + name, None)
     pre.video_decode_threads = 16
@@ -2452,7 +2452,7 @@ def test_qwen_visual_cache_key_tracks_decoded_content(
         return [media["video"]], [2.0], None
 
     pre.processor = Processor()
-    pre.thread_processors = mod.ThreadProcessors(pre.processor, copies=0)
+    pre.request_processors = mod.ThreadProcessors(pre.processor, copies=0)
     monkeypatch.setattr(mod, "ensure_image_list_async", image_loader)
     monkeypatch.setattr(mod, "ensure_video_list_async", video_loader)
 
@@ -2549,7 +2549,10 @@ def run_video_request(
         return [frames], [2.0], None
 
     pre.processor = Processor()
-    pre.thread_processors = preprocessor_mod.ThreadProcessors(pre.processor, copies=0)
+    pre.request_processors = preprocessor_mod.ThreadProcessors(pre.processor, copies=0)
+    pre.video_lane_processors = preprocessor_mod.ThreadProcessors(
+        pre.processor, copies=0
+    )
     monkeypatch.setattr(preprocessor_mod, "ensure_video_list_async", video_loader)
     monkeypatch.setattr(preprocessor_mod, "compute_video_cache_key", video_cache_key)
     payload = StagePayload(
@@ -3135,16 +3138,29 @@ def test_thread_processors_give_each_calling_thread_its_own_copy_then_the_shared
 
 
 @pytest.mark.parametrize(
-    ("max_running_video_requests", "max_concurrency", "processor_copies"),
-    [(0, 1, 0), (0, 3, 2), (2, 1, 2), (2, 3, 4), (16, 1, 4), (16, 3, 6)],
+    (
+        "max_running_video_requests",
+        "max_concurrency",
+        "request_processor_copies",
+        "video_lane_processor_copies",
+    ),
+    [
+        (0, 1, 0, 0),
+        (0, 3, 2, 0),
+        (2, 1, 0, 2),
+        (2, 3, 2, 2),
+        (16, 1, 0, 4),
+        (16, 3, 2, 4),
+    ],
 )
 def test_preprocessing_executor_copies_the_processor_for_every_calling_thread_but_one(
     monkeypatch: pytest.MonkeyPatch,
     max_running_video_requests: int,
     max_concurrency: int,
-    processor_copies: int,
+    request_processor_copies: int,
+    video_lane_processor_copies: int,
 ) -> None:
-    """Copies followed the video request limit, not the video threads the stage's CPUs allow, so a limit above them copied the processor for threads that never start."""
+    """Copies followed the video request limit, not the video threads the stage's CPUs allow, so a limit above them copied the processor for threads that never start. The frame threads and the thread running requests without video also took copies from one pool, so that thread ran on a copy where a stage without a video lane runs the shared processor."""
     built: dict[str, object] = {}
 
     def build_preprocessor(**kwargs: object) -> object:
@@ -3159,7 +3175,8 @@ def test_preprocessing_executor_copies_the_processor_for_every_calling_thread_bu
         max_concurrency=max_concurrency,
     )
     try:
-        assert built["processor_copies"] == processor_copies
+        assert built["request_processor_copies"] == request_processor_copies
+        assert built["video_lane_processor_copies"] == video_lane_processor_copies
     finally:
         scheduler.stop()
 
@@ -3925,7 +3942,7 @@ def test_threaded_preprocessing_loads_repeated_remote_images(monkeypatch):
     pre = object.__new__(mod.Qwen3OmniPreprocessor)
     pre.max_seq_len = None
     pre.processor = Processor()
-    pre.thread_processors = mod.ThreadProcessors(pre.processor, copies=0)
+    pre.request_processors = mod.ThreadProcessors(pre.processor, copies=0)
     for name in ("fps", "max_frames", "min_pixels", "max_pixels", "total_pixels"):
         setattr(pre, "default_video_" + name, None)
     pre.video_decode_threads = 16
@@ -4077,7 +4094,7 @@ class ProcessorCalled(Exception):
 def bare_preprocessor(processor: Mock) -> preprocessor_mod.Qwen3OmniPreprocessor:
     pre = object.__new__(preprocessor_mod.Qwen3OmniPreprocessor)
     pre.processor = processor
-    pre.thread_processors = preprocessor_mod.ThreadProcessors(pre.processor, copies=0)
+    pre.request_processors = preprocessor_mod.ThreadProcessors(pre.processor, copies=0)
     pre.max_seq_len = None
     for name in (
         "default_video_fps",

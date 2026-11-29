@@ -60,7 +60,7 @@ def audio_preprocessor() -> Qwen3OmniPreprocessor:
     preprocessor.processor.apply_chat_template.side_effect = (
         template_processor.apply_chat_template
     )
-    preprocessor.thread_processors = ThreadProcessors(preprocessor.processor, copies=0)
+    preprocessor.request_processors = ThreadProcessors(preprocessor.processor, copies=0)
     return preprocessor
 
 

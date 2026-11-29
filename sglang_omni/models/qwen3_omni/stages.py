@@ -1266,8 +1266,9 @@ def create_preprocessing_executor(
             if video_decode_threads is None
             else video_decode_threads
         ),
-        # note (ratish): each video's frame thread and each thread running requests without video calls the HF processor, so all but one of them get a copy.
-        processor_copies=video_request_worker_count + max(max_concurrency, 1) - 1,
+        # note (ratish): the threads running requests off the video lane call the HF processor beside each other and beside every video's frame thread, so each frame thread gets a copy and all request threads but one, which keeps the shared processor as the stage without a video lane does.
+        request_processor_copies=max(max_concurrency, 1) - 1,
+        video_lane_processor_copies=video_request_worker_count,
     )
 
     if max_running_video_requests == 0 and max_concurrency <= 1:
