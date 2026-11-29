@@ -271,6 +271,7 @@ def failure_paths() -> Client:
 CELLS: dict[str, tuple[Client, ...]] = {
     "warm": (speech(16, max_samples=64), videomme(8, max_samples=16)),
     "speech_c16": (speech(16),),
+    "speech_c64": (speech(64),),
     "speech_open_beside_video": (
         speech(64, rate=8),
         videomme(8, rate=1, background=True),
