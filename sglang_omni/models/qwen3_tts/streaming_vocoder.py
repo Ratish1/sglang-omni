@@ -1556,7 +1556,6 @@ class Qwen3TTSStreamingVocoderScheduler(
             if (
                 isinstance(params, Mapping)
                 and INITIAL_CODEC_CHUNK_FRAMES_PARAM in params
-                and state.total_frames == 0
             ):
                 state.initial_chunk_frames = resolve_initial_codec_chunk_frames(
                     params,
