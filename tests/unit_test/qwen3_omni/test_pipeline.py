@@ -3307,11 +3307,11 @@ def test_preprocessing_runs_no_more_videos_than_its_limit_or_the_stage_cpus(
         "media_intraop_threads",
     ),
     [
-        (8, 6, None, (6, 3), 2, 1, 1),
+        (8, 6, None, (6, 3), 2, 4, 1),
         (8, 14, None, (14, 7), 2, 4, 1),
         (8, 30, None, (16, 15), 2, 8, 5),
         (2, 64, 5, (5, 5), 2, 2, 2),
-        (8, 2, None, (2, 1), 2, 1, 1),
+        (8, 2, None, (2, 1), 2, 4, 1),
     ],
 )
 def test_preprocessing_video_lane_splits_the_stage_cpus_among_its_threads(
@@ -3467,7 +3467,8 @@ def test_preprocessing_video_lane_leaves_later_threads_the_process_intraop_threa
         (56, 8, 1, 8, 7, 1),
         (40, 8, 3, 8, 3, 1),
         (64, 2, 1, 2, 2, 2),
-        (6, 8, 1, 2, 1, 1),
+        (112, 112, 1, 8, 14, 1),
+        (6, 8, 1, 2, 4, 1),
         (112, 1, 1, 8, 1, 1),
     ],
 )
@@ -3479,7 +3480,7 @@ def test_lane_intraop_threads_keep_the_stage_openmp_threads_within_its_cpus(
     frame_intraop_threads: int,
     media_intraop_threads: int,
 ) -> None:
-    """The video lane's frame and media threads each held an OpenMP team splitting the stage's CPUs, so with the request thread's team the process held more OpenMP threads than CPUs, libgomp cut every worker's spin to 100 rounds, and each request's parallel ops woke sleeping workers."""
+    """The video lane's frame and media threads each held an OpenMP team splitting the stage's CPUs, so with the request thread's team the process held more OpenMP threads than CPUs, libgomp cut every worker's spin to 100 rounds, and each request's parallel ops woke sleeping workers. Held within the CPUs alone, a stage whose request thread holds them all gave its frame threads one torch thread, so a lone video's HF processor ran on one thread where a stage without a video lane, already past the CPUs once it loads a video, runs it on all of them."""
     assert qwen_stages.lane_intraop_threads(
         stage_cpu_count=stage_cpu_count,
         stage_intraop_threads=stage_intraop_threads,
@@ -3491,10 +3492,10 @@ def test_lane_intraop_threads_keep_the_stage_openmp_threads_within_its_cpus(
     lane_workers = video_request_worker_count * (
         frame_intraop_threads - 1 + media_intraop_threads - 1
     )
+    request_workers = request_worker_count * (stage_intraop_threads - 1)
     if lane_workers:
-        assert (
-            1 + request_worker_count * (stage_intraop_threads - 1) + lane_workers
-            <= stage_cpu_count
+        assert 1 + request_workers + lane_workers <= max(
+            stage_cpu_count, 1 + 2 * request_workers
         )
     else:
         pass

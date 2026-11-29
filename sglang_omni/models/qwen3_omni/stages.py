@@ -1080,16 +1080,12 @@ def lane_intraop_threads(
     request_worker_count: int,
     video_request_worker_count: int,
 ) -> LaneIntraopThreads:
-    """The video lane's OpenMP teams from the CPUs that the teams of the threads running requests without video leave, the frame threads' first and the media threads' from the rest.
+    """The video lane's OpenMP teams from the workers the stage can hold beside the teams of the threads running requests without video, the frame threads' first and the media threads' from the rest.
 
-    libgomp counts the workers of every thread's team, and once they outnumber the process's CPUs it cuts each worker's spin before sleeping from 300,000 rounds to 100 (GOMP_SPINCOUNT), so every team wakes its workers for each parallel op. Each thread running requests without video holds a team of the stage's intra-op threads, and those requests load their media without torch ops. The frame threads resize frames and run the HF processor, the media threads read a video's frames and join its decoders' shares, and the lane's request and decode threads run torch on one thread.
+    libgomp counts the workers of every thread's team, and once they outnumber the process's CPUs it cuts each worker's spin before sleeping from 300,000 rounds to 100 (GOMP_SPINCOUNT), so every team wakes its workers for each parallel op. Each thread running requests without video holds a team of the stage's intra-op threads, and those requests load their media without torch ops. A stage without a video lane runs a video on such a thread and loads it on a media decode thread with a team of its own, so where that already passes the CPUs the lane keeps within it instead. The frame threads resize frames and run the HF processor, the media threads read a video's frames and join its decoders' shares, and the lane's request and decode threads run torch on one thread.
     """
-    free_workers = max(
-        stage_cpu_count
-        - 1
-        - max(request_worker_count, 1) * (stage_intraop_threads - 1),
-        0,
-    )
+    request_workers = max(request_worker_count, 1) * (stage_intraop_threads - 1)
+    free_workers = max(stage_cpu_count - 1 - request_workers, request_workers)
     frame = team_within(free_workers, video_request_worker_count, stage_intraop_threads)
     media = team_within(
         free_workers - video_request_worker_count * (frame - 1),
