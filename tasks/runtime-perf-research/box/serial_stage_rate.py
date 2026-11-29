@@ -16,6 +16,7 @@ import json
 import os
 import re
 import resource
+import statistics
 import threading
 import time
 from pathlib import Path
@@ -277,6 +278,12 @@ def main() -> None:
         help="Video-MME CI requests sent at once before the passes, as the served warm cell sends videos",
     )
     parser.add_argument(
+        "--lone-videos",
+        type=int,
+        default=0,
+        help="Video-MME CI requests sent one at a time after the warm videos, each timed alone",
+    )
+    parser.add_argument(
         "--thread-stats",
         action="store_true",
         help="per thread group, threads and context switches over each modality's drain",
@@ -308,6 +315,25 @@ def main() -> None:
         if args.warm_videos
         else None
     )
+    lone = None
+    if args.lone_videos:
+        if call_clock is not None:
+            call_clock.restart()
+        else:
+            pass
+        lone_ms = [
+            1e3
+            / drain(scheduler, f"lone-video-{index}", [video])["requests_per_second"]
+            for index, video in enumerate(warm_videos(args.lone_videos))
+        ]
+        lone = {
+            "count": len(lone_ms),
+            "median_ms": round(statistics.median(lone_ms), 1),
+            "mean_ms": round(statistics.fmean(lone_ms), 1),
+            **({} if call_clock is None else call_clock.totals(len(lone_ms))),
+        }
+    else:
+        pass
     gc_clock = GcClock()
     passes = []
     for index in range(PASSES):
@@ -350,6 +376,7 @@ def main() -> None:
                 "requests_per_second": warm["requests_per_second"],
             }
         ),
+        "lone_videos": lone,
         "cpus": len(os.sched_getaffinity(0)),
         "omp": os.environ.get("OMP_NUM_THREADS"),
         "peak_rss_gb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6,
