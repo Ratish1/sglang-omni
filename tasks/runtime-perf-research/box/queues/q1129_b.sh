@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 11-29 lease, node-0001, after q1129_a: the verification loop over every Qwen3-Omni path #3452's code reaches, main
+# 11-29 lease, node-0001, after q1129_c: the verification loop over every Qwen3-Omni path #3452's code reaches, main
 # 3718a9855 against dev 9d45b85a8 (the PR merged on that main), same-time pairs on the two cards, swapped.
 #   unit  the suites the diff reaches, on dev, no server up
 #   m1    colocated H200 config: speech alone, speech beside video open and closed loop, video text and speech output,
@@ -12,7 +12,7 @@ K=/workspace/kit/tasks/runtime-perf-research/box
 M=/workspace/main D=/workspace/dev
 export SGLANG_OMNI_STARTUP_TIMEOUT=3600
 log() { echo "$* $(date -u +%T)" >> $O/queue.log; }
-until grep -q "q1129_a done" $O/queue.log; do sleep 30; done
+until grep -q "q1129_c done" $O/queue.log; do sleep 30; done
 log "q1129_b start"
 cd $D
 PYTHONPATH=$D python3 -m pytest -q -p no:cacheprovider tests/unit_test/qwen3_omni tests/unit_test/preprocessing \
