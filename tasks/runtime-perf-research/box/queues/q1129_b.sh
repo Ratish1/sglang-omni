@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 11-29 lease, node-0001, after q1129_c: the verification loop over every Qwen3-Omni path #3452's code reaches, main
+# 11-29 lease, node-0001, after q1129_d: the verification loop over every Qwen3-Omni path #3452's code reaches, main
 # 3718a9855 against dev 9d45b85a8 (the PR merged on that main), same-time pairs on the two cards, swapped.
 #   unit  the suites the diff reaches and the config matrix, on dev2 18b31e7c0 (dev with the video threads and processor
 #         copies sized from the stage's CPUs once and the limit validated; no served path the cells use changes)
@@ -13,7 +13,7 @@ K=/workspace/kit/tasks/runtime-perf-research/box
 M=/workspace/main D=/workspace/dev D2=/workspace/dev2
 export SGLANG_OMNI_STARTUP_TIMEOUT=3600
 log() { echo "$* $(date -u +%T)" >> $O/queue.log; }
-until grep -q "q1129_c done" $O/queue.log; do sleep 30; done
+until grep -q "q1129_d done" $O/queue.log; do sleep 30; done
 log "q1129_b start"
 cd $D2
 PYTHONPATH=$D2 python3 -m pytest -q -p no:cacheprovider tests/unit_test/qwen3_omni tests/unit_test/preprocessing \
