@@ -28,6 +28,7 @@ from sglang_omni.models.qwen3_omni.request_builders import (
     resolve_thinker_next_stages,
     resolve_thinker_stream_done_targets,
     should_generate_audio_output,
+    thinker_row_feeds_talker,
 )
 from sglang_omni.pipeline.stage.runtime import Stage
 from sglang_omni.pipeline.stage.stream_queue import StreamItem
@@ -166,6 +167,31 @@ def test_qwen_thinker_stream_builder_sends_the_token_id_to_each_target(
         assert message.data.device.type == "cpu"
         assert message.data.tolist() == [11]
         assert message.metadata == {"token_id": 11}
+
+
+@pytest.mark.parametrize(
+    ("output_modalities", "feeds_talker"),
+    [(["text"], False), (["text", "audio"], True), (None, True)],
+)
+def test_qwen_thinker_row_feeds_the_talker_when_the_stream_builder_sends_it_there(
+    output_modalities: list[str] | None, feeds_talker: bool
+):
+    builder = make_thinker_stream_output_builder(
+        speech_enabled=True, prompt_hidden_store=None
+    )
+    req_data = SimpleNamespace(
+        req=SimpleNamespace(inflight_middle_chunks=0),
+        stage_payload=thinker_stage_payload(output_modalities, stream=False),
+    )
+
+    assert thinker_row_feeds_talker(SimpleNamespace(omni_data=req_data)) is (
+        feeds_talker
+    )
+    assert bool(builder("req-1", req_data, SimpleNamespace(data=11))) is feeds_talker
+
+
+def test_qwen_thinker_row_without_request_data_feeds_no_talker():
+    assert not thinker_row_feeds_talker(SimpleNamespace(omni_data=None))
 
 
 @pytest.mark.parametrize(

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, TypedDict, overload
 
 import torch
 import xxhash
+from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.tokenizer.tiktoken_tokenizer import TiktokenTokenizer
 from transformers import PreTrainedTokenizerBase
@@ -1157,6 +1158,16 @@ def apply_thinker_result(
     state.thinker_out = thinker_out
     state.engine_outputs[stage_name] = thinker_out
     return thinker_out
+
+
+def thinker_row_feeds_talker(request: Req) -> bool:
+    """Whether a thinker row streams its tokens to the talker, as make_thinker_stream_output_builder decides on a speech server."""
+    request_data = request.omni_data
+    return (
+        request_data is not None
+        and request_data.stage_payload is not None
+        and should_generate_audio_output(request_data.stage_payload)
+    )
 
 
 def make_thinker_stream_output_builder(

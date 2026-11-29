@@ -7,7 +7,10 @@ from typing import TYPE_CHECKING, Literal
 
 from sglang_omni.models.qwen3_omni.components.talker_prefill import TalkerPrefillBuilder
 from sglang_omni.models.qwen3_omni.talker_session import QwenTalkerSessionAdapter
-from sglang_omni.models.qwen3_omni.thinker_session import QwenThinkerSessionAdapter
+from sglang_omni.models.qwen3_omni.thinker_session import (
+    CODEC_FRAME_MS,
+    QwenThinkerSessionAdapter,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -46,6 +49,7 @@ def create_thinker_scheduler(
     from sglang_omni.models.qwen3_omni.request_builders import (
         make_thinker_scheduler_adapters,
         make_thinker_stream_output_builder,
+        thinker_row_feeds_talker,
     )
     from sglang_omni.models.qwen3_omni.thinker_model_runner import (
         Qwen3OmniThinkerModelRunner,
@@ -221,6 +225,9 @@ def create_thinker_scheduler(
             else None
         ),
         continuation_aware_admission=continuation_aware_admission,
+        # note (ratish): the talker reads one thinker token for each codec frame it speaks, so a thinker step longer than a frame leaves its audio behind playback until decode rounds catch up.
+        streaming_frame_s=CODEC_FRAME_MS / 1000 if speech_enabled else None,
+        feeds_streaming_consumer=thinker_row_feeds_talker if speech_enabled else None,
     )
     if session_adapter is not None:
         session_adapter.outbox = scheduler.outbox

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import queue as _queue_mod
 import threading
 import time
@@ -27,7 +28,7 @@ from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass
 from functools import partial
 from itertools import islice
-from typing import Callable, Generic, Literal
+from typing import Callable, Generic, Literal, Protocol
 
 import sglang.srt.runtime_context as runtime_context
 import torch
@@ -306,6 +307,12 @@ class DecodeBatchState:
     pending_chunked_abort_request: Req | None = None
 
 
+class FeedsStreamingConsumer(Protocol):
+    """Whether a request's tokens go to a consumer that plays one frame for each of them."""
+
+    def __call__(self, request: Req) -> bool: ...
+
+
 class OmniSchedulerArguments(TypedDict, Generic[RequestDataT], total=False):
     tp_worker: ModelWorker
     tree_cache: BasePrefixCache
@@ -345,6 +352,8 @@ class OmniSchedulerArguments(TypedDict, Generic[RequestDataT], total=False):
     early_request_builds: bool
     shutdown_callback: Callable[[], None] | None
     continuation_aware_admission: bool
+    streaming_frame_s: float | None
+    feeds_streaming_consumer: FeedsStreamingConsumer | None
 
 
 class OmniScheduler(Generic[RequestDataT]):
@@ -430,6 +439,8 @@ class OmniScheduler(Generic[RequestDataT]):
         early_request_builds: bool = False,
         shutdown_callback: Callable[[], None] | None = None,
         continuation_aware_admission: bool = True,
+        streaming_frame_s: float | None = None,
+        feeds_streaming_consumer: FeedsStreamingConsumer | None = None,
     ) -> None:
         self.inbox: _queue_mod.Queue[IncomingMessage] = _queue_mod.Queue()
         self.outbox: _queue_mod.Queue[OutgoingMessage] = _queue_mod.Queue()
@@ -674,6 +685,16 @@ class OmniScheduler(Generic[RequestDataT]):
             get_schedule().prefill_decode_interval_min_bs
         )
         self._prefill_decode_interval_remaining = 0  # noqa: leading-underscore
+        if (streaming_frame_s is None) != (feeds_streaming_consumer is None):
+            raise ValueError(
+                "streaming_frame_s and feeds_streaming_consumer are set together"
+            )
+        else:
+            pass
+        self.streaming_frame_s = streaming_frame_s
+        self.feeds_streaming_consumer = feeds_streaming_consumer
+        self.last_step_result_s: float | None = None
+        self.decode_period_s: float | None = None
         self.processed_tokens_counter = 0
 
         # Schedule policy
@@ -3080,6 +3101,62 @@ class OmniScheduler(Generic[RequestDataT]):
                 req.skip_radix_cache_insert = True
             else:
                 pass
+        if self.streaming_frame_s is not None:
+            self.defer_prefill_for_streaming_rows(batch)
+        else:
+            pass
+
+    def defer_prefill_for_streaming_rows(self, batch: ScheduleBatch) -> None:
+        """After a prefill step longer than a frame, defer prefill for the decode rounds that bring a streaming row back to a token a frame."""
+        now_s = time.monotonic()
+        step_started_s = (
+            batch.launch_ts
+            if batch.after_idle_gap or self.last_step_result_s is None
+            else self.last_step_result_s
+        )
+        self.last_step_result_s = now_s
+        step_period_s = now_s - step_started_s
+        if batch.forward_mode.is_decode():
+            self.decode_period_s = step_period_s
+            return
+        elif not batch.forward_mode.is_extend():
+            return
+        elif not any(
+            req.output_ids and not req.finished() and self.feeds_streaming_consumer(req)
+            for req in (*batch.reqs, *self.running_batch.reqs)
+        ):
+            return
+        else:
+            pass
+        frame_s = self.streaming_frame_s
+        # note (ratish): every row decoding in a step gets one token, so a step of P seconds leaves a streaming row P - frame behind and each later decode round of D seconds wins back frame - D; a round no faster than a frame wins nothing back.
+        if (
+            step_period_s > frame_s
+            and self.decode_period_s is not None
+            and self.decode_period_s < frame_s
+        ):
+            rounds = math.ceil(
+                (step_period_s - frame_s) / (frame_s - self.decode_period_s)
+            )
+        else:
+            rounds = 0
+        if self.tp_size > 1:
+            # note (ratish): each rank times its own steps, and every rank must defer the same rounds to pick the same batches.
+            rounds_tensor = torch.tensor([rounds], dtype=torch.int64)
+            torch.distributed.all_reduce(
+                rounds_tensor,
+                op=torch.distributed.ReduceOp.MAX,
+                group=self.tp_cpu_group,
+            )
+            rounds = int(rounds_tensor.item())
+        else:
+            pass
+        armed_rounds = (
+            self._prefill_decode_interval_remaining
+        )  # noqa: leading-underscore  # upstream's prefill decode interval counter
+        self._prefill_decode_interval_remaining = max(
+            armed_rounds, rounds
+        )  # noqa: leading-underscore  # upstream's prefill decode interval counter
 
     def stamp_batch_launch(self, batch) -> None:
         """Mirror upstream per-forward bookkeeping for custom runner paths."""
