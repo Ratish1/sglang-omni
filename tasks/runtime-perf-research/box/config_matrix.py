@@ -19,8 +19,11 @@ import tempfile
 import traceback
 from pathlib import Path
 
+import torch
+
 from sglang_omni.cli.config import resolve_sources
 from sglang_omni.config.runtime import resolve_stage_factory_args
+from sglang_omni.utils.cpu import effective_cpu_count
 from sglang_omni.utils.imports import import_string
 
 MODEL_PATH = "Qwen/Qwen3-Omni-30B-A3B-Instruct"
@@ -33,13 +36,42 @@ def pool_workers(executor: object) -> int | None:
     return getattr(executor, "_max_workers", None)
 
 
+def pool_intraop_threads(executor: object) -> int | None:
+    """The torch intra-op threads a task on the pool runs with, or None for no pool."""
+    submit = getattr(executor, "submit", None)
+    return None if submit is None else submit(torch.get_num_threads).result()
+
+
+def copies(processors: object) -> int | None:
+    return None if processors is None else processors.copies.qsize()
+
+
 def describe(scheduler: object) -> dict[str, object]:
     preprocessor = getattr(scheduler, "preprocessor", None) or getattr(
         getattr(scheduler, "hooks", None), "preprocessor", None
     )
-    thread_processors = getattr(preprocessor, "thread_processors", None)
+    request_processors = getattr(preprocessor, "request_processors", None)
     frame_pool = getattr(scheduler, "frame_pool", None)
+    lane_pools = {
+        "video_request": getattr(scheduler, "video_executor", None),
+        "media": getattr(scheduler, "media_executor", None),
+        "frame": getattr(frame_pool, "frame_executor", None),
+        "decode": getattr(frame_pool, "decode_executor", None),
+    }
     return {
+        "stage_cpus": effective_cpu_count(),
+        "request_processor_copies": copies(
+            request_processors
+            if request_processors is not None
+            else getattr(preprocessor, "thread_processors", None)
+        ),
+        "video_lane_processor_copies": copies(
+            getattr(preprocessor, "video_lane_processors", None)
+        ),
+        "intraop_threads": {
+            name: pool_intraop_threads(executor)
+            for name, executor in lane_pools.items()
+        },
         "scheduler": type(scheduler).__name__,
         "max_concurrency": getattr(scheduler, "max_concurrency", None),
         "video_request_threads": pool_workers(
@@ -49,9 +81,6 @@ def describe(scheduler: object) -> dict[str, object]:
         "media_threads": pool_workers(getattr(scheduler, "media_executor", None)),
         "frame_threads": pool_workers(getattr(frame_pool, "frame_executor", None)),
         "decode_threads": pool_workers(getattr(frame_pool, "decode_executor", None)),
-        "processor_copies": (
-            None if thread_processors is None else thread_processors.copies.qsize()
-        ),
         "video_decode_threads": getattr(preprocessor, "video_decode_threads", None),
     }
 
