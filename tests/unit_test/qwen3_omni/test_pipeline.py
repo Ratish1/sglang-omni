@@ -77,6 +77,7 @@ from sglang_omni.models.qwen3_omni.request_builders import (
 from sglang_omni.preprocessing import video as video_mod
 from sglang_omni.preprocessing.audio import decode_audio_bytes, ensure_audio_list_async
 from sglang_omni.preprocessing.resource_connector import (
+    MEDIA_DECODE_THREADS,
     FramePool,
     MultiModalResourceConnector,
 )
@@ -3303,10 +3304,11 @@ def test_preprocessing_runs_no_more_videos_than_its_limit_or_the_stage_cpus(
         "video_decode_threads",
         "decode_threads",
         "frame_workers",
-        "lane_intraop_threads",
+        "frame_intraop_threads",
     ),
     [
-        (8, 6, None, (6, 3), 2, 3),
+        (8, 6, None, (6, 3), 2, 1),
+        (8, 70, None, (16, 16), 2, 4),
         (2, 64, 5, (5, 5), 2, 2),
         (8, 2, None, (2, 1), 2, 1),
     ],
@@ -3317,7 +3319,7 @@ def test_preprocessing_video_lane_splits_the_stage_cpus_among_its_threads(
     video_decode_threads: int | None,
     decode_threads: tuple[int, int],
     frame_workers: int,
-    lane_intraop_threads: int,
+    frame_intraop_threads: int,
 ) -> None:
     first_entered, first_release = threading.Event(), threading.Event()
     lanes: dict[str, tuple[int, int, int, int]] = {}
@@ -3370,8 +3372,8 @@ def test_preprocessing_video_lane_splits_the_stage_cpus_among_its_threads(
         request_id: (
             request_decode_threads,
             frame_workers,
-            lane_intraop_threads,
-            lane_intraop_threads,
+            frame_intraop_threads,
+            1,
         )
         for request_id, request_decode_threads in zip(
             ("first", "second"), decode_threads
@@ -3413,13 +3415,14 @@ def test_preprocessing_video_lane_leaves_later_threads_the_process_intraop_threa
                 intraop_threads_seen["media"] = video_lane.media_executor.submit(
                     torch.get_num_threads
                 ).result()
+                intraop_threads_seen["video"] = torch.get_num_threads()
             return payload.request_id
 
     scheduler = qwen_stages.PreprocessingScheduler(
         Preprocessor(),
         video_request_worker_count=2,
         stage_intraop_threads=lane_intraop_threads,
-        stage_cpu_count=2 * lane_intraop_threads,
+        stage_cpu_count=64 * lane_intraop_threads,
         video_decode_threads=None,
     )
     worker = threading.Thread(target=scheduler.start, daemon=True)
@@ -3440,10 +3443,57 @@ def test_preprocessing_video_lane_leaves_later_threads_the_process_intraop_threa
     assert intraop_threads_seen == {
         "frames": lane_intraop_threads,
         "decode": 1,
-        "media": lane_intraop_threads,
+        "media": 1,
+        "video": 1,
         "scheduler": process_intraop_threads,
         "later": process_intraop_threads,
     }
+
+
+@pytest.mark.parametrize(
+    (
+        "stage_cpu_count",
+        "stage_intraop_threads",
+        "request_worker_count",
+        "video_request_worker_count",
+        "frame_intraop_threads",
+    ),
+    [
+        (112, 8, 1, 8, 7),
+        (112, 8, 3, 8, 5),
+        (224, 8, 1, 8, 8),
+        (64, 2, 1, 2, 2),
+        (6, 8, 1, 2, 1),
+        (112, 1, 1, 8, 1),
+    ],
+)
+def test_frame_intraop_threads_keep_the_stage_openmp_threads_within_its_cpus(
+    stage_cpu_count: int,
+    stage_intraop_threads: int,
+    request_worker_count: int,
+    video_request_worker_count: int,
+    frame_intraop_threads: int,
+) -> None:
+    """The video lane's frame and media threads each held an OpenMP team splitting the stage's CPUs, so with the request thread's team the process held more OpenMP threads than CPUs, libgomp cut every worker's spin to 100 rounds, and each request's parallel ops woke sleeping workers."""
+    assert (
+        qwen_stages.frame_intraop_threads(
+            stage_cpu_count=stage_cpu_count,
+            stage_intraop_threads=stage_intraop_threads,
+            request_worker_count=request_worker_count,
+            video_request_worker_count=video_request_worker_count,
+        )
+        == frame_intraop_threads
+    )
+    held_workers = (request_worker_count + MEDIA_DECODE_THREADS) * (
+        stage_intraop_threads - 1
+    )
+    if frame_intraop_threads > 1:
+        assert (
+            1 + held_workers + video_request_worker_count * (frame_intraop_threads - 1)
+            <= stage_cpu_count
+        )
+    else:
+        pass
 
 
 def test_preprocessing_video_answers_a_failure_outside_its_preprocessing_and_frees_its_slot(

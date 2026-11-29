@@ -48,7 +48,7 @@ from sglang_omni.models.qwen3_omni.request_builders import (
     apply_encoder_result,
     build_encoder_request,
 )
-from sglang_omni.preprocessing.resource_connector import FramePool
+from sglang_omni.preprocessing.resource_connector import MEDIA_DECODE_THREADS, FramePool
 from sglang_omni.preprocessing.video import reader_ffmpeg_threads
 from sglang_omni.profiler.event_recorder import emit as _emit_event
 from sglang_omni.proto import StagePayload
@@ -1060,6 +1060,30 @@ def thread_pool_with_intraop_threads(
     return thread_pool
 
 
+def frame_intraop_threads(
+    *,
+    stage_cpu_count: int,
+    stage_intraop_threads: int,
+    request_worker_count: int,
+    video_request_worker_count: int,
+) -> int:
+    """Intra-op threads for each video lane frame thread: the CPUs left after the OpenMP teams the stage's other threads may hold.
+
+    libgomp counts the workers of every thread's team, and once they outnumber the process's CPUs it cuts each worker's spin before sleeping from 300,000 rounds to 100 (GOMP_SPINCOUNT), so every team wakes its workers for each parallel op. The threads running requests and the media decode threads may each hold a team of the stage's intra-op threads.
+    """
+    held_workers = (max(request_worker_count, 1) + MEDIA_DECODE_THREADS) * (
+        stage_intraop_threads - 1
+    )
+    free_workers = max(stage_cpu_count - 1 - held_workers, 0)
+    return max(
+        1,
+        min(
+            stage_intraop_threads,
+            1 + free_workers // video_request_worker_count,
+        ),
+    )
+
+
 class PreprocessingScheduler(SimpleScheduler[StagePayload, StagePayload]):
     """Run requests without video in arrival order on the scheduler thread, or on request_worker_count threads above one, and a request with video on the video lane, so no request behind it waits for its media loads or its CPU work."""
 
@@ -1085,18 +1109,21 @@ class PreprocessingScheduler(SimpleScheduler[StagePayload, StagePayload]):
         )
         self.preprocessor = preprocessor
         # note (ratish): Linux keeps 15 bytes of a thread's name, so the video lane's pools take short prefixes that stay apart in top and traces.
-        self.video_executor = ThreadPoolExecutor(
+        # note (ratish): only the frame threads hold OpenMP teams on the video lane, so its request and media threads run torch ops on one thread.
+        self.video_executor = thread_pool_with_intraop_threads(
             max_workers=video_request_worker_count,
+            intraop_threads=1,
             thread_name_prefix="prep-video",
-            initializer=name_native_thread,
         )
-        # note (ratish): a lone video's frame slices keep every frame thread busy at once, so the frame threads split the stage's CPUs, each with at most the stage's intra-op threads.
-        video_intraop_threads = min(
-            stage_intraop_threads, stage_cpu_count // video_request_worker_count
+        video_intraop_threads = frame_intraop_threads(
+            stage_cpu_count=stage_cpu_count,
+            stage_intraop_threads=stage_intraop_threads,
+            request_worker_count=request_worker_count,
+            video_request_worker_count=video_request_worker_count,
         )
         self.media_executor = thread_pool_with_intraop_threads(
             max_workers=video_request_worker_count,
-            intraop_threads=video_intraop_threads,
+            intraop_threads=1,
             thread_name_prefix="prep-media",
         )
         # note (ratish): a split video decodes each keyframe group on a decoder of its own beside the reader, so every video running can split into as many decode threads as its FFmpeg threads past the reader's; their torch ops run on one thread, since FFmpeg is their work.
