@@ -52,6 +52,7 @@ def main() -> None:
     parser.add_argument("--cells", required=True)
     parser.add_argument("--blocks", type=int, default=2)
     parser.add_argument("--probe", action="store_true")
+    parser.add_argument("--events", action="store_true")
     parser.add_argument("--cpus-card0", default="0-55,112-167")
     parser.add_argument("--cpus-card1", default="56-111,168-223")
     args = parser.parse_args()
@@ -92,6 +93,7 @@ def main() -> None:
                 "--serve-extra",
                 extras.get(name, ""),
                 *(["--probe"] if args.probe else []),
+                *(["--events"] if args.events else []),
             ]
             with open(out / "pair.log", "a", encoding="utf-8") as log:
                 log.write(

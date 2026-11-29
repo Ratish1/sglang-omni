@@ -432,12 +432,25 @@ def run_cell(
     out: Path,
     serve_log: Path,
     env: dict[str, str],
+    events: bool,
 ) -> bool:
     """Run one cell to the end of its foreground clients; returns whether the server still answers."""
     cell_out = out / name
     cell_out.mkdir(parents=True, exist_ok=True)
     log_start = serve_log.stat().st_size
     baseline.restart_peak_memory(server.pid)
+    if events:
+        baseline.post(
+            port,
+            "/start_request_profile",
+            {
+                "run_id": name,
+                "event_dir": str(cell_out / "events"),
+                "event_buffer_capacity": baseline.EVENT_BUFFER_CAPACITY,
+            },
+        )
+    else:
+        pass
     gpu = GpuPeaks(card)
     started = time.time()
     foreground = {
@@ -485,6 +498,17 @@ def run_cell(
         exit_codes[client_name] = process.returncode
     for client_name, (_, passes, process) in background.items():
         exit_codes[f"{client_name}_stopped_pass{passes}"] = stop_client(process)
+    if events and server.poll() is None:
+        baseline.post(port, "/stop_request_profile", {"run_id": name})
+        # note (ratish): each process writes its events at idle priority and its status file last, so the next cell's load would delay them.
+        flush_deadline = time.monotonic() + baseline.EVENT_FLUSH_TIMEOUT_S
+        events_dir = cell_out / "events"
+        while time.monotonic() < flush_deadline and len(
+            list(events_dir.glob("run_status_*.json"))
+        ) < len(list(events_dir.glob("events_*.jsonl"))):
+            time.sleep(1.0)
+    else:
+        pass
     (cell_out / "gpu.json").write_text(json.dumps(gpu.stop()), encoding="utf-8")
     (cell_out / "memory.json").write_text(
         json.dumps(baseline.process_memory(server.pid)), encoding="utf-8"
@@ -554,6 +578,11 @@ def main() -> None:
         "--probe",
         action="store_true",
         help="boot with hop_probe; set its OMNI_HOP_PROBE_* switches in the environment",
+    )
+    parser.add_argument(
+        "--events",
+        action="store_true",
+        help="record every cell's request events into <cell>/events (/start_request_profile)",
     )
     args = parser.parse_args()
     cells = args.cells.split(",")
@@ -646,6 +675,7 @@ def main() -> None:
                 out=out,
                 serve_log=serve_log,
                 env=client_env,
+                events=args.events,
             ):
                 break
             else:

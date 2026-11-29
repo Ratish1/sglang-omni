@@ -25,8 +25,9 @@ clock of the request event recorder, so records join its events per request.
               feedback row, its next text, the pad that follows the thinker's last text)
   kind "aq"   with OMNI_HOP_PROBE_TALKER_BATCHES=1, each request the talker puts in its waiting queue: its id and
               whether it was retracted from the running batch to free KV
-  kind "req"  with OMNI_HOP_PROBE_TALKER_BATCHES=1, each Qwen3-Omni request at preprocessing: its id and the text of
-              its last message, which joins a benchmark sample to its request id
+  kind "req"  with OMNI_HOP_PROBE_TALKER_BATCHES=1, each Qwen3-Omni request at preprocessing: its id, the text of
+              its last message, which joins a benchmark sample to its request id, and its media (top-level media keys
+              and non-text message part types)
   kind "ts"   with OMNI_HOP_PROBE_THINKER_STEPS=1, each thinker step run on the synchronous path (prefill, mixed, and
               decode below the lookahead size): its forward mode, row request ids, extend tokens and the rows whose
               extend is longer than one token as [row, tokens], from its start (ns0) to the end of its stream output (ns)
@@ -841,6 +842,30 @@ def patch_thinker_runner(module):
     runner.execute = execute_recorded
 
 
+def request_media(inputs):
+    """The media a request carries: its top-level media keys and the types of its non-text message parts."""
+    if not isinstance(inputs, dict):
+        return []
+    else:
+        pass
+    media = {
+        key
+        for key in ("images", "videos", "video", "audios", "audio", "audio_bytes")
+        if inputs.get(key) is not None
+    }
+    for message in inputs.get("messages") or []:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):
+            media.update(
+                part.get("type")
+                for part in content
+                if isinstance(part, dict) and part.get("type") not in (None, "text")
+            )
+        else:
+            pass
+    return sorted(media)
+
+
 def patch_preprocessor(module):
     preprocessor = module.Qwen3OmniPreprocessor
     call_impl = preprocessor.call_impl
@@ -857,6 +882,7 @@ def patch_preprocessor(module):
                 "k": "req",
                 "rid": payload.request_id,
                 "text": content[:300] if isinstance(content, str) else None,
+                "media": request_media(payload.request.inputs),
             }
         )
         return await call_impl(self, payload, *read_inputs)
