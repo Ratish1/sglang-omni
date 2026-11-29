@@ -11,6 +11,7 @@ process), and each request's output tensor hashes, so two trees' outputs can be 
 
 import argparse
 import gc
+import glob
 import inspect
 import json
 import os
@@ -144,6 +145,22 @@ class CallClock:
 
 
 SERIAL_THREAD_NAME = "stage-serial"
+
+
+def align(prefix: str, arms: int, stage: str) -> None:
+    """Wait until every arm of a same-time pair reaches stage, so arms sharing a socket measure the same phase over the
+    same seconds; a no-op without a prefix."""
+    if not prefix:
+        return
+    else:
+        pass
+    Path(f"{prefix}.{stage}.{os.getpid()}").touch()
+    deadline = time.monotonic() + 1800
+    while len(glob.glob(f"{glob.escape(prefix)}.{stage}.*")) < arms:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"{arms} arms never all reached {stage}")
+        else:
+            time.sleep(0.05)
 
 
 def override_pool_intraop(threads_by_prefix: dict[str, int]) -> None:
@@ -307,6 +324,12 @@ def main() -> None:
         default="",
         help="prefix=threads,...: the intra-op threads the stage's pool of that thread name prefix runs with, in place of its own (prep-frames, prep-media)",
     )
+    parser.add_argument(
+        "--align",
+        default="",
+        help="a path prefix the arms of a same-time pair share: each waits for the others before its videos and before each modality's drain",
+    )
+    parser.add_argument("--align-arms", type=int, default=2)
     args = parser.parse_args()
     if args.pool_intraop:
         override_pool_intraop(
@@ -340,6 +363,7 @@ def main() -> None:
     worker = threading.Thread(target=run_scheduler, args=(scheduler,), daemon=True)
     worker.start()
     inputs = backlogs()
+    align(args.align, args.align_arms, "videos")
     warm = (
         drain(scheduler, "warm-videos", warm_videos(args.warm_videos))
         if args.warm_videos
@@ -347,6 +371,7 @@ def main() -> None:
     )
     lone = None
     if args.lone_videos:
+        align(args.align, args.align_arms, "lone-videos")
         if call_clock is not None:
             call_clock.restart()
         else:
@@ -375,6 +400,7 @@ def main() -> None:
             pass
         results = {}
         for name, items in inputs.items():
+            align(args.align, args.align_arms, f"pass{index}-{name}")
             gc_clock.restart()
             if call_clock is not None:
                 call_clock.restart()
