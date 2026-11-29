@@ -3,7 +3,7 @@
 usage: PYTHONPATH=<tree> python3 config_matrix.py --out <tree>.json
 
 Sources: the model path alone, each variant (session, text, speech, speech-colocated), --text-only, every
-examples/configs/qwen3_omni*.yaml of the tree, the colocated H200 config with the dotted CLI flags a user passes for the
+examples/configs/qwen3_omni*.yaml and examples/qwen3_omni/*.yaml (the session profiles) of the tree, the colocated H200 config with the dotted CLI flags a user passes for the
 preprocessing limits across their input domain (0, 1, a stage-size value, more than the CPUs, negative, fractional,
 boolean and empty strings), and a YAML file setting them. Each source goes through sglang_omni.cli.config.resolve_sources
 (ConfigManager.merge_config's patch set and resolver) and sglang_omni.config.runtime.resolve_stage_factory_args (the
@@ -117,8 +117,11 @@ def sources(tree: Path, scratch: Path) -> dict[str, dict[str, object]]:
             "text_only": False,
             "argv": [],
         }
-    for config_file in sorted((tree / "examples" / "configs").glob("qwen3_omni*.yaml")):
-        listed[config_file.name] = {
+    for config_file in [
+        *sorted((tree / "examples" / "configs").glob("qwen3_omni*.yaml")),
+        *sorted((tree / "examples" / "qwen3_omni").glob("*.yaml")),
+    ]:
+        listed[str(config_file.relative_to(tree))] = {
             "config_file": str(config_file),
             "variant": None,
             "text_only": False,
