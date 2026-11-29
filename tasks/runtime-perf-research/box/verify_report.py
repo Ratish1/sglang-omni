@@ -31,13 +31,7 @@ RESULT_FILES = {
 }
 PREPROCESSING_THREADS = ("media-decode", "prep-")
 LOG_ROWS = ("traceback", "out_of_memory", "retract", "error")
-HIGHER_IS_BETTER = {
-    "QPS",
-    "accuracy",
-    "answered after",
-    "forms agreeing",
-    "passes completed",
-}
+HIGHER_IS_BETTER = {"QPS", "accuracy", "answered after", "forms agreeing"}
 
 
 def load(path: Path) -> dict:
@@ -229,7 +223,10 @@ def higher_is_better(name: str) -> bool:
 
 def mark(name: str, pairs: list[tuple[float, float]]) -> str:
     """Second arm against the first, block by block."""
-    if not pairs or name.endswith("cell seconds") or name.endswith("healthy after"):
+    # note (ratish): a background client completes passes for as long as the foreground runs, so its count follows the window, not the arm.
+    if not pairs or name.endswith(
+        ("cell seconds", "healthy after", "passes completed")
+    ):
         return ""
     else:
         pass
