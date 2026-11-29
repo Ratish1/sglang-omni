@@ -35,17 +35,20 @@ class StubScheduler:
         self.streaming_frame_s = FRAME_S
         self.feeds_streaming_consumer = lambda request: request.streams
         self.last_step_result_s = None
+        self.decode_seconds_since_prefill = 0.0
+        self.decode_rounds_since_prefill = 0
         self.decode_period_s = None
         self._prefill_decode_interval_remaining = armed_rounds  # noqa: leading-underscore  # upstream's prefill decode interval counter
-
-    @property
-    def deferred_rounds(self) -> int:
-        return (
-            self._prefill_decode_interval_remaining
-        )  # noqa: leading-underscore  # upstream's prefill decode interval counter
         self.running_batch = SimpleNamespace(reqs=[])
         self.tp_size = tp_size
         self.tp_cpu_group = object()
+
+    @property
+    def deferred_rounds(self) -> int:
+        rounds = (
+            self._prefill_decode_interval_remaining
+        )  # noqa: leading-underscore  # upstream's prefill decode interval counter
+        return rounds
 
 
 class Clock:
@@ -88,6 +91,19 @@ def test_prefill_step_defers_prefill_for_the_rounds_a_streaming_row_needs(
     """A 300 ms video prefill step gave a streaming row one token, one 80 ms frame of audio, and prefill ran again on the next round, so the row fell behind playback."""
     scheduler = StubScheduler()
     run_step(scheduler, clock, ForwardMode.DECODE, 0.02, [make_row(streams=True)])
+    run_step(scheduler, clock, ForwardMode.MIXED, 0.3, [make_row(streams=True)])
+
+    assert scheduler.deferred_rounds == 4
+
+
+def test_cadence_is_the_mean_of_the_decode_rounds_since_the_last_prefill(
+    clock: Clock,
+) -> None:
+    """The last decode round alone set the cadence, so one round stalled behind another process's kernels on a shared card deferred prefill for rounds the streaming rows did not need."""
+    scheduler = StubScheduler()
+    run_step(scheduler, clock, ForwardMode.MIXED, 0.05, [make_row(streams=True)])
+    run_step(scheduler, clock, ForwardMode.DECODE, 0.005, [make_row(streams=True)])
+    run_step(scheduler, clock, ForwardMode.DECODE, 0.035, [make_row(streams=True)])
     run_step(scheduler, clock, ForwardMode.MIXED, 0.3, [make_row(streams=True)])
 
     assert scheduler.deferred_rounds == 4

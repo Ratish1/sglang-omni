@@ -694,6 +694,8 @@ class OmniScheduler(Generic[RequestDataT]):
         self.streaming_frame_s = streaming_frame_s
         self.feeds_streaming_consumer = feeds_streaming_consumer
         self.last_step_result_s: float | None = None
+        self.decode_seconds_since_prefill = 0.0
+        self.decode_rounds_since_prefill = 0
         self.decode_period_s: float | None = None
         self.processed_tokens_counter = 0
 
@@ -3117,11 +3119,21 @@ class OmniScheduler(Generic[RequestDataT]):
         self.last_step_result_s = now_s
         step_period_s = now_s - step_started_s
         if batch.forward_mode.is_decode():
-            self.decode_period_s = step_period_s
+            self.decode_seconds_since_prefill += step_period_s
+            self.decode_rounds_since_prefill += 1
             return
         elif not batch.forward_mode.is_extend():
             return
-        elif not any(
+        elif self.decode_rounds_since_prefill:
+            # note (ratish): one round can stall behind another process's kernels on a shared card, so the rows' cadence is the mean of the rounds they got since the last prefill step.
+            self.decode_period_s = (
+                self.decode_seconds_since_prefill / self.decode_rounds_since_prefill
+            )
+            self.decode_seconds_since_prefill = 0.0
+            self.decode_rounds_since_prefill = 0
+        else:
+            pass
+        if not any(
             req.output_ids and not req.finished() and self.feeds_streaming_consumer(req)
             for req in (*batch.reqs, *self.running_batch.reqs)
         ):
