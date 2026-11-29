@@ -106,12 +106,27 @@ def main() -> None:
         default="",
         help="another run's output: print, per modality, the requests whose hashes differ",
     )
+    parser.add_argument(
+        "--copies",
+        type=int,
+        default=None,
+        help="processor copies the factory's preprocessor makes, in place of its own count (a tree with copies)",
+    )
     args = parser.parse_args()
     factory = qwen_stages.create_preprocessing_executor
     kwargs = {"max_seq_len": 32768}
     if args.limit is not None:
         assert "max_running_video_requests" in inspect.signature(factory).parameters
         kwargs["max_running_video_requests"] = args.limit
+    else:
+        pass
+    if args.copies is not None:
+        build_preprocessor = qwen_stages.Qwen3OmniPreprocessor
+        qwen_stages.Qwen3OmniPreprocessor = (
+            lambda **preprocessor_kwargs: build_preprocessor(
+                **{**preprocessor_kwargs, "processor_copies": args.copies}
+            )
+        )
     else:
         pass
     scheduler = factory(MODEL, **kwargs)
@@ -129,6 +144,7 @@ def main() -> None:
     record = {
         "scheduler": type(scheduler).__name__,
         "limit": args.limit,
+        "copies": args.copies,
         "cpus": len(os.sched_getaffinity(0)),
         "omp": os.environ.get("OMP_NUM_THREADS"),
         "peak_rss_gb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6,
