@@ -3304,12 +3304,14 @@ def test_preprocessing_runs_no_more_videos_than_its_limit_or_the_stage_cpus(
         "decode_threads",
         "frame_workers",
         "frame_intraop_threads",
+        "media_intraop_threads",
     ),
     [
-        (8, 6, None, (6, 3), 2, 1),
-        (8, 14, None, (14, 7), 2, 4),
-        (2, 64, 5, (5, 5), 2, 2),
-        (8, 2, None, (2, 1), 2, 1),
+        (8, 6, None, (6, 3), 2, 1, 1),
+        (8, 14, None, (14, 7), 2, 4, 1),
+        (8, 30, None, (16, 15), 2, 8, 5),
+        (2, 64, 5, (5, 5), 2, 2, 2),
+        (8, 2, None, (2, 1), 2, 1, 1),
     ],
 )
 def test_preprocessing_video_lane_splits_the_stage_cpus_among_its_threads(
@@ -3319,6 +3321,7 @@ def test_preprocessing_video_lane_splits_the_stage_cpus_among_its_threads(
     decode_threads: tuple[int, int],
     frame_workers: int,
     frame_intraop_threads: int,
+    media_intraop_threads: int,
 ) -> None:
     first_entered, first_release = threading.Event(), threading.Event()
     lanes: dict[str, tuple[int, int, int, int]] = {}
@@ -3372,7 +3375,7 @@ def test_preprocessing_video_lane_splits_the_stage_cpus_among_its_threads(
             request_decode_threads,
             frame_workers,
             frame_intraop_threads,
-            1,
+            media_intraop_threads,
         )
         for request_id, request_decode_threads in zip(
             ("first", "second"), decode_threads
@@ -3442,7 +3445,7 @@ def test_preprocessing_video_lane_leaves_later_threads_the_process_intraop_threa
     assert intraop_threads_seen == {
         "frames": lane_intraop_threads,
         "decode": 1,
-        "media": 1,
+        "media": lane_intraop_threads,
         "video": 1,
         "scheduler": process_intraop_threads,
         "later": process_intraop_threads,
@@ -3456,37 +3459,41 @@ def test_preprocessing_video_lane_leaves_later_threads_the_process_intraop_threa
         "request_worker_count",
         "video_request_worker_count",
         "frame_intraop_threads",
+        "media_intraop_threads",
     ),
     [
-        (112, 8, 1, 8, 8),
-        (56, 8, 1, 8, 7),
-        (40, 8, 3, 8, 3),
-        (64, 2, 1, 2, 2),
-        (6, 8, 1, 2, 1),
-        (112, 1, 1, 8, 1),
+        (112, 8, 1, 8, 8, 7),
+        (224, 8, 1, 8, 8, 8),
+        (56, 8, 1, 8, 7, 1),
+        (40, 8, 3, 8, 3, 1),
+        (64, 2, 1, 2, 2, 2),
+        (6, 8, 1, 2, 1, 1),
+        (112, 1, 1, 8, 1, 1),
     ],
 )
-def test_frame_intraop_threads_keep_the_stage_openmp_threads_within_its_cpus(
+def test_lane_intraop_threads_keep_the_stage_openmp_threads_within_its_cpus(
     stage_cpu_count: int,
     stage_intraop_threads: int,
     request_worker_count: int,
     video_request_worker_count: int,
     frame_intraop_threads: int,
+    media_intraop_threads: int,
 ) -> None:
     """The video lane's frame and media threads each held an OpenMP team splitting the stage's CPUs, so with the request thread's team the process held more OpenMP threads than CPUs, libgomp cut every worker's spin to 100 rounds, and each request's parallel ops woke sleeping workers."""
-    assert (
-        qwen_stages.frame_intraop_threads(
-            stage_cpu_count=stage_cpu_count,
-            stage_intraop_threads=stage_intraop_threads,
-            request_worker_count=request_worker_count,
-            video_request_worker_count=video_request_worker_count,
-        )
-        == frame_intraop_threads
+    assert qwen_stages.lane_intraop_threads(
+        stage_cpu_count=stage_cpu_count,
+        stage_intraop_threads=stage_intraop_threads,
+        request_worker_count=request_worker_count,
+        video_request_worker_count=video_request_worker_count,
+    ) == qwen_stages.LaneIntraopThreads(
+        frame=frame_intraop_threads, media=media_intraop_threads
     )
-    held_workers = request_worker_count * (stage_intraop_threads - 1)
-    if frame_intraop_threads > 1:
+    lane_workers = video_request_worker_count * (
+        frame_intraop_threads - 1 + media_intraop_threads - 1
+    )
+    if lane_workers:
         assert (
-            1 + held_workers + video_request_worker_count * (frame_intraop_threads - 1)
+            1 + request_worker_count * (stage_intraop_threads - 1) + lane_workers
             <= stage_cpu_count
         )
     else:

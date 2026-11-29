@@ -1060,26 +1060,43 @@ def thread_pool_with_intraop_threads(
     return thread_pool
 
 
-def frame_intraop_threads(
+@dataclass(frozen=True)
+class LaneIntraopThreads:
+    """Intra-op threads for each video lane frame thread and each media thread."""
+
+    frame: int
+    media: int
+
+
+def team_within(free_workers: int, threads: int, max_team: int) -> int:
+    """The largest team, at most max_team, that each of threads threads can start within free_workers more OpenMP workers."""
+    return max(1, min(max_team, 1 + free_workers // threads))
+
+
+def lane_intraop_threads(
     *,
     stage_cpu_count: int,
     stage_intraop_threads: int,
     request_worker_count: int,
     video_request_worker_count: int,
-) -> int:
-    """Intra-op threads for each video lane frame thread: the CPUs left after the OpenMP teams of the threads running requests without video.
+) -> LaneIntraopThreads:
+    """The video lane's OpenMP teams from the CPUs that the teams of the threads running requests without video leave, the frame threads' first and the media threads' from the rest.
 
-    libgomp counts the workers of every thread's team, and once they outnumber the process's CPUs it cuts each worker's spin before sleeping from 300,000 rounds to 100 (GOMP_SPINCOUNT), so every team wakes its workers for each parallel op. Each thread running requests without video holds a team of the stage's intra-op threads, those requests load their media without torch ops, and the lane's other threads run torch on one thread.
+    libgomp counts the workers of every thread's team, and once they outnumber the process's CPUs it cuts each worker's spin before sleeping from 300,000 rounds to 100 (GOMP_SPINCOUNT), so every team wakes its workers for each parallel op. Each thread running requests without video holds a team of the stage's intra-op threads, and those requests load their media without torch ops. The frame threads resize frames and run the HF processor, the media threads read a video's frames and join its decoders' shares, and the lane's request and decode threads run torch on one thread.
     """
-    held_workers = max(request_worker_count, 1) * (stage_intraop_threads - 1)
-    free_workers = max(stage_cpu_count - 1 - held_workers, 0)
-    return max(
-        1,
-        min(
-            stage_intraop_threads,
-            1 + free_workers // video_request_worker_count,
-        ),
+    free_workers = max(
+        stage_cpu_count
+        - 1
+        - max(request_worker_count, 1) * (stage_intraop_threads - 1),
+        0,
     )
+    frame = team_within(free_workers, video_request_worker_count, stage_intraop_threads)
+    media = team_within(
+        free_workers - video_request_worker_count * (frame - 1),
+        video_request_worker_count,
+        stage_intraop_threads,
+    )
+    return LaneIntraopThreads(frame=frame, media=media)
 
 
 class PreprocessingScheduler(SimpleScheduler[StagePayload, StagePayload]):
@@ -1107,13 +1124,12 @@ class PreprocessingScheduler(SimpleScheduler[StagePayload, StagePayload]):
         )
         self.preprocessor = preprocessor
         # note (ratish): Linux keeps 15 bytes of a thread's name, so the video lane's pools take short prefixes that stay apart in top and traces.
-        # note (ratish): only the frame threads hold OpenMP teams on the video lane, so its request and media threads run torch ops on one thread.
         self.video_executor = thread_pool_with_intraop_threads(
             max_workers=video_request_worker_count,
             intraop_threads=1,
             thread_name_prefix="prep-video",
         )
-        video_intraop_threads = frame_intraop_threads(
+        lane_threads = lane_intraop_threads(
             stage_cpu_count=stage_cpu_count,
             stage_intraop_threads=stage_intraop_threads,
             request_worker_count=request_worker_count,
@@ -1121,7 +1137,7 @@ class PreprocessingScheduler(SimpleScheduler[StagePayload, StagePayload]):
         )
         self.media_executor = thread_pool_with_intraop_threads(
             max_workers=video_request_worker_count,
-            intraop_threads=1,
+            intraop_threads=lane_threads.media,
             thread_name_prefix="prep-media",
         )
         # note (ratish): a split video decodes each keyframe group on a decoder of its own beside the reader, so every video running can split into as many decode threads as its FFmpeg threads past the reader's; their torch ops run on one thread, since FFmpeg is their work.
@@ -1139,7 +1155,7 @@ class PreprocessingScheduler(SimpleScheduler[StagePayload, StagePayload]):
             ),
             frame_executor=thread_pool_with_intraop_threads(
                 max_workers=video_request_worker_count,
-                intraop_threads=video_intraop_threads,
+                intraop_threads=lane_threads.frame,
                 thread_name_prefix="prep-frames",
             ),
             frame_workers=video_request_worker_count,
