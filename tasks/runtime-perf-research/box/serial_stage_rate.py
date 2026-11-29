@@ -146,6 +146,20 @@ class CallClock:
 SERIAL_THREAD_NAME = "stage-serial"
 
 
+def override_pool_intraop(threads_by_prefix: dict[str, int]) -> None:
+    """Build the stage's pools of the named thread prefixes on the given intra-op threads (a tree with thread_pool_with_intraop_threads)."""
+    build_pool = qwen_stages.thread_pool_with_intraop_threads
+
+    def build(*, max_workers: int, intraop_threads: int, thread_name_prefix: str):
+        return build_pool(
+            max_workers=max_workers,
+            intraop_threads=threads_by_prefix.get(thread_name_prefix, intraop_threads),
+            thread_name_prefix=thread_name_prefix,
+        )
+
+    qwen_stages.thread_pool_with_intraop_threads = build
+
+
 def run_scheduler(scheduler: object) -> None:
     # note (ratish): a native thread starts with its creator's name, so naming this thread before its first torch op names the OpenMP workers it starts.
     Path(f"/proc/self/task/{threading.get_native_id()}/comm").write_text(
@@ -288,7 +302,23 @@ def main() -> None:
         action="store_true",
         help="per thread group, threads and context switches over each modality's drain",
     )
+    parser.add_argument(
+        "--pool-intraop",
+        default="",
+        help="prefix=threads,...: the intra-op threads the stage's pool of that thread name prefix runs with, in place of its own (prep-frames, prep-media)",
+    )
     args = parser.parse_args()
+    if args.pool_intraop:
+        override_pool_intraop(
+            {
+                prefix: int(threads)
+                for prefix, threads in (
+                    pair.split("=") for pair in args.pool_intraop.split(",")
+                )
+            }
+        )
+    else:
+        pass
     call_clock = CallClock() if args.time_calls else None
     factory = qwen_stages.create_preprocessing_executor
     kwargs = {"max_seq_len": 32768}
@@ -368,6 +398,7 @@ def main() -> None:
         "limit": args.limit,
         "copies": args.copies,
         "freeze": args.freeze,
+        "pool_intraop": args.pool_intraop,
         "warm_videos": (
             None
             if warm is None
