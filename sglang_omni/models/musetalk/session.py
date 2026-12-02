@@ -23,7 +23,6 @@ from sglang_omni.proto.streams import (
     PCM16,
     PCM_F32,
     SESSION_CONTROL,
-    SESSION_INPUT_SAMPLE_RATE_HZ,
     TURN_DONE,
     control_type,
 )
@@ -113,13 +112,11 @@ class SpeechVideoHooks(SessionHooks):
         render_lead_ms: float,
         max_output_lead_ms: float,
         tail_ms: float = 0.0,
-        input_sample_rate_hz: int = SESSION_INPUT_SAMPLE_RATE_HZ,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.renderer = renderer
         self.geometry = renderer.geometry
         self.speech_sample_rate_hz = speech_sample_rate_hz
-        self.input_sample_rate_hz = input_sample_rate_hz
         self.frame_samples = self.geometry.frame_samples
         self.idle_picture = renderer.idle_picture
         self.render_lead = timeline_sample(render_lead_ms)
@@ -173,12 +170,9 @@ class SpeechVideoHooks(SessionHooks):
         with self.lock:
             session = self.sessions[context.session_identity]
             if chunk.format == PCM16 and isinstance(chunk.payload, bytes):
-                start = round(chunk.t_start_ms * self.input_sample_rate_hz / 1000)
                 session.user_end = max(
                     session.user_end,
-                    (start + len(chunk.payload) // 2)
-                    * TIMELINE_RATE_HZ
-                    // self.input_sample_rate_hz,
+                    timeline_sample(chunk.t_start_ms) + len(chunk.payload) // 2,
                 )
                 session.user_end_at = self.clock()
                 session.user_ended = session.user_ended or chunk.eos

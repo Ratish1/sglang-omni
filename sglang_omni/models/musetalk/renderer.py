@@ -28,7 +28,6 @@ from sglang_omni.models.musetalk.node import (
     render_lead_or_chunk_ms,
 )
 from sglang_omni.models.musetalk.session import ChunkGeometry, SpeechVideoHooks
-from sglang_omni.proto.streams import SESSION_INPUT_SAMPLE_RATE_HZ
 from sglang_omni.scheduling.session import DEFAULT_MAX_CONCURRENCY, SessionScheduler
 from sglang_omni.utils.device import device_guard, resolve_device_spec
 
@@ -118,7 +117,6 @@ def create_scheduler(
     chunk_ms: float = DEFAULT_CHUNK_MS,
     render_lead_ms: float | None = None,
     tail_ms: float = 0.0,
-    input_sample_rate_hz: int = SESSION_INPUT_SAMPLE_RATE_HZ,
     max_open_sessions: int = 1,
 ) -> SessionScheduler:
     chunk_frames = round(chunk_ms * FPS / 1000)
@@ -158,7 +156,6 @@ def create_scheduler(
             render_lead_ms=render_lead_or_chunk_ms(chunk_ms, render_lead_ms),
             max_output_lead_ms=max_output_lead_ms,
             tail_ms=tail_ms,
-            input_sample_rate_hz=input_sample_rate_hz,
         ),
         max_open_sessions=max_open_sessions,
         max_concurrency=DEFAULT_MAX_CONCURRENCY,
