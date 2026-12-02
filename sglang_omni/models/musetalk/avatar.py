@@ -77,7 +77,7 @@ class PreparedAvatar:
     def load(cls, directory: str | Path, width: int) -> PreparedAvatar:
         directory = Path(directory)
         names = sorted(
-            (path.name for path in (directory / "full_imgs").iterdir()),
+            (path.name for path in (directory / "full_imgs").glob("*.png")),
             key=lambda name: int(Path(name).stem),
         )
         frames = [
