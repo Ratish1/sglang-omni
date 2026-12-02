@@ -132,6 +132,47 @@ def test_an_avatar_missing_a_frames_latents_is_refused(tmp_path):
         PreparedAvatar.load(tmp_path, 64)
 
 
+class RunsOnLoad:
+    def __init__(self, marker: Path) -> None:
+        self.marker = marker
+
+    def __reduce__(self):
+        return (Path.touch, (self.marker,))
+
+
+def test_an_avatar_whose_boxes_name_a_function_is_refused_and_the_function_does_not_run(
+    tmp_path,
+):
+    """A box file that named a function ran it when the stage loaded the avatar."""
+    write_avatar(tmp_path)
+    with open(tmp_path / "coords.pkl", "wb") as out:
+        pickle.dump([RunsOnLoad(tmp_path / "ran")], out)
+    with pytest.raises(pickle.UnpicklingError, match="lists of integers"):
+        PreparedAvatar.load(tmp_path, 64)
+    assert not (tmp_path / "ran").exists()
+
+
+def test_boxes_of_numpy_values_that_are_not_integers_are_refused(tmp_path):
+    write_avatar(tmp_path)
+    with open(tmp_path / "coords.pkl", "wb") as out:
+        pickle.dump([(np.float64(16.5), 20, 48, 52)] * 2, out)
+    with pytest.raises(pickle.UnpicklingError, match="NumPy f8"):
+        PreparedAvatar.load(tmp_path, 64)
+
+
+@pytest.mark.parametrize("module", ["numpy.core.multiarray", "numpy._core.multiarray"])
+def test_boxes_of_numpy_integers_load_as_the_plain_integers_they_hold(tmp_path, module):
+    write_avatar(tmp_path)
+    boxes = pickle.dumps(
+        [(np.int32(16), 20, np.int64(48), np.int64(52))] * 2, protocol=3
+    )
+    written_by = np.int64(0).__reduce__()[0].__module__
+    (tmp_path / "coords.pkl").write_bytes(
+        boxes.replace(written_by.encode(), module.encode())
+    )
+    assert PreparedAvatar.load(tmp_path, 64).face_boxes == [(16, 20, 48, 52)] * 2
+
+
 class StubModel:
     device = torch.device("cpu")
     dtype = torch.float32

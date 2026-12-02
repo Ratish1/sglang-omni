@@ -5,12 +5,64 @@
 from __future__ import annotations
 
 import pickle
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import torch
 from PIL import Image
+
+NUMPY_SCALAR_MODULES = ("numpy.core.multiarray", "numpy._core.multiarray")
+INTEGER_TYPE_CODE = re.compile("[iu][1248]")
+
+
+class PickledIntegerType:
+    def __init__(self, code: str, align: bool, copy: bool) -> None:
+        self.code = code
+        self.byte_order = "<"
+
+    def __setstate__(
+        self, state: tuple[int, str, None, None, None, int, int, int]
+    ) -> None:
+        self.byte_order = state[1]
+
+
+class PickledInteger(int):
+    def __new__(cls, integer_type: PickledIntegerType, raw: bytes) -> PickledInteger:
+        if INTEGER_TYPE_CODE.fullmatch(integer_type.code) is None:
+            raise pickle.UnpicklingError(
+                f"an avatar's boxes are lists of integers, and this file holds a NumPy {integer_type.code}"
+            )
+        else:
+            return super().__new__(
+                cls,
+                int.from_bytes(
+                    raw,
+                    "big" if integer_type.byte_order == ">" else "little",
+                    signed=integer_type.code[0] == "i",
+                ),
+            )
+
+
+class BoxUnpickler(pickle.Unpickler):
+    def find_class(
+        self, module: str, name: str
+    ) -> type[PickledIntegerType] | type[PickledInteger]:
+        # note (ratish): A prepared avatar is a directory people pass on, and a pickle that names a class or a function runs it while it loads. The NumPy integers that MuseTalk's own preparation writes are read by two stand-ins, so nothing of the file reaches NumPy.
+        if (module, name) == ("numpy", "dtype"):
+            return PickledIntegerType
+        elif module in NUMPY_SCALAR_MODULES and name == "scalar":
+            return PickledInteger
+        else:
+            raise pickle.UnpicklingError(
+                f"an avatar's boxes are lists of integers, and this file names {module}.{name}"
+            )
+
+
+def load_boxes(path: Path) -> list[tuple[int, int, int, int]]:
+    with open(path, "rb") as source:
+        return [tuple(int(v) for v in box) for box in BoxUnpickler(source).load()]
 
 
 @dataclass(kw_only=True)
@@ -32,10 +84,8 @@ class PreparedAvatar:
             Image.open(directory / "full_imgs" / name).convert("RGB") for name in names
         ]
         masks = [Image.open(directory / "mask" / name).convert("L") for name in names]
-        with open(directory / "coords.pkl", "rb") as source:
-            face_boxes = [tuple(int(v) for v in box) for box in pickle.load(source)]
-        with open(directory / "mask_coords.pkl", "rb") as source:
-            crop_boxes = [tuple(int(v) for v in box) for box in pickle.load(source)]
+        face_boxes = load_boxes(directory / "coords.pkl")
+        crop_boxes = load_boxes(directory / "mask_coords.pkl")
         latents = torch.cat(
             torch.load(directory / "latents.pt", map_location="cpu", weights_only=True)
         )
