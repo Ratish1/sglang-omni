@@ -17,7 +17,12 @@ from sglang_omni.models.musetalk.timeline import (
     timeline_sample,
 )
 from sglang_omni.proto.request import OmniRequest, StagePayload
-from sglang_omni.proto.session import ResourceUsage, SessionIdentity, TimedChunk
+from sglang_omni.proto.session import (
+    DEFAULT_MAX_OUTPUT_LEAD_MS,
+    ResourceUsage,
+    SessionIdentity,
+    TimedChunk,
+)
 from sglang_omni.proto.streams import (
     INTERRUPT,
     PCM16,
@@ -121,6 +126,7 @@ class SpeechVideoHooks(SessionHooks):
         self.idle_picture = renderer.idle_picture
         self.render_lead = timeline_sample(render_lead_ms)
         self.tail = timeline_sample(tail_ms)
+        self.max_lead = timeline_sample(DEFAULT_MAX_OUTPUT_LEAD_MS)
         self.clock = clock
         self.sessions: dict[SessionIdentity, SpeechSession] = {}
         # Note (Junnan Li): advance, next_chunk and next_work run with the lock held.
@@ -351,6 +357,12 @@ class SpeechVideoHooks(SessionHooks):
         )
         has_audio = last is None or last.is_done or replies.end(last) >= until
         if not self.speaks(session, start):
+            return None
+        # A chunk renders no further ahead of the user's audio than a reply's audio is delivered ahead of its playback, so its frames leave at the rate they show and an interrupt takes back at most that much.
+        elif (
+            not session.user_ended
+            and session.user_end < start + geometry.chunk_samples - self.max_lead
+        ):
             return None
         # Note (Junnan Li): A chunk waits for its audio only until the user's audio comes within the render lead of it, so its frames stay on time.
         elif (
