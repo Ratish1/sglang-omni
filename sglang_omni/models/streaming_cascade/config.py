@@ -33,7 +33,10 @@ from sglang_omni.models.nemotron3_5_asr.config import (
     Nemotron3_5ASRPipelineConfig,
     Nemotron3_5ASRStageConfig,
 )
-from sglang_omni.models.streaming_cascade.base import ComponentConfig
+from sglang_omni.models.streaming_cascade.base import (
+    SPEECH_SAMPLE_RATE_HZ,
+    ComponentConfig,
+)
 from sglang_omni.models.streaming_cascade.components import COMPONENTS
 from sglang_omni.models.streaming_cascade.dialog import DialogConfig
 from sglang_omni.models.streaming_cascade.generators import OpenAIChatGeneratorConfig
@@ -817,6 +820,7 @@ class StreamingCascadePipelineConfig(AudioSessionPipelineConfig):
         elif stage_name == SPEECH_VIDEO_STAGE:
             return {
                 "max_output_lead_ms": self.max_output_lead_ms,
+                "speech_sample_rate_hz": SPEECH_SAMPLE_RATE_HZ,
             }
         else:
             return super().stage_factory_kwargs(stage_name)

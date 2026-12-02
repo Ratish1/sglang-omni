@@ -51,7 +51,6 @@ SPEECH_VIDEO_NODE = {
     ],
 }
 SPEECH_VIDEO_FACTORY = {
-    "speech_sample_rate_hz": SPEECH_RATE_HZ,
     "width": 512,
     "height": 512,
     "chunk_ms": 200,
@@ -122,6 +121,14 @@ def test_the_musetalk_profile_is_the_inkling_profile_with_a_speech_video_node_on
     (port,) = config.session_ports().plugin_output
     assert (port.params["width"], port.params["height"]) == (512, 512)
     assert port.params["reply_media_wait_ms"] == 200 + 80 + 80
+
+
+def test_the_cascade_gives_the_stage_its_output_lead_and_the_rate_of_its_speech():
+    config = ConfigManager.from_file(str(MUSETALK_PROFILE)).config
+    assert config.stage_factory_kwargs(SPEECH_VIDEO_STAGE) == {
+        "max_output_lead_ms": config.max_output_lead_ms,
+        "speech_sample_rate_hz": SPEECH_RATE_HZ,
+    }
 
 
 def test_only_the_streaming_cascade_offers_the_speech_video_stage():

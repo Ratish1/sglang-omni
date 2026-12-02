@@ -1767,7 +1767,6 @@ which runs MuseTalk's preparation in-process: the S3FD face detector, the DWPose
 | Option | Type | Default | Effect |
 | --- | --- | --- | --- |
 | `avatar_dir` | string | required | The prepared avatar. |
-| `speech_sample_rate_hz` | integer > 0 | required | The rate of the speech node's `pcm_f32le` audio; 24000 for `openai_speech`. |
 | `render_lead_ms` | number ≥ 0 | `chunk_ms` | How far past the frame the node has reached a reply starts, so a reply's first frame is rendered when it is due. |
 | `width`, `height` | integers | 512, 512 | The frame size the port advertises; the avatar scaled to `width` must be `height` high. |
 | `chunk_ms` | number > 0 | `200` | A whole number of 40 ms frames. |

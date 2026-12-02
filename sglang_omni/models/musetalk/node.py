@@ -29,7 +29,6 @@ def render_lead_or_chunk_ms(chunk_ms: float, render_lead_ms: float | None) -> fl
 
 class SpeechVideoFactoryArgs(FactoryArgs):
     avatar_dir: str | None = None
-    speech_sample_rate_hz: int | None = Field(default=None, gt=0)
     width: int | None = Field(default=None, ge=16)
     height: int | None = Field(default=None, ge=16)
     chunk_ms: float | None = Field(default=None, gt=0)
