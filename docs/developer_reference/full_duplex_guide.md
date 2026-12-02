@@ -1300,6 +1300,7 @@ Send 16 kHz mono PCM16 audio at real-time pace as `{"type": "input_audio_buffer.
 | `response.output_text.delta`, `response.output_audio.delta` | Reply text and reply audio, base64 PCM16 at 24 kHz mono. In a profile whose `openai_speech` nodes that publish audio set `skip_screen_blocks`, which `/v1/realtime/capabilities` and `session.updated` report as `skips_screen_blocks`, text between `<screen>` and `</screen>` is for the screen: the reply audio never says it, also when the text arrives as `response.output_audio_transcript.delta` for a session with audio output only. |
 | `sglang.response.progress` | In a profile that publishes its aligner's `session`: `text_end`, the length of the reply text whose audio has been produced, and `audio_ms`, where that audio ends in the reply's audio, so a client can mark the text as it plays. |
 | `sglang.response.heard` | After a `conversation.item.truncate`, in a profile that publishes its dialog's `session`: `text_end`, the length of the cut reply's text the history keeps, sent again whenever the cut moves, so a client can show what the history kept. |
+| `sglang.output_chunk` | In a profile that publishes a plugin format, such as the `jpeg_frame` of the [`speech_video` stage](#stage-speech_video): one chunk of it, as [a plugin format](#plugin-formats) describes. |
 | `response.done` | The reply is complete; `response.status_details.reason` is `stop`, `empty_turn` when the utterance had no words, or `interrupted` when you spoke over it. |
 | `error` | The request or the session failed. |
 
@@ -1499,7 +1500,7 @@ The formats each kind consumes and produces:
 | stage `vad` | `input` | `session` |
 | stage `asr` | `input:pcm16` | `text` |
 
-`session_publish` maps a node to the formats the client receives: `transcript` becomes `conversation.item.input_audio_transcription.*`, `text_delta` becomes `response.output_text.delta`, `pcm_f32le` becomes `response.output_audio.delta` (PCM16), and `session` carries speech boundaries, the response lifecycle and `sglang.response.progress`.
+`session_publish` maps a node to the formats the client receives: `transcript` becomes `conversation.item.input_audio_transcription.*`, `text_delta` becomes `response.output_text.delta`, `pcm_f32le` becomes `response.output_audio.delta` (PCM16), a plugin format such as `jpeg_frame` becomes `sglang.output_chunk`, and `session` carries speech boundaries, the response lifecycle and `sglang.response.progress`.
 
 (command-line-overrides)=
 
@@ -1762,7 +1763,7 @@ The avatar is a directory prepared once from a portrait video, an image or a dir
 python -m sglang_omni.models.musetalk.prepare /path/to/portrait.mp4 /path/to/prepared/avatar
 ```
 
-which runs MuseTalk's preparation in-process: the S3FD face detector, the DWPose landmarks, the BiSeNet face parser and the SD VAE encoder, with weights from their releases. The stage scales the avatar to `width` once at start.
+which runs MuseTalk's preparation in-process: the S3FD face detector, the DWPose landmarks, the BiSeNet face parser and the SD VAE encoder. The DWPose weights come from `yzd-v/DWPose`; the S3FD and BiSeNet weights come from third-party Hugging Face mirrors at pinned revisions, `n0x1103/s3fd`, checked against the SHA-256 of the released file, and `ManyOtherFunctions/face-parse-bisent`. MuseTalk's weights were trained on HDTF and a private dataset, and its notice asks to settle commercial use with HDTF's owner; the BiSeNet weights were trained on CelebAMask-HQ, a dataset released for non-commercial research only. A clip's frames play at 25 frames per second whatever its own rate, the rate MuseTalk recommends for a clip. The stage scales the avatar to `width` once at start.
 
 | Option | Type | Default | Effect |
 | --- | --- | --- | --- |
@@ -1779,6 +1780,8 @@ which runs MuseTalk's preparation in-process: the S3FD face detector, the DWPose
 sgl-omni serve --config examples/streaming_cascade/profiles/qwen3-asr-inkling-2-mini-vivian-tts-tool-musetalk/launch.yaml \
   --speech_video.factory.avatar_dir /path/to/prepared/avatar --enable-realtime
 ```
+
+The profile's frame is 512x512. An avatar of another shape also takes `--speech_video.factory.height` with its height at 512 wide, which the stage names when the two differ.
 
 The cascade playground draws the frames in place of the orb.
 
