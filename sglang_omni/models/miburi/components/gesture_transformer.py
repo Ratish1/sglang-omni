@@ -9,6 +9,7 @@ from torch import nn
 from torch.nn import functional
 
 from sglang_omni.models.miburi.architecture import GestureLMSpec
+from sglang_omni.models.miburi.components.linear import TransposedLinear
 from sglang_omni.models.miburi.components.ring_attention import (
     AttentionRing,
     attend_ring,
@@ -18,8 +19,8 @@ from sglang_omni.models.miburi.components.ring_attention import (
 class GatedFeedForward(nn.Module):
     def __init__(self, dim: int, hidden: int) -> None:
         super().__init__()
-        self.linear_in = nn.Linear(dim, 2 * hidden, bias=False)
-        self.linear_out = nn.Linear(hidden, dim, bias=False)
+        self.linear_in = TransposedLinear(dim, 2 * hidden)
+        self.linear_out = TransposedLinear(hidden, dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate, up = self.linear_in(x).chunk(2, dim=-1)
@@ -35,9 +36,7 @@ class GestureAttention(nn.Module):
         self.rope_max_period = rope_max_period
 
         def projections() -> nn.ModuleList:
-            return nn.ModuleList(
-                nn.Linear(dim, dim, bias=False) for _ in range(weight_sets)
-            )
+            return nn.ModuleList(TransposedLinear(dim, dim) for _ in range(weight_sets))
 
         self.query_projs = projections()
         self.key_projs = projections()
@@ -73,10 +72,10 @@ class CurrentMemoryAttention(nn.Module):
     def __init__(self, dim: int, weight_sets: int) -> None:
         super().__init__()
         self.value_projs = nn.ModuleList(
-            nn.Linear(dim, dim, bias=False) for _ in range(weight_sets)
+            TransposedLinear(dim, dim) for _ in range(weight_sets)
         )
         self.out_projs = nn.ModuleList(
-            nn.Linear(dim, dim, bias=False) for _ in range(weight_sets)
+            TransposedLinear(dim, dim) for _ in range(weight_sets)
         )
 
     def forward(
