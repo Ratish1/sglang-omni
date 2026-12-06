@@ -565,7 +565,11 @@ class OmniScheduler(Generic[RequestDataT]):
         self.enable_overlap = enable_overlap or (
             tp_worker.speculative_worker is not None and enable_async_decode
         )
-        self.enable_async_decode = enable_async_decode
+        self.enable_unified_memory = get_memory().enable_unified_memory
+        # note (ratish): the unified pool may move pages at an allocation, so each step's result is processed before the next batch is prepared.
+        self.enable_async_decode = enable_async_decode and not (
+            self.enable_unified_memory and tp_worker.speculative_worker is None
+        )
         # note (Haoling Pu): decode batches with fewer requests run synchronously, so a light load streams each round's tokens without waiting on the next launch.
         self.async_decode_min_batch_size = int(async_decode_min_batch_size)
         # note (Zhenning Guo): unset follows async_decode_min_batch_size, so existing configs keep their behavior.
@@ -1307,6 +1311,10 @@ class OmniScheduler(Generic[RequestDataT]):
             pass
 
     def self_check_during_idle(self) -> None:
+        if self.enable_unified_memory:
+            self.token_to_kv_pool_allocator.flush_opportunistic()
+        else:
+            pass
         self.new_token_ratio_tracker.reset()
         idle_sleeper = self.idle_sleeper
         if idle_sleeper is not None:

@@ -12,7 +12,7 @@ from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     resolved_view,
 )
-from sglang.srt.runtime_context import get_context, get_schedule
+from sglang.srt.runtime_context import get_context, get_memory, get_schedule
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from typing_extensions import Unpack
 
@@ -204,6 +204,11 @@ def create_sglang_infrastructure(
     # Phase order follows upstream Scheduler.init_model_worker().
     if speculative_algorithm.is_none():
         model_runner.alloc_memory_pool()
+        if get_memory().enable_unified_memory:
+            # note (ratish): the first page move compiles its kernels; done here so serving and the capture's memory reading never pay it.
+            model_runner.token_to_kv_pool_allocator.prewarm_compaction()
+        else:
+            pass
         model_runner.init_attention_backends()
     elif not supports_speculative_decoding:
         # note (wilsonzheng0327): speculative tokens skip the runner's decode hooks,

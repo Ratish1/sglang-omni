@@ -34,7 +34,13 @@ from sglang.srt.model_executor.runner.eager_runner import EagerRunner
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
 )
-from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_schedule
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_flags,
+    get_memory,
+    get_parallel,
+    get_schedule,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import get_available_gpu_memory
@@ -240,7 +246,8 @@ class OmniKVCacheConfigurator(KVCacheConfigurator):
         draft_ring_bytes = (
             self._dflash_draft_kv_ring_bytes()
         )  # noqa: leading-underscore  # upstream name
-        if self.mambaish_config is None:
+        # note (ratish): the unified pool sizes the recurrent state inside its own layout.
+        if self.mambaish_config is None or get_memory().enable_unified_memory:
             return available_bytes - draft_ring_bytes
         else:
             pass

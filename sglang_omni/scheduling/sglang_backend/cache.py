@@ -33,8 +33,10 @@ def create_tree_cache(
     sliding_window_size: int | None,
 ) -> BasePrefixCache:
     """Select the pools' cache: upstream's for radix-disabled and session stages."""
-    if not get_memory().disable_radix_cache and isinstance(
-        req_to_token_pool, HybridReqToTokenPool
+    if (
+        not get_memory().disable_radix_cache
+        and token_to_kv_pool_allocator.storage is None
+        and isinstance(req_to_token_pool, HybridReqToTokenPool)
     ):
         raise ValueError(
             "Radix cache restores attention KV but not hybrid linear-attention "
@@ -62,7 +64,11 @@ def create_tree_cache(
         and isinstance(token_to_kv_pool_allocator, PureSWATokenToKVPoolAllocator)
     ):
         return PureSWARadixCache(params)
-    elif get_memory().disable_radix_cache or get_serving().enable_streaming_session:
+    elif (
+        token_to_kv_pool_allocator.storage is not None
+        or get_memory().disable_radix_cache
+        or get_serving().enable_streaming_session
+    ):
         # note (ratish): streaming sessions live inside the unified cache, so a
         # session stage takes it whether or not its radix tree is enabled.
         has_state = isinstance(req_to_token_pool, HybridReqToTokenPool)
