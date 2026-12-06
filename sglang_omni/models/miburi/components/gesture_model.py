@@ -19,6 +19,7 @@ from sglang_omni.models.miburi.components.gesture_transformer import (
     TemporalState,
     TemporalTransformer,
 )
+from sglang_omni.models.miburi.components.linear import TransposedLinear
 from sglang_omni.models.miburi.components.ring_attention import AttentionRing
 
 
@@ -57,7 +58,12 @@ class GestureModel(nn.Module):
 
         def linears(count: int, in_features: int, *, bias: bool) -> nn.ModuleList:
             return nn.ModuleList(
-                nn.Linear(in_features, dim, bias=bias) for _ in range(count)
+                (
+                    nn.Linear(in_features, dim)
+                    if bias
+                    else TransposedLinear(in_features, dim)
+                )
+                for _ in range(count)
             )
 
         self.text_embedding = ConditionEmbedding(
@@ -93,11 +99,10 @@ class GestureModel(nn.Module):
         self.depth_hidden_projs = linears(depth_steps, dim, bias=False)
         self.temporal_transformer = TemporalTransformer(spec)
         self.temporal_out_norm = nn.LayerNorm(dim)
-        self.temporal_classifier = nn.Linear(dim, spec.codebook_size + 1, bias=False)
+        self.temporal_classifier = TransposedLinear(dim, spec.codebook_size + 1)
         self.depth_transformer = DepthTransformer(spec)
         self.depth_classifiers = nn.ModuleList(
-            nn.Linear(dim, spec.codebook_size + 1, bias=False)
-            for _ in range(depth_steps)
+            TransposedLinear(dim, spec.codebook_size + 1) for _ in range(depth_steps)
         )
 
     def speech_memories(self, condition: torch.Tensor) -> SpeechMemories:
