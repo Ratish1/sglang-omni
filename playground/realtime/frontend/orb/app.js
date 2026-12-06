@@ -284,6 +284,8 @@ function renderTranscript() {
   ui.transcript.scrollTop = ui.transcript.scrollHeight;
   // The caption follows the answer being spoken, or the last one once it ends.
   ui.caption.textContent = paragraphs.at(-1);
+  // note (ratish): A native Session's reply is one paragraph for the whole call, so the caption's two lines show its end, where the words being spoken are.
+  ui.caption.scrollTop = ui.caption.scrollHeight;
 }
 
 function renderFrames() {
