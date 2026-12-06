@@ -21,17 +21,23 @@ from sglang_omni.proto.session import OutputChunkDict
 from sglang_omni.utils.audio import load_audio
 
 UNIT_MILLISECONDS = SAMPLES_PER_FRAME * 1000 / SAMPLE_RATE
+APPEND_ACCEPTED = "accepted"
+APPEND_REJECTED = "rejected"
+REJECTED_APPEND_RETRY_SECONDS = 0.01
 
 
 async def receive_outputs(
     socket: websockets.ClientConnection,
     started: float,
     outputs: list[tuple[float, OutputChunkDict]],
+    append_answers: asyncio.Queue[str],
 ) -> None:
     async for frame in socket:
         message = msgpack.unpackb(frame, raw=False)
         if message["op"] == "output":
             outputs.append((time.monotonic() - started, message["chunk"]))
+        elif message["op"] in (APPEND_ACCEPTED, APPEND_REJECTED):
+            append_answers.put_nowait(message["op"])
         elif message["op"] == "error":
             raise RuntimeError(message["message"])
         elif message["op"] == "closed":
@@ -41,7 +47,10 @@ async def receive_outputs(
 
 
 async def send_units(
-    socket: websockets.ClientConnection, audio: np.ndarray, started: float
+    socket: websockets.ClientConnection,
+    audio: np.ndarray,
+    started: float,
+    append_answers: asyncio.Queue[str],
 ) -> None:
     pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2")
     num_units = len(pcm) // SAMPLES_PER_FRAME
@@ -61,9 +70,12 @@ async def send_units(
             "eos": seq == num_units,
             "turn": None,
         }
-        await socket.send(
-            msgpack.packb({"op": "append", "chunk": chunk}, use_bin_type=True)
-        )
+        append = msgpack.packb({"op": "append", "chunk": chunk}, use_bin_type=True)
+        await socket.send(append)
+        # note (ratish): A unit the server rejects, its queue full behind a slow unit, is sent again; the next seq in its place ends the Session.
+        while await append_answers.get() == APPEND_REJECTED:
+            await asyncio.sleep(REJECTED_APPEND_RETRY_SECONDS)
+            await socket.send(append)
         await asyncio.sleep(
             max(
                 0.0,
@@ -86,8 +98,18 @@ async def run(
         else:
             pass
         started = time.monotonic()
-        receiver = asyncio.create_task(receive_outputs(socket, started, outputs))
-        await send_units(socket, audio, started)
+        append_answers: asyncio.Queue[str] = asyncio.Queue()
+        receiver = asyncio.create_task(
+            receive_outputs(socket, started, outputs, append_answers)
+        )
+        sender = asyncio.create_task(send_units(socket, audio, started, append_answers))
+        await asyncio.wait({sender, receiver}, return_when=asyncio.FIRST_COMPLETED)
+        if sender.done():
+            sender.result()
+        else:
+            sender.cancel()
+            receiver.result()
+            raise RuntimeError("session ended before its input was sent")
         while not any(
             chunk["eos"] and chunk["format"] == end_format for _, chunk in outputs
         ):

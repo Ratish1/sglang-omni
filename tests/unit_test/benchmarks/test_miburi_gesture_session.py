@@ -10,9 +10,9 @@ from sglang_omni.pipeline.sessions import check_timing
 from sglang_omni.proto.session import TimedChunk
 
 
-@pytest.mark.asyncio
-async def test_caller_unit_timestamps_remain_contiguous() -> None:
-    received: list[TimedChunk] = []
+async def run_against_session_endpoint(rejected_once: set[int]) -> list[TimedChunk]:
+    accepted: list[TimedChunk] = []
+    pending_rejections = set(rejected_once)
 
     async def receive(socket: ServerConnection) -> None:
         modality_end_ms: dict[str, float] = {}
@@ -22,9 +22,18 @@ async def test_caller_unit_timestamps_remain_contiguous() -> None:
                 await socket.send(msgpack.packb({"op": "opened"}))
             elif message["op"] == "append":
                 chunk = TimedChunk.from_dict(message["chunk"])
+                if chunk.seq in pending_rejections:
+                    pending_rejections.remove(chunk.seq)
+                    await socket.send(
+                        msgpack.packb({"op": "rejected", "seq": chunk.seq})
+                    )
+                    continue
+                else:
+                    assert chunk.seq == len(accepted)
                 check_timing(chunk, modality_end_ms)
                 modality_end_ms[chunk.modality] = chunk.t_start_ms + chunk.duration_ms
-                received.append(chunk)
+                accepted.append(chunk)
+                await socket.send(msgpack.packb({"op": "accepted", "seq": chunk.seq}))
                 if chunk.eos:
                     await socket.send(
                         msgpack.packb(
@@ -46,7 +55,19 @@ async def test_caller_unit_timestamps_remain_contiguous() -> None:
             {},
             "test",
         )
+    return accepted
 
-    assert len(received) == 41
-    assert received[-1].eos
-    assert received[-1].t_start_ms == 3200
+
+@pytest.mark.asyncio
+async def test_caller_unit_timestamps_remain_contiguous() -> None:
+    accepted = await run_against_session_endpoint(set())
+    assert len(accepted) == 41
+    assert accepted[-1].eos
+    assert accepted[-1].t_start_ms == 3200
+
+
+@pytest.mark.asyncio
+async def test_a_unit_the_server_rejects_is_sent_again_before_the_next() -> None:
+    """A unit the server rejected was skipped, and the next unit's seq ended the Session."""
+    accepted = await run_against_session_endpoint({0, 17})
+    assert [chunk.seq for chunk in accepted] == list(range(41))
