@@ -5,6 +5,7 @@ from safetensors.torch import save_file
 
 from sglang_omni.models.miburi.architecture import GestureLMSpec, MotionCodecSpec
 from sglang_omni.models.miburi.components.gesture_model import GestureModel
+from sglang_omni.models.miburi.components.linear import TransposedLinear
 from sglang_omni.models.miburi.components.motion_codec import MotionCodec
 from sglang_omni.models.miburi.loading import (
     gesture_lm_state,
@@ -147,6 +148,21 @@ def test_a_tensor_the_loader_does_not_know_is_refused(tmp_path):
                 read_checkpoint(save_release(tmp_path, checkpoint)), LM_SPEC
             )
         )
+
+
+@pytest.mark.parametrize(("in_features", "out_features"), [(8, 4), (8, 8), (4, 8)])
+def test_a_layer_with_its_transposed_weight_stored_gives_the_linear_product(
+    in_features, out_features
+):
+    torch.manual_seed(0)
+    layer = TransposedLinear(in_features, out_features)
+    rows = torch.randn(9, 1, in_features)
+    expected = torch.nn.functional.linear(rows, layer.weight)
+
+    layer.store_transposed_weight()
+
+    torch.testing.assert_close(layer(rows), expected)
+    assert list(layer.state_dict()) == ["weight"]
 
 
 def test_an_experiment_at_another_frame_rate_than_the_ports_is_refused(tmp_path):

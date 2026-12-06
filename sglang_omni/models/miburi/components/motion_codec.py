@@ -9,6 +9,7 @@ from torch import nn
 from torch.nn import functional
 
 from sglang_omni.models.miburi.architecture import MotionCodecSpec
+from sglang_omni.models.miburi.components.linear import TransposedLinear
 from sglang_omni.models.miburi.components.ring_attention import (
     AttentionRing,
     attend_ring,
@@ -35,8 +36,8 @@ class CodecAttention(nn.Module):
         super().__init__()
         self.num_heads = num_heads
         self.rope_max_period = rope_max_period
-        self.in_proj = nn.Linear(dim, 3 * dim, bias=False)
-        self.out_proj = nn.Linear(dim, dim, bias=False)
+        self.in_proj = TransposedLinear(dim, 3 * dim)
+        self.out_proj = TransposedLinear(dim, dim)
 
     def forward(
         self, x: torch.Tensor, positions: torch.Tensor, ring: AttentionRing
@@ -55,8 +56,8 @@ class CodecTransformerLayer(nn.Module):
         self.self_attn = CodecAttention(spec.dim, spec.num_heads, spec.rope_max_period)
         self.norm1 = nn.LayerNorm(spec.dim)
         self.norm2 = nn.LayerNorm(spec.dim)
-        self.linear1 = nn.Linear(spec.dim, spec.ffn_dim, bias=False)
-        self.linear2 = nn.Linear(spec.ffn_dim, spec.dim, bias=False)
+        self.linear1 = TransposedLinear(spec.dim, spec.ffn_dim)
+        self.linear2 = TransposedLinear(spec.ffn_dim, spec.dim)
         self.layer_scale_1 = LayerScale(spec.dim, spec.layer_scale)
         self.layer_scale_2 = LayerScale(spec.dim, spec.layer_scale)
 

@@ -14,6 +14,7 @@ from safetensors import safe_open
 
 from sglang_omni.models.miburi.architecture import GestureLMSpec, MotionCodecSpec
 from sglang_omni.models.miburi.components.gesture_model import GestureModel
+from sglang_omni.models.miburi.components.linear import TransposedLinear
 from sglang_omni.models.miburi.components.motion_codec import MotionCodec
 from sglang_omni.models.miburi.formats import MOTION_FPS
 from sglang_omni.models.miburi.motion import BodyPartMasks
@@ -230,9 +231,18 @@ def load_gesture_runtime(
         ) as slices:
             return torch.from_numpy(slices["0"]).to(device=device, dtype=torch.long)
 
+    model = model.to(device)
+    codecs = load_motion_codecs(root, config, codec_paths, spec, device)
+    for network in (model, *codecs):
+        for layer in network.modules():
+            if isinstance(layer, TransposedLinear):
+                layer.store_transposed_weight()
+            else:
+                pass
+
     return GestureRuntime(
-        model=model.to(device),
-        codecs=load_motion_codecs(root, config, codec_paths, spec, device),
+        model=model,
+        codecs=codecs,
         sampling=GestureSampling(
             cfg_coef=cfg_coef,
             temporal_temperature=temporal_temperature,
