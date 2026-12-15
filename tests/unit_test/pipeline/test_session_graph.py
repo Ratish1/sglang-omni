@@ -951,12 +951,18 @@ async def test_a_report_reaches_the_client_only_from_a_node_no_node_reads():
 
 
 @pytest.mark.asyncio
-async def test_the_synthesizer_language_of_a_sentence_reaches_its_readers_but_never_the_client():
-    """reply.sentence is only for the aligner; as an ordinary control the client would get it before every sentence as an event the realtime API does not define."""
-    sentence = {"type": "reply.sentence", "language": "English"}
+@pytest.mark.parametrize(
+    "control",
+    [{"type": "reply.sentence", "language": "English"}, {"type": "reply.synthesized"}],
+    ids=["sentence", "synthesized"],
+)
+async def test_what_the_synthesizer_tells_other_nodes_reaches_its_readers_but_never_the_client(
+    control,
+):
+    """reply.sentence and reply.synthesized are only for the nodes that read the speech; as ordinary controls the client would get them as events the realtime API does not define."""
     sessions = NodeOutputsRunner(
         [
-            reply_output("session", sentence, 1),
+            reply_output("session", control, 1),
             reply_output("session", {"type": "turn.started"}, 1),
         ]
     )
@@ -965,7 +971,7 @@ async def test_the_synthesizer_language_of_a_sentence_reaches_its_readers_but_ne
     assert graph.outputs.get_nowait()[0].payload == {"type": "turn.started"}
     assert graph.outputs.empty()
     assert [chunk.payload for _, chunk, _ in graph.inboxes["aligner"].queued] == [
-        sentence,
+        control,
         {"type": "turn.started"},
     ]
 
