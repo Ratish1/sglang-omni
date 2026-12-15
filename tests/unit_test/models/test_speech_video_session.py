@@ -881,6 +881,45 @@ def test_a_failed_preparation_fails_its_session_at_its_next_audio():
         stop(session.hooks, renderer)
 
 
+class HeldFuture(Future):
+    """A Future whose done callbacks the test runs, and whose result the render thread waits for until the test lets it go."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.callbacks: list = []
+        self.is_taken = threading.Event()
+        self.is_released = threading.Event()
+
+    def add_done_callback(self, fn) -> None:
+        self.callbacks.append(fn)
+
+    def result(self, timeout: float | None = None) -> RendererState:
+        self.is_taken.set()
+        assert self.is_released.wait(WAIT_S)
+        return super().result(timeout)
+
+
+def test_a_preparation_that_fails_as_its_first_chunk_is_taken_is_reported_once():
+    """The failure reaches the Session once when the preparation's callback runs between the render thread taking the first chunk and failing on it."""
+    renderer = PreparingRenderer()
+    renderer.prepared = HeldFuture()
+    session = Session(video_hooks(renderer))
+    try:
+        session.user(0)
+        session.speech(500, turn=1)
+        renderer.prepared.set_exception(RuntimeError("no portrait"))
+        session.user(200)
+        assert renderer.prepared.is_taken.wait(WAIT_S)
+        for callback in renderer.prepared.callbacks:
+            callback(renderer.prepared)
+        renderer.prepared.is_released.set()
+        session.wait_for(lambda: len(session.errors) == 1)
+        session.user(400)
+        assert [str(error) for error in session.errors] == ["no portrait"]
+    finally:
+        stop(session.hooks, renderer)
+
+
 def test_a_first_chunk_rendered_again_after_an_interrupt_renders_from_the_prepared_state():
     renderer = PreparingRenderer()
     session = Session(video_hooks(renderer))
