@@ -634,6 +634,8 @@ class SpeechVideoHooks(SessionHooks):
     def fail_session(self, work: ChunkWork, error: BaseException) -> None:
         with self.lock:
             work.session.error = error
+            # note (ratish): A chunk taken as its preparation failed reports the failure here, so the next append does not report it again.
+            work.session.unreported_error = None
             work.session.is_rendering = False
             self.wake.notify_all()
         assert work.session.fail is not None
