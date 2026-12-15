@@ -211,7 +211,8 @@ class AvatarImage(BaseModel):
 
     @model_validator(mode="after")
     def check_image(self) -> "AvatarImage":
-        check_avatar_image(self.data, self.media_type)
+        # note (ratish): The stage decodes the picture when the Session opens; decoding up to 50 megapixels here would hold the server's event loop for every Session.
+        check_avatar_image(self.data, self.media_type, should_decode=False)
         return self
 
 
