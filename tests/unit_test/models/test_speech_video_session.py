@@ -825,6 +825,17 @@ def test_a_session_whose_avatar_is_malformed_is_refused_at_its_open(avatar):
         )
 
 
+def test_an_avatar_picture_far_longer_than_wide_is_refused_at_its_open():
+    """A picture a stage would scale to many times its own size to cover its frame is refused by its shape, inside the byte and pixel limits."""
+    thin = io.BytesIO()
+    Image.new("RGB", (4000, 25)).save(thin, format="PNG")
+    image = {"media_type": "image/png", "data": thin.getvalue()}
+    with pytest.raises(ValueError, match="longer than wide"):
+        SessionSettings.from_request(
+            OmniRequest(None, params={"avatar": {"image": image}}), ("image",)
+        )
+
+
 def test_a_session_that_sets_an_avatar_field_its_stage_does_not_render_by_is_refused_at_its_open():
     """A stage that renders by no avatar field refuses a Session that sets a valid picture, and opens one that sets no avatar."""
     renderer = ScriptedRenderer()
