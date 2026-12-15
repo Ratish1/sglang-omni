@@ -24,7 +24,14 @@ from sglang_omni.models.speech_video_common.timeline import ReplyTrack
 from sglang_omni.proto import OmniRequest, StagePayload
 from sglang_omni.proto.avatar import MAX_AVATAR_IMAGE_BYTES
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import AUDIO, INTERRUPT, PCM16, PCM_F32, TURN_DONE
+from sglang_omni.proto.streams import (
+    AUDIO,
+    INTERRUPT,
+    PCM16,
+    PCM_F32,
+    REPLY_SYNTHESIZED,
+    TURN_DONE,
+)
 from sglang_omni.scheduling.session import SessionContext
 from tests.unit_test.fixtures.session_outputs import WAIT_S, control_chunk
 
@@ -136,6 +143,9 @@ class Session:
 
     def turn_done(self, turn: int) -> None:
         self.append(control_chunk(TURN_DONE, turn=turn))
+
+    def synthesized(self, turn: int) -> None:
+        self.append(control_chunk(REPLY_SYNTHESIZED, turn=turn))
 
     def timeline(self) -> list[tuple[float, int | None]]:
         return [(chunk.t_start_ms, chunk.turn) for chunk in self.outputs]
@@ -258,6 +268,20 @@ def test_a_reply_shorter_than_a_chunk_starts_once_its_audio_went_quiet_and_rende
     # Note (Junnan Li): Placed at 480 ms and rendered once the user's audio reaches the chunk, though the turn is not done.
     assert session.timeline()[10:] == [
         (400 + 40 * k, None if k < 2 else 1) for k in range(5)
+    ]
+    assert len(renderer.windows) == 1
+
+
+def test_a_reply_shorter_than_a_chunk_starts_when_its_audio_is_reported_whole(video):
+    """A reply.synthesized places a reply shorter than a chunk at once; its turn.done comes only after the client has played it."""
+    renderer, session, _ = video
+    session.user(0)
+    session.wait_outputs(5)
+    session.speech(100, turn=1)
+    session.synthesized(1)
+    session.wait_outputs(10)
+    assert session.timeline()[5:] == [
+        (200 + 40 * k, None if k < 2 else 1) for k in range(5)
     ]
     assert len(renderer.windows) == 1
 
