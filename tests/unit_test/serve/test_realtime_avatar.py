@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 from PIL import Image
 
-from sglang_omni.proto.avatar import MAX_AVATAR_IMAGE_BYTES
+from sglang_omni.proto.avatar import MAX_AVATAR_IMAGE_BYTES, check_avatar_image
 from sglang_omni.proto.streams import PluginPort
 from sglang_omni.serve.realtime.negotiation import SessionNegotiation
 from sglang_omni.serve.realtime.session_bridge import capabilities_of
@@ -69,6 +69,23 @@ def test_an_avatar_picture_is_a_png_or_jpeg_within_the_byte_limit(
     else:
         config, _ = negotiation().negotiate({}, "CREATED", patch)
         assert config["sglang"]["avatar"]["image"].data == expected
+
+
+def test_an_avatar_picture_is_checked_by_its_header_and_not_decoded_at_the_door() -> (
+    None
+):
+    """A picture cut short after its header passes the realtime check, which reads no pixel data; the stage decodes it at the Session's open."""
+    whole = picture("PNG", size=64)
+    cut = whole[: len(whole) - 20]
+    patch = {
+        "sglang": {
+            "avatar": {"image": {"media_type": "image/png", "data": encode(cut)}}
+        }
+    }
+    config, _ = negotiation().negotiate({}, "CREATED", patch)
+    assert config["sglang"]["avatar"]["image"].data == cut
+    with pytest.raises(ValueError, match="not the image/png"):
+        check_avatar_image(cut, "image/png", should_decode=True)
 
 
 def test_a_deployment_refuses_the_avatar_fields_its_nodes_do_not_render_by() -> None:

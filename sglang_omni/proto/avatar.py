@@ -21,8 +21,8 @@ MAX_AVATAR_PROMPT_CHARACTERS = 2000
 MAX_AVATAR_SEED = 2**64 - 1
 
 
-def check_avatar_image(image: bytes, media_type: str) -> bytes:
-    """The picture as it came, once it decodes as the PNG or JPEG its media type names, within the limits."""
+def check_avatar_image(image: bytes, media_type: str, *, should_decode: bool) -> bytes:
+    """The picture as it came, once its header is the PNG or JPEG its media type names, within the limits, and, where asked, its pixels decode."""
     if media_type not in AVATAR_IMAGE_FORMATS:
         raise ValueError("avatar image media_type must be image/png or image/jpeg")
     elif len(image) > MAX_AVATAR_IMAGE_BYTES:
@@ -42,8 +42,10 @@ def check_avatar_image(image: bytes, media_type: str) -> bytes:
                 raise ValueError(
                     f"avatar image is more than {MAX_AVATAR_IMAGE_ASPECT_RATIO} times longer than wide"
                 )
-            else:
+            elif should_decode:
                 picture.load()
+            else:
+                pass
     except (OSError, Image.DecompressionBombError) as exc:
         raise ValueError(f"avatar image is not the {media_type} it names") from exc
     return image
@@ -71,7 +73,7 @@ def avatar_image(image: object) -> bytes:
         data = image["data"]
     else:
         raise ValueError("avatar.image.data must be bytes or base64 text")
-    return check_avatar_image(data, image["media_type"])
+    return check_avatar_image(data, image["media_type"], should_decode=True)
 
 
 def params_without_avatar_image(params: dict[str, object]) -> dict[str, object]:
