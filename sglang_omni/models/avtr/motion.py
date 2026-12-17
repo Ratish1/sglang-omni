@@ -462,14 +462,15 @@ def chunk_noise(
     device: torch.device,
 ) -> torch.Tensor:
     """A chunk's starting noise, frame after frame an AR(1) chain of normals truncated to [-truncation, truncation] that continues from the previous chunk's last frame."""
-    uniforms = torch.rand(
-        (CHUNK_FRAMES, 1, MOTION_FEATURES),
-        generator=generator,
-        device=device,
-        dtype=torch.float32,
-    )
     frames = []
-    for uniform in uniforms:
+    for _ in range(CHUNK_FRAMES):
+        # note (ratish): A frame at a time, as a CUDA generator gives other numbers for five frames drawn at once and a Session's seed then gives other motion than a run that drew them one by one.
+        uniform = torch.rand(
+            (1, MOTION_FEATURES),
+            generator=generator,
+            device=device,
+            dtype=torch.float32,
+        )
         # note (XXXXRT666): A chunk with no frame before it starts from the chain's stationary distribution, the standard normal.
         if previous is None:
             mean, sigma = torch.zeros_like(uniform), 1.0
