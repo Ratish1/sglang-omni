@@ -632,8 +632,16 @@ class SpeechVideoHooks(SessionHooks):
             and not session.user_ended
             and self.waiting_chunks(session) > MAX_WAITING_CHUNKS
         ):
+            replies = session.replies
             for _ in range(self.waiting_chunks(session) * self.geometry.chunk_frames):
-                self.emit_frame(session, session.cursor, None, b"")
+                # note (ratish): A client times a reply from the first frame that names it, so a frame held inside a reply names it as a rendered one does.
+                turn = replies.turn_at(session.cursor, self.frame_samples)
+                self.emit_frame(
+                    session,
+                    session.cursor,
+                    None if turn in replies.interrupted_turns else turn,
+                    b"",
+                )
                 session.cursor += self.frame_samples
         else:
             pass
