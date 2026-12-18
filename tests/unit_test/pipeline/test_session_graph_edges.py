@@ -641,3 +641,36 @@ async def test_a_stream_on_the_input_timeline_keeps_its_stamps_and_moves_no_repl
             ("stamped_motion", 3200.0),
         ]
         await outputs.aclose()
+
+
+@pytest.mark.asyncio
+async def test_an_interrupt_drops_the_interrupted_turn_of_a_stream_on_the_input_timeline(
+    tmp_path,
+):
+    reply = [
+        stamped_motion(1600.0, 1),
+        control_chunk(TURN_INTERRUPTED, turn=1),
+        stamped_motion(2400.0, None),
+    ]
+    async with open_graph(
+        tmp_path,
+        timeline_graph(("stamped_motion", SESSION_CONTROL)),
+        ("reply",),
+        params=script_params({"reply": [reply]}),
+    ) as (coordinator, identity, gates, log):
+        outputs = coordinator.session_outputs(identity)
+        gates.hold("reply")
+        await append(coordinator, identity, input_audio(0, 0, 600))
+        await wait_until(lambda: len(log.of("append", "reply")) == 1)
+        control = asyncio.create_task(
+            coordinator.control_session(identity, control_chunk(INTERRUPT, turn=1))
+        )
+        await asyncio.sleep(0)
+        gates.release("reply")
+        published = await data_until_input_done(outputs, 0)
+        await asyncio.wait_for(control, OUTPUT_TIMEOUT_S)
+        assert timeline(published) == [
+            (TURN_INTERRUPTED, 600.0),
+            ("stamped_motion", 2400.0),
+        ]
+        await outputs.aclose()
