@@ -1307,7 +1307,6 @@ class SessionGraphRunner(CoordinatorSessions):
                     pacer.items or pacer.unsent
                     for pacer in graph.playback.pacers.values()
                 )
-                or graph.playback.unpaced
             ):
                 if asyncio.get_running_loop().time() >= deadline:
                     raise TimeoutError("Session graph did not drain after EOS")
