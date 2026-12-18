@@ -546,6 +546,21 @@ class SessionGraphRunner(CoordinatorSessions):
             else:
                 return item
 
+    def clear_terminal_handoffs(self, graph: SessionGraphRuntime) -> None:
+        for name, (turn, _) in tuple(graph.pending_terminals.items()):
+            self.resolve_terminal_handoff(graph, name, turn, False)
+
+    def close(self, graph: SessionGraphRuntime) -> None:
+        # Note (Junnan Li): Close fences output like a route close; queued data is dropped.
+        while not graph.outputs.empty():
+            graph.outputs.get_nowait()
+        graph.retained_outputs.clear()
+        graph.held_turn = None
+        graph.output_control_sink = None
+        graph.output_bytes = 0
+        graph.outputs.put_nowait(None)
+        graph.output_wake.set()
+
     async def control_graph(
         self,
         graph: SessionGraphRuntime,
@@ -1675,8 +1690,7 @@ class SessionGraphRunner(CoordinatorSessions):
                 pass
         else:
             pass
-        for name, (turn, _) in tuple(graph.pending_terminals.items()):
-            self.resolve_terminal_handoff(graph, name, turn, False)
+        self.clear_terminal_handoffs(graph)
         await self.stop_graph_tasks(graph, graph.forwarders)
         unclosed: dict[str, Exception] = {}
         for name, identity in reversed(list(graph.nodes.items())):
@@ -1698,15 +1712,7 @@ class SessionGraphRunner(CoordinatorSessions):
         else:
             pass
         await self.stop_graph_tasks(graph, graph.tasks)
-        # Note (Junnan Li): Close fences output like a route close; queued data is dropped.
-        while not graph.outputs.empty():
-            graph.outputs.get_nowait()
-        graph.retained_outputs.clear()
-        graph.held_turn = None
-        graph.output_control_sink = None
-        graph.output_bytes = 0
-        graph.outputs.put_nowait(None)
-        graph.output_wake.set()
+        self.close(graph)
         self.graphs.pop(graph.session_identity.id, None)
         for identity in graph.nodes.values():
             self.graph_node_associations.pop(identity, None)
