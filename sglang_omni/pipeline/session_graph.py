@@ -282,12 +282,7 @@ class SessionGraphRunner(CoordinatorSessions):
             if graph.end_input is not None or graph.held_turn == turn:
                 return False
             else:
-                graph.held_turn = turn
-                now = asyncio.get_running_loop().time()
-                for pacer in graph.pacers.values():
-                    pacer.pause(turn, now)
-                self.filter_presentation_outputs(graph, turn, retain=True)
-                graph.output_wake.set()
+                self.hold(graph, turn)
                 self.notify_output_control(graph, event)
                 return True
         elif command == RESUME_OUTPUT:
@@ -445,6 +440,14 @@ class SessionGraphRunner(CoordinatorSessions):
             graph.active_reply_origin_group_id = None
         else:
             pass
+
+    def hold(self, graph: SessionGraphRuntime, turn: int) -> None:
+        graph.held_turn = turn
+        now = asyncio.get_running_loop().time()
+        for pacer in graph.pacers.values():
+            pacer.pause(turn, now)
+        self.filter_presentation_outputs(graph, turn, retain=True)
+        graph.output_wake.set()
 
     async def control_graph(
         self,
