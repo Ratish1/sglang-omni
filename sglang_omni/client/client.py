@@ -42,7 +42,6 @@ from sglang_omni.client.types import (
 )
 from sglang_omni.pipeline.coordinator import Coordinator, CoordinatorHealth
 from sglang_omni.pipeline.replicas import assign_replica_bindings
-from sglang_omni.pipeline.sessions import OutputControlSink
 from sglang_omni.proto import OmniRequest, RequestState, StreamMessage
 from sglang_omni.proto.admin import AdminResponse
 from sglang_omni.proto.session import (
@@ -53,6 +52,7 @@ from sglang_omni.proto.session import (
 )
 from sglang_omni.proto.streams import RESUME_OUTPUT, YIELD_OUTPUT, control_type
 from sglang_omni.scheduling.types import SpecTokensDetailsDict
+from sglang_omni.sglive.playback import OutputControlSink
 
 
 class EncodeAudioOptions(TypedDict, total=False):

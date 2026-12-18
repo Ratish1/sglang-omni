@@ -516,7 +516,7 @@ async def test_tentative_ingress_holds_then_resumes_or_cancels_in_dialog(
         yield_event = await asyncio.wait_for(output_controls.get(), 10)
         assert control_type(yield_event) == YIELD_OUTPUT
         assert yield_event.turn == 1
-        assert graph.held_turn == 1
+        assert graph.playback.held_turn == 1
         await wait_until(
             lambda: any(
                 source == sources.speech_boundary_source
@@ -571,7 +571,7 @@ async def test_tentative_ingress_holds_then_resumes_or_cancels_in_dialog(
 
         if confirmed:
             assert control_type(presentation_control) == INTERRUPT
-            assert 1 in graph.interrupted_output
+            assert 1 in graph.playback.interrupted_output
             assert not any(
                 control_type(output) == TURN_INTERRUPTED and output.turn == 1
                 for output in session.outputs
@@ -581,7 +581,7 @@ async def test_tentative_ingress_holds_then_resumes_or_cancels_in_dialog(
             assert final.payload["image"] == camera
             assert control_type(presentation_control) == RESUME_OUTPUT
             assert presentation_control.turn == 1
-            assert graph.held_turn is None
+            assert graph.playback.held_turn is None
             audio_before_resume = sum(
                 output.modality == AUDIO and output.turn == 1
                 for output in session.outputs
@@ -711,7 +711,7 @@ async def test_tentative_tts_admission_recovers_or_cancels_deferred_sentence(
             == YIELD_OUTPUT
         )
         await asyncio.wait_for(admission_acknowledgements.get(), 10)
-        assert graph.held_turn == 1
+        assert graph.playback.held_turn == 1
         await release_first_request_and_wait_for_deferred_second(
             released,
             sentence_events,
@@ -727,7 +727,7 @@ async def test_tentative_tts_admission_recovers_or_cancels_deferred_sentence(
             await session.audio()
             presentation_control = await asyncio.wait_for(output_controls.get(), 10)
             assert control_type(presentation_control) == INTERRUPT
-            assert 1 in graph.interrupted_output
+            assert 1 in graph.playback.interrupted_output
             await asyncio.wait_for(admission_acknowledgements.get(), 10)
             await wait_for_turn_output(session, TURN_INTERRUPTED, 1)
             await session.until(
@@ -749,7 +749,7 @@ async def test_tentative_tts_admission_recovers_or_cancels_deferred_sentence(
             await session.audio()
             presentation_control = await asyncio.wait_for(output_controls.get(), 10)
             assert control_type(presentation_control) == RESUME_OUTPUT
-            assert graph.held_turn is None
+            assert graph.playback.held_turn is None
             await asyncio.wait_for(admission_acknowledgements.get(), 10)
             assert await asyncio.to_thread(second_started.wait, 10)
             assert not append_release_path.exists()

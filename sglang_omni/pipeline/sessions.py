@@ -55,6 +55,7 @@ from sglang_omni.proto.streams import (
     YIELD_OUTPUT,
     control_type,
 )
+from sglang_omni.sglive.playback import OutputControlSink, Playback
 from sglang_omni.sglive.recovery import TentativeBargeInPolicy
 
 logger = logging.getLogger(__name__)
@@ -62,9 +63,6 @@ logger = logging.getLogger(__name__)
 
 class SessionStreamHandler(Protocol):
     def __call__(self, message: StreamMessage) -> None: ...
-
-
-OutputControlSink = Callable[[TimedChunk], None]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -197,7 +195,7 @@ class SessionGraphRuntime:
     arrives once every input node has confirmed its copy. A node's inbox
     holds what its edges carry until its node session accepts it, each
     edge within its own bound. A node that publishes audio publishes
-    through its pacer in pacers.
+    through its pacer in playback.pacers.
     """
 
     session_identity: SessionIdentity
@@ -205,21 +203,9 @@ class SessionGraphRuntime:
     nodes: dict[str, SessionIdentity]
     limits: SessionLimits
     inboxes: dict[str, NodeInbox]
-    outputs: asyncio.Queue[tuple[OutputChunk, int, str] | None]
-    retained_outputs: deque[tuple[OutputChunk, int, str]] = field(default_factory=deque)
-    pending_terminals: dict[str, tuple[int | None, asyncio.Future[bool]]] = field(
-        default_factory=dict
-    )
-    output_wake: asyncio.Event = field(default_factory=asyncio.Event)
-    output_bytes: int = 0
-    pacers: dict[str, DeliveryPacer] = field(default_factory=dict)
+    playback: Playback
     # note (Junnan Li): Interrupted reply IDs remain fenced until the graph closes; late tools may outlive later replies.
     interrupted_turns: dict[str, set[int]] = field(default_factory=dict)
-    active_reply_turn: int | None = None
-    active_reply_origin_group_id: int | None = None
-    held_turn: int | None = None
-    interrupted_output: dict[int, dict[str, float]] = field(default_factory=dict)
-    output_control_sink: OutputControlSink | None = None
     reply_admission_queue: asyncio.Queue[TimedChunk] | None = None
     reply_admission_task: asyncio.Task[None] | None = None
     tentative_barge_in_policy: TentativeBargeInPolicy | None = None
@@ -300,10 +286,10 @@ class CoordinatorSessions:
             raise ValueError("stale session reference")
         elif graph.graph.reply_owner is None:
             raise ValueError("session graph has no supported reply owner")
-        elif sink is not None and graph.output_control_sink is not None:
+        elif sink is not None and graph.playback.output_control_sink is not None:
             raise ValueError("an output control sink is already registered")
         else:
-            graph.output_control_sink = sink
+            graph.playback.output_control_sink = sink
 
     def observe_graph_output(
         self,
