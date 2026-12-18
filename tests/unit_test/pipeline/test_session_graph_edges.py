@@ -25,12 +25,14 @@ from sglang_omni.proto.session import (
 )
 from sglang_omni.proto.streams import (
     INTERRUPT,
+    PCM16,
     SESSION_CONTROL,
     TEXT_DELTA,
     TOOL_CALL,
     TOOL_RESPONSE,
     TURN_DONE,
     TURN_INTERRUPTED,
+    TURN_STARTED,
     control_type,
 )
 from tests.unit_test.fixtures.session_graph_pipeline import (
@@ -553,5 +555,89 @@ async def test_a_producer_held_on_a_full_edge_drops_a_turn_interrupted_meanwhile
             "text_delta:first",
             "text_delta:second",
             "text_delta:next",
+        ]
+        await outputs.aclose()
+
+
+def stamped_motion(t_start_ms: float, turn: int | None) -> TimedChunk:
+    """An 800 ms block of a motion stream its node stamps on the input timeline, with the reply turn it shows or none while it listens."""
+    return TimedChunk(
+        "motion", t_start_ms, 800, 0, b"pose", "stamped_motion", turn=turn
+    )
+
+
+def timeline_graph(publish: tuple[str, ...]) -> SessionGraph:
+    """One reply node on the shared timeline whose stamped motion is a plugin stream; the client interrupts it."""
+    return SessionGraph(
+        {
+            "reply": SessionNode(
+                ("reply",), ("input",), controls=(ControlEdge("input", INTERRUPT),)
+            )
+        },
+        {"reply": publish},
+        shared_timeline=True,
+        plugin_streams=frozenset({("reply", "stamped_motion")}),
+    )
+
+
+def input_audio(seq: int, t_start_ms: float, duration_ms: float) -> TimedChunk:
+    return TimedChunk("audio", t_start_ms, duration_ms, seq, b"pcm", PCM16)
+
+
+def timeline(outputs: list[OutputChunk]) -> list[tuple[str | None, float]]:
+    return [
+        (control_type(output) or output.format, output.t_start_ms) for output in outputs
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_stream_on_the_input_timeline_keeps_its_stamps_and_moves_no_reply_clock(
+    tmp_path,
+):
+    """A plugin stream keeps its node's input-timeline stamps, so a reply's start neither shifts it nor waits for it, and turn.done never waits for it."""
+
+    def audio(turn: int) -> TimedChunk:
+        return TimedChunk("audio", 0, 100, 0, bytes(3200), PCM16, turn=turn)
+
+    first = [
+        stamped_motion(0.0, None),
+        stamped_motion(800.0, None),
+        control_chunk(TURN_STARTED, turn=1),
+        audio(1),
+        stamped_motion(1600.0, 1),
+        audio(1),
+        stamped_motion(2400.0, 1),
+        control_chunk(TURN_DONE, turn=1),
+    ]
+    second = [
+        control_chunk(TURN_STARTED, turn=2),
+        audio(2),
+        stamped_motion(3200.0, 2),
+    ]
+    async with open_graph(
+        tmp_path,
+        timeline_graph((PCM16, "stamped_motion", SESSION_CONTROL)),
+        ("reply",),
+        params=script_params({"reply": [first, second]}),
+    ) as (coordinator, identity, gates, log):
+        outputs = coordinator.session_outputs(identity)
+        await append(coordinator, identity, input_audio(0, 0, 1000))
+        published = [await next_data(outputs) for _ in range(len(first))]
+        assert timeline(published) == [
+            ("stamped_motion", 0.0),
+            ("stamped_motion", 800.0),
+            (TURN_STARTED, 1000.0),
+            (PCM16, 1000.0),
+            ("stamped_motion", 1600.0),
+            (PCM16, 1100.0),
+            ("stamped_motion", 2400.0),
+            (TURN_DONE, 1200.0),
+        ]
+        await append(coordinator, identity, input_audio(1, 1000, 1000))
+        published = [await next_data(outputs) for _ in range(len(second))]
+        assert timeline(published) == [
+            (TURN_STARTED, 2000.0),
+            (PCM16, 2000.0),
+            ("stamped_motion", 3200.0),
         ]
         await outputs.aclose()
