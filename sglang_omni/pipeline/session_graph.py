@@ -497,6 +497,12 @@ class SessionGraphRunner(CoordinatorSessions):
         graph.output_bytes -= size
         self.resolve_terminal_handoff(graph, name, output.turn, False)
 
+    async def put_output(
+        self, graph: SessionGraphRuntime, published: OutputChunk, size: int, name: str
+    ) -> None:
+        await graph.outputs.put((published, size, name))
+        graph.output_wake.set()
+
     async def control_graph(
         self,
         graph: SessionGraphRuntime,
@@ -1375,8 +1381,7 @@ class SessionGraphRunner(CoordinatorSessions):
             graph.next_output += 1
         else:
             pass
-        await graph.outputs.put((published, size, name))
-        graph.output_wake.set()
+        await self.put_output(graph, published, size, name)
 
     def filter_tentative_barge_in_metadata(
         self,
