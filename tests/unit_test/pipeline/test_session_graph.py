@@ -39,6 +39,7 @@ from sglang_omni.pipeline.types import SessionOutputBudgetError
 from sglang_omni.proto import OmniRequest, StagePayload
 from sglang_omni.proto.messages import CompleteMessage, SubmitMessage
 from sglang_omni.proto.session import (
+    GRAPH_INPUT,
     TENTATIVE_BARGE_IN_METADATA_KEY,
     ControlEdge,
     DataEdge,
@@ -2736,6 +2737,55 @@ async def test_an_interrupt_preserves_scope_without_purging_dialog_appends(
         assert not graph.playback.interrupted_output
     else:
         assert graph.playback.interrupted_output[1] == {"speaker": 0.0}
+
+
+@pytest.mark.asyncio
+async def test_a_control_passes_a_client_eos_held_in_a_node_inbox(monkeypatch):
+    """A client EOS a node holds until the node before it confirmed its own does not hold a control to that node; the control goes out and the EOS waits behind it."""
+    runner = SessionGraphRunner()
+    nodes = {
+        "first": SessionNode(("first",), ("input",)),
+        "second": SessionNode(("second",), ("input",)),
+    }
+    identities = {name: SessionIdentity(f"graph:{name}", 1) for name in nodes}
+    for name, identity in identities.items():
+        runner.sessions[identity.id] = Session(
+            session_identity=identity,
+            request=OmniRequest(None),
+            stages=(name,),
+            bindings={},
+            limits=SessionLimits(),
+            is_node=True,
+        )
+    graph = SessionGraphRuntime(
+        session_identity=SessionIdentity("graph", 1),
+        graph=SessionGraph(nodes=nodes, publish={}),
+        nodes=identities,
+        limits=SessionLimits(),
+        inboxes={
+            name: runner.sessions[identity.id].inbox
+            for name, identity in identities.items()
+        },
+        playback=Playback(limits=SessionLimits()),
+        client_sequences={name: {} for name in nodes},
+    )
+    runner.graphs[graph.session_identity.id] = graph
+    for name, identity in identities.items():
+        runner.graph_node_associations[identity] = (graph.session_identity, name)
+    second = runner.sessions[identities["second"].id]
+    second.inbox.put(GRAPH_INPUT, chunk(0, eos=True), 0, 0)
+    sent = []
+
+    async def session_operation(session, operation, **kwargs) -> None:
+        sent.append((session.stages, operation))
+
+    monkeypatch.setattr(runner, "session_operation", session_operation)
+    await asyncio.wait_for(
+        runner.control_session(identities["second"], control_chunk(INTERRUPT, turn=1)),
+        OUTPUT_TIMEOUT_S,
+    )
+    assert sent == [(("second",), "control")]
+    assert [item.arrival for item in second.inbox.queued] == [1]
 
 
 @pytest.mark.parametrize("client_input", [False, True])
