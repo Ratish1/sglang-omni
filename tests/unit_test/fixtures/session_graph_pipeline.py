@@ -47,6 +47,7 @@ LIMITS = SessionLimits(max_pending_chunks=1)
 SPEECH_STARTED = {"text": "speech_started"}
 SPEECH_STOPPED = {"text": "speech_stopped"}
 FACTORY = f"{__name__}.create_edge_stage"
+SCRIPTED_NODES = frozenset({"reply", "aligner", "dialog"})
 
 
 @dataclass
@@ -187,6 +188,56 @@ class ToolHooks(SessionHooks):
         return payload
 
 
+class ScriptHooks(SessionHooks):
+    """Records each input and control with its payload and answers the nth input with the nth output list the request's script gives its node, once the node's push gate is open."""
+
+    def __init__(self, name: str, events: Queue[StageEvent], gates: dict[str, Event]):
+        self.name = name
+        self.events = events
+        self.push_gate = gates[f"{name}.push"]
+        self.scripts: dict[SessionIdentity, list[list[TimedChunk]]] = {}
+
+    def open(self, session_identity: SessionIdentity, request: OmniRequest) -> None:
+        self.events.put(("open", self.name, session_identity.id))
+        self.scripts[session_identity] = [
+            [TimedChunk.from_dict(output) for output in outputs]
+            for outputs in request.params["script"].get(self.name, [])
+        ]
+
+    def close(self, session_identity: SessionIdentity) -> None:
+        self.events.put(("close", self.name, session_identity.id))
+        self.scripts.pop(session_identity)
+
+    def append(
+        self, chunk: TimedChunk, payload: StagePayload, context: SessionContext
+    ) -> StagePayload:
+        self.events.put(
+            (
+                "append",
+                self.name,
+                context.session_identity.id,
+                (chunk.format, chunk.payload, chunk.turn),
+            )
+        )
+        while not self.push_gate.wait(GATE_POLL_S):
+            if context.cancelled.is_set():
+                return payload
+            else:
+                pass
+        script = self.scripts[context.session_identity]
+        if script:
+            for output in script.pop(0):
+                context.emit(output)
+        else:
+            pass
+        return payload
+
+    def control(self, session_identity: SessionIdentity, event: TimedChunk) -> None:
+        self.events.put(
+            ("control", self.name, session_identity.id, (event.payload, event.turn))
+        )
+
+
 def create_edge_stage(
     name: str,
     events: Queue[StageEvent],
@@ -197,6 +248,8 @@ def create_edge_stage(
         hooks = FrontHooks()
     elif name == "tool":
         hooks = ToolHooks()
+    elif name in SCRIPTED_NODES:
+        hooks = ScriptHooks(name, events, gates)
     else:
         hooks = EdgeHooks(name, events, gates)
     return SessionScheduler(hooks, max_open_sessions=max_open_sessions)
@@ -273,3 +326,13 @@ async def open_graph(
             await wait_until(
                 lambda: not coordinator.sessions and not coordinator.graphs
             )
+
+
+def script_params(scripts: dict[str, list[list[TimedChunk]]]) -> dict[str, object]:
+    """Request params that make each scripted node answer its nth input with the nth list of outputs."""
+    return {
+        "script": {
+            name: [[output.to_dict() for output in outputs] for outputs in lists]
+            for name, lists in scripts.items()
+        }
+    }

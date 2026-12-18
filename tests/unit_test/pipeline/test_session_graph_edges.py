@@ -26,8 +26,10 @@ from sglang_omni.proto.session import (
 from sglang_omni.proto.streams import (
     INTERRUPT,
     SESSION_CONTROL,
+    TEXT_DELTA,
     TOOL_CALL,
     TOOL_RESPONSE,
+    TURN_DONE,
     TURN_INTERRUPTED,
     control_type,
 )
@@ -36,7 +38,9 @@ from tests.unit_test.fixtures.session_graph_pipeline import (
     SPEECH_STARTED,
     SPEECH_STOPPED,
     open_graph,
+    script_params,
 )
+from tests.unit_test.fixtures.session_outputs import control_chunk
 from tests.unit_test.fixtures.session_pipeline import block_session_cleanup, wait_until
 
 OUTPUT_TIMEOUT_S = 5
@@ -108,6 +112,21 @@ async def next_data(outputs: AsyncIterator[OutputChunk]) -> OutputChunk:
     ).kind != "data":
         pass
     return output
+
+
+async def data_until_input_done(
+    outputs: AsyncIterator[OutputChunk], input_seq: int
+) -> list[OutputChunk]:
+    """The data outputs the client reads until the input input_seq is confirmed."""
+    data: list[OutputChunk] = []
+    while (
+        output := await asyncio.wait_for(anext(outputs), OUTPUT_TIMEOUT_S)
+    ).kind != "input_done" or output.input_seq != input_seq:
+        if output.kind == "data":
+            data.append(output)
+        else:
+            pass
+    return data
 
 
 @pytest.mark.asyncio
@@ -440,3 +459,42 @@ async def test_an_open_waits_for_a_closing_session_to_free_its_stage(
         await closing
         second = await asyncio.wait_for(opening, OUTPUT_TIMEOUT_S)
         await coordinator.close_session(second)
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_node_publishes_only_the_end_of_the_interrupted_turn(
+    tmp_path,
+):
+    graph = SessionGraph(
+        {
+            "reply": SessionNode(
+                ("reply",), ("input",), controls=(ControlEdge("input", INTERRUPT),)
+            )
+        },
+        {"reply": (TEXT_DELTA, SESSION_CONTROL)},
+    )
+    reply = [
+        TimedChunk("text", 0, 0, 0, {"text": "stale"}, TEXT_DELTA, turn=1),
+        control_chunk(TURN_DONE, turn=1),
+        control_chunk(TURN_INTERRUPTED, turn=1),
+        TimedChunk("text", 0, 0, 0, {"text": "next"}, TEXT_DELTA, turn=2),
+    ]
+    async with open_graph(
+        tmp_path, graph, ("reply",), params=script_params({"reply": [reply]})
+    ) as (coordinator, identity, gates, log):
+        outputs = coordinator.session_outputs(identity)
+        gates.hold("reply")
+        await append(coordinator, identity, text_chunk("go", 0))
+        await wait_until(lambda: len(log.of("append", "reply")) == 1)
+        interrupt = control_chunk(INTERRUPT, turn=1)
+        control = asyncio.create_task(coordinator.control_session(identity, interrupt))
+        await asyncio.sleep(0)
+        gates.release("reply")
+        published = await data_until_input_done(outputs, 0)
+        await asyncio.wait_for(control, OUTPUT_TIMEOUT_S)
+        assert [(output.payload, output.turn) for output in published] == [
+            ({"type": TURN_INTERRUPTED}, 1),
+            ({"text": "next"}, 2),
+        ]
+        assert log.of("control", "reply") == [(interrupt.payload, 1)]
+        await outputs.aclose()
