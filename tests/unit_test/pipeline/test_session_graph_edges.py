@@ -731,3 +731,35 @@ async def test_a_report_reaches_the_client_only_from_a_node_no_node_reads(tmp_pa
         ]
         assert log.of("control", "dialog") == [(aligned, 1)]
         await outputs.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "control",
+    [{"type": "reply.sentence", "language": "English"}, {"type": "reply.synthesized"}],
+    ids=["sentence", "synthesized"],
+)
+async def test_what_the_synthesizer_tells_other_nodes_reaches_its_readers_but_never_the_client(
+    tmp_path, control
+):
+    """reply.sentence and reply.synthesized are only for the nodes that read the speech; as ordinary controls the client would get them as events the realtime API does not define."""
+    reply = [
+        TimedChunk("control", 0, 0, 0, control, SESSION_CONTROL, turn=1),
+        control_chunk(TURN_STARTED, turn=1),
+    ]
+    async with open_graph(
+        tmp_path,
+        report_graph(),
+        ("reply", "aligner", "dialog"),
+        params=script_params({"reply": [reply]}),
+    ) as (coordinator, identity, gates, log):
+        outputs = coordinator.session_outputs(identity)
+        await append(coordinator, identity, text_chunk("go", 0))
+        published = await next_data(outputs)
+        await wait_until(lambda: len(log.of("append", "aligner")) == 2)
+        assert (published.payload, published.turn) == ({"type": TURN_STARTED}, 1)
+        assert log.of("append", "aligner") == [
+            (SESSION_CONTROL, control, 1),
+            (SESSION_CONTROL, {"type": TURN_STARTED}, 1),
+        ]
+        await outputs.aclose()
