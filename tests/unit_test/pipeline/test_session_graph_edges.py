@@ -4,14 +4,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from sglang_omni.admission import QueueFullError
 from sglang_omni.config.session_audio import REALTIME_MAX_PENDING_CHUNKS
 from sglang_omni.pipeline.coordinator import Coordinator
+from sglang_omni.profiler.event_recorder import get_recorder
 from sglang_omni.proto import OmniRequest
 from sglang_omni.proto.session import (
     ControlEdge,
@@ -670,6 +673,41 @@ async def test_a_client_control_waiting_for_earlier_input_ends_when_the_graph_cl
             await asyncio.wait_for(control, OUTPUT_TIMEOUT_S)
         gates.release("rt")
         await asyncio.wait_for(closing, OUTPUT_TIMEOUT_S)
+
+
+@pytest.mark.asyncio
+async def test_a_graph_of_one_node_records_when_a_client_input_was_ready(tmp_path):
+    """A graph of one node records the readiness of a client input for the node's append, as a route does."""
+    graph = SessionGraph({"rt": SessionNode(("rt",), ("input",))}, {"rt": ("text",)})
+    recorder = get_recorder()
+    async with open_graph(tmp_path, graph, ("rt",)) as (coordinator, identity, _, _):
+        outputs = coordinator.session_outputs(identity)
+        path = recorder.start("graph-ready", str(tmp_path / "events"), "coordinator")
+        try:
+            await coordinator.append_session(
+                identity,
+                text_chunk("0", 0),
+                ready_timestamp_ns=100,
+                ready_run_id="graph-ready",
+            )
+            await data_until_input_done(outputs, 0)
+        finally:
+            recorder.stop(wait=True)
+        await outputs.aclose()
+    events = [json.loads(line) for line in Path(path).read_text().splitlines() if line]
+    (admitted,) = [
+        event for event in events if event["event_name"] == "session_unit_admitted"
+    ]
+    assert [
+        (
+            event["request_id"],
+            event["timestamp_ns"],
+            event["metadata"]["session_id"],
+            event["metadata"]["input_seq"],
+        )
+        for event in events
+        if event["event_name"] == "session_unit_ready"
+    ] == [(admitted["request_id"], 100, f"{identity.id}:rt", 0)]
 
 
 def stamped_motion(t_start_ms: float, turn: int | None) -> TimedChunk:

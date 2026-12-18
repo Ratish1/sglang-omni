@@ -212,6 +212,10 @@ class SessionGraphRuntime:
     tentative_barge_in_sources: TentativeBargeInSources | None = None
     client_sequences: dict[str, dict[int, int]] = field(default_factory=dict)
     pending_input_done: dict[int, int] = field(default_factory=dict)
+    # note (ratish): The profiler's readiness of each client input of a graph of one node, until the input is confirmed.
+    unit_readiness: dict[int, tuple[int | None, str | None]] = field(
+        default_factory=dict
+    )
     output_end_ms: float = 0.0
     reply_start_ms: float = 0.0
     open_turns: set[int] = field(default_factory=set)
@@ -511,7 +515,12 @@ class CoordinatorSessions:
         """
         graph = self.graphs.get(session_identity.id)
         if graph is not None and graph.session_identity == session_identity:
-            return self.append_graph(graph, chunk)
+            return self.append_graph(
+                graph,
+                chunk,
+                ready_timestamp_ns=ready_timestamp_ns,
+                ready_run_id=ready_run_id,
+            )
         else:
             pass
         session = self.get_session(session_identity)

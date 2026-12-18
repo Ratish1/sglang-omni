@@ -714,7 +714,14 @@ class SessionGraphRunner(CoordinatorSessions):
         task.add_done_callback(done)
         return task
 
-    def append_graph(self, graph: SessionGraphRuntime, chunk: TimedChunk) -> int:
+    def append_graph(
+        self,
+        graph: SessionGraphRuntime,
+        chunk: TimedChunk,
+        *,
+        ready_timestamp_ns: int | None = None,
+        ready_run_id: str | None = None,
+    ) -> int:
         """Hand client input to every node reading it; rejected input keeps its seq."""
         if graph.is_closing:
             raise RuntimeError("session is closing")
@@ -768,6 +775,10 @@ class SessionGraphRunner(CoordinatorSessions):
             pass
         if reading_nodes:
             graph.pending_input_done[chunk.seq] = len(reading_nodes)
+            if len(graph.graph.nodes) == 1:
+                graph.unit_readiness[chunk.seq] = (ready_timestamp_ns, ready_run_id)
+            else:
+                pass
         else:
             self.emit_graph_input_done(graph, GRAPH_INPUT, chunk)
         for name in full:
@@ -913,8 +924,18 @@ class SessionGraphRunner(CoordinatorSessions):
                 continue
             else:
                 pass
+            ready_timestamp_ns, ready_run_id = (
+                (None, None)
+                if client_seq is None
+                else graph.unit_readiness.get(client_seq, (None, None))
+            )
             try:
-                await self.append_session(identity, replace(chunk, seq=seq))
+                await self.append_session(
+                    identity,
+                    replace(chunk, seq=seq),
+                    ready_timestamp_ns=ready_timestamp_ns,
+                    ready_run_id=ready_run_id,
+                )
             except QueueFullError:
                 deadline = self.full_input_deadline(graph, name, seq, deadline)
                 await asyncio.sleep(FULL_QUEUE_RETRY_S)
@@ -1316,6 +1337,7 @@ class SessionGraphRunner(CoordinatorSessions):
         graph.pending_input_done[chunk.seq] -= 1
         if graph.pending_input_done[chunk.seq] == 0:
             del graph.pending_input_done[chunk.seq]
+            graph.unit_readiness.pop(chunk.seq, None)
             if chunk.eos:
                 graph.drain_task = asyncio.create_task(
                     self.drain_graph(graph, name, chunk)
