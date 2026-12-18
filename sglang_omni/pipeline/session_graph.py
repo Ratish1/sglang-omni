@@ -310,10 +310,7 @@ class SessionGraphRunner(CoordinatorSessions):
     def notify_output_control(
         self, graph: SessionGraphRuntime, event: TimedChunk
     ) -> None:
-        if graph.output_control_sink is not None:
-            graph.output_control_sink(event)
-        else:
-            pass
+        self.send_output_control(graph, event)
         self.queue_reply_admission(graph, event)
 
     def queue_reply_admission(
@@ -448,6 +445,14 @@ class SessionGraphRunner(CoordinatorSessions):
             pacer.pause(turn, now)
         self.filter_presentation_outputs(graph, turn, retain=True)
         graph.output_wake.set()
+
+    def send_output_control(
+        self, graph: SessionGraphRuntime, event: TimedChunk
+    ) -> None:
+        if graph.output_control_sink is not None:
+            graph.output_control_sink(event)
+        else:
+            pass
 
     async def control_graph(
         self,
