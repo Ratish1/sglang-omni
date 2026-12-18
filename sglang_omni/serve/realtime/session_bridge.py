@@ -57,8 +57,6 @@ from sglang_omni.proto.streams import (
 from sglang_omni.serve.realtime.adapters import pipeline_limits_with_idle_backup
 from sglang_omni.serve.realtime.constants import CLOSE_REASON_INTERNAL
 from sglang_omni.serve.realtime.output import (
-    AudioDelta,
-    AudioFinished,
     InputTranscription,
     OutputEvent,
     PlaybackControl,
@@ -68,12 +66,10 @@ from sglang_omni.serve.realtime.output import (
     ResponseHeard,
     ResponseProgress,
     ResponseScreen,
-    ResponseStarted,
     ResponseStatus,
+    ResponseWriter,
     SpeechStarted,
     SpeechStopped,
-    TextDelta,
-    TextFinished,
     TurnFailure,
 )
 from sglang_omni.serve.realtime.schema import SessionConfiguration
@@ -252,15 +248,12 @@ class SessionBridge(InteractionAdapter):
         self.user_item_id: str | None = None
         self.is_user_item_open = False
         self.turn_count = 0
-        self.response_id: str | None = None
-        self.response_item_id = ""
+        self.response = ResponseWriter()
         self.response_turn: int | None = None
         # note (Haoling Pu): a truncate still cuts the last ended response until the next reply starts.
         self.ended_response: tuple[int | None, str, str, ResponseStatus] | None = None
         # note (luojiaxuan): The turn of every reply item, so a client truncate reaches the reply it names.
         self.item_turns: dict[str, int | None] = {}
-        self.response_text = ""
-        self.has_audio = False
         # Note (Junnan Li): Each turn's response id, and the turns whose reply was cancelled, for plugin media that trails its reply's audio past the reply's end.
         self.turn_responses: dict[int | None, str] = {}
         self.cancelled_turns: set[int | None] = set()
@@ -501,18 +494,16 @@ class SessionBridge(InteractionAdapter):
         return self.user_item_id
 
     def start_response(self, turn: int | None) -> list[OutputEvent]:
-        if self.response_id is not None:
+        if self.response.response_id is not None:
             return []
         else:
-            self.response_id = f"resp_{self.turn_count}"
+            response_id = f"resp_{self.turn_count}"
+            item_id = f"item_{self.turn_count}"
             self.response_turn = turn
-            self.response_item_id = f"item_{self.turn_count}"
-            self.item_turns[self.response_item_id] = turn
-            self.turn_responses[turn] = self.response_id
+            self.item_turns[item_id] = turn
+            self.turn_responses[turn] = response_id
             self.turn_count += 1
-            self.response_text = ""
-            self.has_audio = False
-            return [ResponseStarted(self.response_id)]
+            return [self.response.start(response_id, item_id)]
 
     def on_transcript(self, output: OutputChunk) -> list[OutputEvent]:
         payload = output.payload
@@ -526,21 +517,12 @@ class SessionBridge(InteractionAdapter):
 
     def on_text_delta(self, output: OutputChunk) -> list[OutputEvent]:
         events = self.start_response(output.turn)
-        text = output.payload["text"]
-        self.response_text += text
-        events.append(TextDelta(self.response_id, self.response_item_id, text))
+        events.append(self.response.write_text(output.payload["text"]))
         return events
 
     def on_audio(self, output: OutputChunk) -> list[OutputEvent]:
         events = self.start_response(output.turn)
-        self.has_audio = True
-        events.append(
-            AudioDelta(
-                self.response_id,
-                self.response_item_id,
-                self.decode_output(output.payload),
-            )
-        )
+        events.append(self.response.write_audio(self.decode_output(output.payload)))
         return events
 
     def report_target(
@@ -548,8 +530,8 @@ class SessionBridge(InteractionAdapter):
     ) -> tuple[str, str] | None:
         if turn != self.response_turn:
             return None
-        elif self.response_id is not None:
-            return self.response_id, self.response_item_id
+        elif self.response.response_id is not None:
+            return self.response.response_id, self.response.item_id
         elif (
             allow_completed
             and self.ended_response is not None
@@ -612,31 +594,27 @@ class SessionBridge(InteractionAdapter):
         if output.turn is not None:
             known_response = self.turn_responses.get(output.turn)
             if known_response is not None and (
-                self.response_id != known_response or self.response_turn != output.turn
+                self.response.response_id != known_response
+                or self.response_turn != output.turn
             ):
                 return []
-            elif self.response_id is not None and self.response_turn != output.turn:
+            elif (
+                self.response.response_id is not None
+                and self.response_turn != output.turn
+            ):
                 return []
             else:
                 pass
         else:
             pass
         events = self.start_response(output.turn)
-        ids = (self.response_id, self.response_item_id)
-        events.append(TextFinished(*ids, self.response_text))
-        if self.has_audio:
-            events.append(AudioFinished(*ids))
-        else:
-            pass
-        events.append(
-            ResponseFinished(*ids, self.response_text, self.has_audio, status, reason)
-        )
+        ids = (self.response.response_id, self.response.item_id)
+        events.extend(self.response.finish(status, reason))
         self.ended_response = (self.response_turn, *ids, status)
         if status == "cancelled":
             self.cancelled_turns.add(self.response_turn)
         else:
             pass
-        self.response_id = None
         return events
 
     def on_turn_done(self, output: OutputChunk) -> list[OutputEvent]:
@@ -652,15 +630,15 @@ class SessionBridge(InteractionAdapter):
         events = self.start_response(output.turn)
         events.append(
             ResponseFinished(
-                self.response_id,
-                self.response_item_id,
+                self.response.response_id,
+                self.response.item_id,
                 "",
                 False,
                 "completed",
                 "empty_turn",
             )
         )
-        self.response_id = None
+        self.response.response_id = None
         return events
 
     def on_configured(self, output: OutputChunk) -> list[OutputEvent]:

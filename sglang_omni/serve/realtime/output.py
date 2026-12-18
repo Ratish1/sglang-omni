@@ -165,3 +165,50 @@ OutputEvent = (
     | PluginChunk
     | InputTranscription
 )
+
+
+class ResponseWriter:
+    """The response a producer has open: its ids, the text and audio written so far, and the events that close it."""
+
+    def __init__(self) -> None:
+        self.response_id: str | None = None
+        self.item_id = ""
+        self.text = ""
+        self.has_audio = False
+
+    def start(self, response_id: str, item_id: str) -> ResponseStarted:
+        self.response_id = response_id
+        self.item_id = item_id
+        self.text = ""
+        self.has_audio = False
+        return ResponseStarted(response_id)
+
+    def write_text(self, text: str) -> TextDelta:
+        self.text += text
+        return TextDelta(self.response_id, self.item_id, text)
+
+    def write_audio(self, pcm: bytes) -> AudioDelta:
+        self.has_audio = True
+        return AudioDelta(self.response_id, self.item_id, pcm)
+
+    def finish(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
+        """Close the response: its whole text, the end of its audio when it has any, and its end with status and reason."""
+        events: list[OutputEvent] = [
+            TextFinished(self.response_id, self.item_id, self.text)
+        ]
+        if self.has_audio:
+            events.append(AudioFinished(self.response_id, self.item_id))
+        else:
+            pass
+        events.append(
+            ResponseFinished(
+                self.response_id,
+                self.item_id,
+                self.text,
+                self.has_audio,
+                status,
+                reason,
+            )
+        )
+        self.response_id = None
+        return events
