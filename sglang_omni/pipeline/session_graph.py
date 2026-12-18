@@ -561,6 +561,16 @@ class SessionGraphRunner(CoordinatorSessions):
         graph.outputs.put_nowait(None)
         graph.output_wake.set()
 
+    def offer(
+        self,
+        graph: SessionGraphRuntime,
+        name: str,
+        output: OutputChunk,
+        pacer: DeliveryPacer,
+    ) -> None:
+        size = self.reserve_graph_output(graph, name, output)
+        graph.output_bytes -= pacer.offer(output, size)
+
     async def control_graph(
         self,
         graph: SessionGraphRuntime,
@@ -1287,8 +1297,7 @@ class SessionGraphRunner(CoordinatorSessions):
             if is_published and self.is_presentation_interrupted(graph, name, output):
                 continue
             elif is_published and pacer is not None:
-                size = self.reserve_graph_output(graph, name, output)
-                graph.output_bytes -= pacer.offer(output, size)
+                self.offer(graph, name, output, pacer)
             elif is_published:
                 await self.publish_graph_output(
                     graph, name, output, self.reserve_graph_output(graph, name, output)
