@@ -28,6 +28,7 @@ from sglang_omni.proto.streams import (
     PCM16,
     REPLY_PROGRESS,
     SESSION_CONTROL,
+    SPEECH_ID,
     TEXT_DELTA,
     TOOL_CALL,
     TOOL_RESPONSE,
@@ -762,4 +763,28 @@ async def test_what_the_synthesizer_tells_other_nodes_reaches_its_readers_but_ne
             (SESSION_CONTROL, control, 1),
             (SESSION_CONTROL, {"type": TURN_STARTED}, 1),
         ]
+        await outputs.aclose()
+
+
+@pytest.mark.asyncio
+async def test_disabled_recovery_preserves_plugin_speech_id(tmp_path):
+    graph = SessionGraph(
+        {
+            "reply": SessionNode(
+                ("reply",), ("input",), controls=(ControlEdge("input", INTERRUPT),)
+            )
+        },
+        {"reply": ("plugin_event",)},
+        shared_timeline=True,
+        plugin_streams=frozenset({("reply", "plugin_event")}),
+    )
+    payload = {"type": "plugin.event", SPEECH_ID: 19, "payload": {"value": "kept"}}
+    reply = [TimedChunk("motion", 0, 0, 0, payload, "plugin_event")]
+    async with open_graph(
+        tmp_path, graph, ("reply",), params=script_params({"reply": [reply]})
+    ) as (coordinator, identity, gates, log):
+        outputs = coordinator.session_outputs(identity)
+        await append(coordinator, identity, input_audio(0, 0, 600))
+        published = await data_until_input_done(outputs, 0)
+        assert [output.payload for output in published] == [payload]
         await outputs.aclose()
