@@ -28,14 +28,9 @@ from sglang_omni.serve.realtime.manager import (
     runtime_limits_for_pipeline,
 )
 from sglang_omni.serve.realtime.output import (
-    AudioDelta,
-    AudioFinished,
     OutputEvent,
-    ResponseFinished,
-    ResponseStarted,
     ResponseStatus,
-    TextDelta,
-    TextFinished,
+    ResponseWriter,
     TurnFailure,
 )
 from sglang_omni.serve.realtime.schema import AudioReference, SessionConfiguration
@@ -92,10 +87,8 @@ def build_session_request(
 
 class HaruOutput:
     def __init__(self) -> None:
-        self.response_id: str | None = None
+        self.response = ResponseWriter()
         self.response_number = 0
-        self.transcript = ""
-        self.has_audio = False
         self.has_spoken = False
         self.quiet_frames = 0
 
@@ -112,26 +105,22 @@ class HaruOutput:
         else:
             pass
         events: list[OutputEvent] = []
-        if self.response_id is None:
+        if self.response.response_id is None:
             identity = output.session_identity
-            self.response_id = (
+            response_id = (
                 f"{identity.id}-o{identity.open_index}-r{self.response_number}"
             )
-            events.append(ResponseStarted(self.response_id))
+            events.append(self.response.start(response_id, response_id + "-message"))
         else:
             pass
-        response_id = self.response_id
-        item_id = response_id + "-message"
         if pcm:
-            self.has_audio = True
-            events.append(AudioDelta(response_id, item_id, pcm))
+            events.append(self.response.write_audio(pcm))
             samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
             is_quiet = float(np.sqrt(np.mean(np.square(samples)))) < QUIET_FRAME_RMS
         else:
             is_quiet = True
         if text:
-            self.transcript += text
-            events.append(TextDelta(response_id, item_id, text))
+            events.append(self.response.write_text(text))
             self.has_spoken = True
             self.quiet_frames = 0
         elif not is_quiet:
@@ -148,33 +137,12 @@ class HaruOutput:
         return events
 
     def finish(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
-        response_id = self.response_id
-        if response_id is None:
+        if self.response.response_id is None:
             return []
         else:
             pass
-        item_id = response_id + "-message"
-        events: list[OutputEvent] = [
-            TextFinished(response_id, item_id, self.transcript)
-        ]
-        if self.has_audio:
-            events.append(AudioFinished(response_id, item_id))
-        else:
-            pass
-        events.append(
-            ResponseFinished(
-                response_id=response_id,
-                item_id=item_id,
-                text=self.transcript,
-                has_audio=self.has_audio,
-                status=status,
-                reason=reason,
-            )
-        )
-        self.response_id = None
+        events = self.response.finish(status, reason)
         self.response_number += 1
-        self.transcript = ""
-        self.has_audio = False
         self.has_spoken = False
         self.quiet_frames = 0
         return events
