@@ -26,6 +26,7 @@ from sglang_omni.proto.session import (
 from sglang_omni.proto.streams import (
     INTERRUPT,
     PCM16,
+    REPLY_PROGRESS,
     SESSION_CONTROL,
     TEXT_DELTA,
     TOOL_CALL,
@@ -673,4 +674,60 @@ async def test_an_interrupt_drops_the_interrupted_turn_of_a_stream_on_the_input_
             (TURN_INTERRUPTED, 600.0),
             ("stamped_motion", 2400.0),
         ]
+        await outputs.aclose()
+
+
+def report_graph() -> SessionGraph:
+    """A reply node whose session output the aligner reads, and a dialog that takes the aligner's progress on a control edge; the reply and the aligner publish session."""
+    return SessionGraph(
+        {
+            "reply": SessionNode(("reply",), ("input",)),
+            "aligner": SessionNode(("aligner",), (f"reply:{SESSION_CONTROL}",)),
+            "dialog": SessionNode(
+                ("dialog",),
+                ("input",),
+                controls=(ControlEdge("aligner", REPLY_PROGRESS),),
+            ),
+        },
+        {"reply": (SESSION_CONTROL,), "aligner": (SESSION_CONTROL,)},
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_report_reaches_the_client_only_from_a_node_no_node_reads(tmp_path):
+    progress = {"type": REPLY_PROGRESS, "text_end": 4, "audio_ms": 500.0}
+    aligned = {"type": REPLY_PROGRESS, "text_end": 4, "audio_ms": 400.0}
+    scripts = {
+        "reply": [
+            [
+                control_chunk(REPLY_PROGRESS, turn=1, text_end=4, audio_ms=500.0),
+                control_chunk(TURN_STARTED, turn=1),
+            ]
+        ],
+        "aligner": [
+            [control_chunk(REPLY_PROGRESS, turn=1, text_end=4, audio_ms=400.0)]
+        ],
+    }
+    async with open_graph(
+        tmp_path,
+        report_graph(),
+        ("reply", "aligner", "dialog"),
+        params=script_params(scripts),
+    ) as (coordinator, identity, gates, log):
+        outputs = coordinator.session_outputs(identity)
+        await append(coordinator, identity, text_chunk("go", 0))
+        published = []
+        while len(published) < 2:
+            output = await next_data(outputs)
+            published.append((output.payload, output.turn))
+        await wait_until(lambda: len(log.of("append", "aligner")) == 2)
+        await wait_until(lambda: len(log.of("control", "dialog")) == 1)
+        assert sorted(published, key=str) == sorted(
+            [({"type": TURN_STARTED}, 1), (aligned, 1)], key=str
+        )
+        assert log.of("append", "aligner") == [
+            (SESSION_CONTROL, progress, 1),
+            (SESSION_CONTROL, {"type": TURN_STARTED}, 1),
+        ]
+        assert log.of("control", "dialog") == [(aligned, 1)]
         await outputs.aclose()
