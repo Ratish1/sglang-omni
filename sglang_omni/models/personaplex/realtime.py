@@ -18,15 +18,7 @@ from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
-from sglang_omni.serve.realtime.output import (
-    AudioDelta,
-    AudioFinished,
-    OutputEvent,
-    ResponseFinished,
-    ResponseStarted,
-    TextDelta,
-    TextFinished,
-)
+from sglang_omni.serve.realtime.output import OutputEvent, ResponseWriter
 from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.types import MS_PER_SECOND, Capabilities
 
@@ -57,55 +49,32 @@ class PersonaPlexOutputConverter:
     words it speaks as it speaks them, finished when the caller's input ends."""
 
     def __init__(self) -> None:
-        self.response_id: str | None = None
-        self.item_id: str | None = None
-        self.text = ""
-        self.audio = False
+        self.response = ResponseWriter()
 
     def __call__(self, output: OutputChunk) -> list[OutputEvent]:
         value = output.payload
         events: list[OutputEvent] = []
         if value["text"] or value["pcm"]:
-            if self.response_id is None:
+            if self.response.response_id is None:
                 session_identity = output.session_identity
-                self.response_id = (
-                    f"{session_identity.id}-o{session_identity.open_index}"
+                response_id = f"{session_identity.id}-o{session_identity.open_index}"
+                events.append(
+                    self.response.start(response_id, response_id + "-message")
                 )
-                self.item_id = self.response_id + "-message"
-                events.append(ResponseStarted(self.response_id))
             else:
                 pass
             if value["text"]:
-                self.text += value["text"]
-                events.append(TextDelta(self.response_id, self.item_id, value["text"]))
+                events.append(self.response.write_text(value["text"]))
             else:
                 pass
             if value["pcm"]:
-                self.audio = True
-                events.append(AudioDelta(self.response_id, self.item_id, value["pcm"]))
+                events.append(self.response.write_audio(value["pcm"]))
             else:
                 pass
         else:
             pass
-        if output.eos and self.response_id is not None:
-            events.append(TextFinished(self.response_id, self.item_id, self.text))
-            if self.audio:
-                events.append(AudioFinished(self.response_id, self.item_id))
-            else:
-                pass
-            events.append(
-                ResponseFinished(
-                    self.response_id,
-                    self.item_id,
-                    self.text,
-                    self.audio,
-                    "completed",
-                    "input_audio_ended",
-                )
-            )
-            self.response_id = None
-            self.text = ""
-            self.audio = False
+        if output.eos and self.response.response_id is not None:
+            events.extend(self.response.finish("completed", "input_audio_ended"))
         else:
             pass
         return events
