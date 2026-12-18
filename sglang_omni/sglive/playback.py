@@ -191,8 +191,9 @@ class Playback:
         name: str,
         output: OutputChunk,
         pacer: DeliveryPacer,
+        size: int,
     ) -> None:
-        size = self.reserve_graph_output(name, output)
+        self.reserve_graph_output(name, size)
         self.output_bytes -= pacer.offer(output, size)
         self.changed_pacers.add(name)
 
@@ -208,12 +209,13 @@ class Playback:
                 "max_output_chunks outputs wait for the client"
             )
         else:
-            self.unpaced.append((output, self.reserve_graph_output(name, output), name))
+            size = wire_size(output.to_dict())
+            self.reserve_graph_output(name, size)
+            self.unpaced.append((output, size, name))
             self.output_wake.set()
 
-    def reserve_graph_output(self, name: str, output: OutputChunk) -> int:
-        """Count an output against max_output_bytes until the client takes it; over the budget fails the graph."""
-        size = wire_size(output.to_dict())
+    def reserve_graph_output(self, name: str, size: int) -> None:
+        """Count an output of size bytes against max_output_bytes until the client takes it; over the budget fails the graph."""
         if self.output_bytes + size > self.limits.max_output_bytes:
             raise SessionOutputBudgetError(
                 f"output of graph node {name!r} exceeds max_output_bytes "
@@ -221,4 +223,3 @@ class Playback:
             )
         else:
             self.output_bytes += size
-        return size

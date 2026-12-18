@@ -311,12 +311,12 @@ def test_graph_outputs_count_against_max_output_bytes_until_the_client_takes_the
         playback=Playback(limits=SessionLimits(max_output_bytes=size * 2 - 1)),
     )
     sessions = SessionGraphRunner()
-    assert graph.playback.reserve_graph_output("right", output) == size
+    graph.playback.reserve_graph_output("right", size)
     assert graph.playback.output_bytes == size
     with pytest.raises(
         SessionOutputBudgetError, match="node 'right' exceeds max_output_bytes"
     ):
-        graph.playback.reserve_graph_output("right", output)
+        graph.playback.reserve_graph_output("right", size)
 
 
 @pytest.mark.asyncio
@@ -788,6 +788,46 @@ async def test_a_node_without_a_pacer_waits_while_the_client_has_max_output_chun
     assert [output.payload for output, _, _ in graph.playback.unpaced] == [
         {"text": "second"}
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overflow", ["block", "drop_oldest"])
+async def test_an_edge_within_its_chunk_bound_but_over_the_node_byte_bound_holds_or_drops(
+    overflow,
+):
+    """Nothing bounded the bytes that wait for a node, so its edges held their full chunk count of chunks up to 1 MiB; a chunk that would take the node's inbox over max_pending_bytes waits for room on a blocking edge and drops the edge's oldest chunk on a drop_oldest edge."""
+    runner = SessionGraphRunner()
+    nodes = {
+        "writer": SessionNode(("writer",), ("input",)),
+        "reader": SessionNode(
+            ("reader",), (DataEdge("writer:text", capacity=4, overflow=overflow),)
+        ),
+    }
+    graph = SessionGraphRuntime(
+        session_identity=SessionIdentity("graph"),
+        graph=SessionGraph(nodes=nodes, publish={}),
+        nodes={name: SessionIdentity(f"graph:{name}") for name in nodes},
+        limits=SessionLimits(max_pending_bytes=1000),
+        inboxes={name: NodeInbox() for name in nodes},
+        playback=Playback(limits=SessionLimits()),
+        client_sequences={name: {} for name in nodes},
+    )
+    inbox = graph.inboxes["reader"]
+    first = TimedChunk("text", 0, 0, 0, {"text": "first"}, "text", turn=1)
+    second = TimedChunk("text", 0, 0, 0, {"text": "second"}, "text", turn=1)
+    await runner.put_graph_inbox(graph, "reader", "writer", first, 600)
+    putting = asyncio.create_task(
+        runner.put_graph_inbox(graph, "reader", "writer", second, 600)
+    )
+    await asyncio.sleep(0)
+    if overflow == "block":
+        assert not putting.done()
+        inbox.drop(inbox.queued[0])
+    else:
+        pass
+    await asyncio.wait_for(putting, OUTPUT_TIMEOUT_S)
+    assert [item.chunk for item in inbox.queued] == [second]
+    assert inbox.held_bytes == 600
 
 
 def timeline_runtime(
@@ -1270,8 +1310,9 @@ async def test_an_interrupt_naming_a_turn_keeps_the_reply_delivered_its_target_h
         client_sequences={name: {} for name in nodes},
     )
     interrupt = control_chunk(INTERRUPT, turn=1)
+    turn_done = control_chunk("turn.done", turn=1)
     await runner.put_graph_inbox(
-        graph, "dialog", "speaker", control_chunk("turn.done", turn=1)
+        graph, "dialog", "speaker", turn_done, wire_size(turn_done.to_dict())
     )
     [(_, edge)] = graph.graph.control_targets("dialog", INTERRUPT)
     await runner.control_edge(graph, "speaker", edge, interrupt)
@@ -3031,7 +3072,9 @@ async def test_canonical_interrupt_fences_at_ingress_and_uses_the_original_contr
     canonical_output = dialog.outputs[-1][0]
     assert control_type(canonical_output) == INTERRUPT
     semantic_data = TimedChunk("text", 0, 0, 0, {"text": "history"}, TEXT_DELTA, turn=1)
-    await runner.put_graph_inbox(graph, "dialog", "input", semantic_data)
+    await runner.put_graph_inbox(
+        graph, "dialog", "input", semantic_data, wire_size(semantic_data.to_dict())
+    )
     assert graph.inboxes["dialog"].queued[-1].chunk == semantic_data
     assert [(control_type(event), event.turn) for event in notifications] == [
         (INTERRUPT, 1)

@@ -484,7 +484,7 @@ async def test_tentative_ingress_holds_then_resumes_or_cancels_in_dialog(
             )
 
         original_put_graph_inbox = coordinator.put_graph_inbox
-        held_dialog_inputs: list[tuple[str, TimedChunk]] = []
+        held_dialog_inputs: list[tuple[str, TimedChunk, int]] = []
         hold_dialog_inputs = False
 
         async def put_graph_inbox(
@@ -492,6 +492,7 @@ async def test_tentative_ingress_holds_then_resumes_or_cancels_in_dialog(
             target: str,
             source: str,
             chunk: TimedChunk,
+            encoded_bytes: int,
         ) -> None:
             if (
                 hold_dialog_inputs
@@ -500,9 +501,11 @@ async def test_tentative_ingress_holds_then_resumes_or_cancels_in_dialog(
                 and source
                 in {sources.speech_boundary_source, sources.transcript_source}
             ):
-                held_dialog_inputs.append((source, chunk))
+                held_dialog_inputs.append((source, chunk, encoded_bytes))
             else:
-                await original_put_graph_inbox(graph_runtime, target, source, chunk)
+                await original_put_graph_inbox(
+                    graph_runtime, target, source, chunk, encoded_bytes
+                )
 
         coordinator.put_graph_inbox = put_graph_inbox
 
@@ -521,13 +524,13 @@ async def test_tentative_ingress_holds_then_resumes_or_cancels_in_dialog(
             lambda: any(
                 source == sources.speech_boundary_source
                 and control_type(chunk) == SPEECH_STARTED
-                for source, chunk in held_dialog_inputs
+                for source, chunk, _ in held_dialog_inputs
             ),
             timeout=10,
         )
         boundary_start = next(
             chunk
-            for source, chunk in held_dialog_inputs
+            for source, chunk, _ in held_dialog_inputs
             if source == sources.speech_boundary_source
             and control_type(chunk) == SPEECH_STARTED
         )
@@ -553,13 +556,13 @@ async def test_tentative_ingress_holds_then_resumes_or_cancels_in_dialog(
                 source == sources.transcript_source
                 and chunk.format == TRANSCRIPT_FORMAT
                 and chunk.payload["is_final"]
-                for source, chunk in held_dialog_inputs
+                for source, chunk, _ in held_dialog_inputs
             ),
             timeout=10,
         )
         final = next(
             chunk
-            for source, chunk in held_dialog_inputs
+            for source, chunk, _ in held_dialog_inputs
             if source == sources.transcript_source
             and chunk.format == TRANSCRIPT_FORMAT
             and chunk.payload["is_final"]
@@ -588,8 +591,10 @@ async def test_tentative_ingress_holds_then_resumes_or_cancels_in_dialog(
             )
 
         hold_dialog_inputs = False
-        for source, chunk in held_dialog_inputs:
-            await original_put_graph_inbox(graph, "dialog", source, chunk)
+        for source, chunk, encoded_bytes in held_dialog_inputs:
+            await original_put_graph_inbox(
+                graph, "dialog", source, chunk, encoded_bytes
+            )
         else:
             pass
         released.set()

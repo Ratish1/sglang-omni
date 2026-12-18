@@ -31,6 +31,7 @@ from sglang_omni.proto.session import (
     SessionLimits,
     TentativeBargeInContext,
     TimedChunk,
+    wire_size,
 )
 from sglang_omni.proto.streams import (
     AUDIO,
@@ -504,8 +505,11 @@ class SessionGraphRunner(CoordinatorSessions):
                 format=SESSION_CONTROL,
                 turn=turn,
             )
+            encoded_bytes = wire_size(delivered.to_dict())
             for reader in graph.graph.reading_nodes(name, SESSION_CONTROL):
-                await self.put_graph_inbox(graph, reader, name, delivered)
+                await self.put_graph_inbox(
+                    graph, reader, name, delivered, encoded_bytes
+                )
 
     async def open_graph(
         self,
@@ -719,24 +723,29 @@ class SessionGraphRunner(CoordinatorSessions):
             raise ValueError("input seq must be contiguous within an open index")
         else:
             check_timing(chunk, graph.modality_end_ms)
-        chunk, _ = admit_input(
+        chunk, encoded_bytes = admit_input(
             chunk, graph.limits, graph.modality_end_ms, graph.ended_modalities
         )
         reading_nodes = graph.graph.reading_nodes(GRAPH_INPUT, chunk.format)
         full = [
             name
             for name in reading_nodes
-            if graph.inboxes[name].counts[GRAPH_INPUT]
-            >= self.edge_capacity(graph, name, GRAPH_INPUT)
+            if self.is_edge_full(graph, name, GRAPH_INPUT, encoded_bytes)
         ]
-        # Note (Junnan Li): Every input the append confirms, its own or a dropped one, needs an output slot before anything changes.
-        dropped_inputs = Counter(
-            next(
-                item.client_seq
-                for item in graph.inboxes[name].queued
-                if item.source == GRAPH_INPUT
+        oldest_inputs = {
+            name: next(
+                (
+                    item
+                    for item in graph.inboxes[name].queued
+                    if item.source == GRAPH_INPUT
+                ),
+                None,
             )
             for name in full
+        }
+        # Note (Junnan Li): Every input the append confirms, its own or a dropped one, needs an output slot before anything changes.
+        dropped_inputs = Counter(
+            item.client_seq for item in oldest_inputs.values() if item is not None
         )
         confirmations = sum(
             count == graph.pending_input_done[seq]
@@ -761,13 +770,14 @@ class SessionGraphRunner(CoordinatorSessions):
                 pass
         else:
             self.emit_graph_input_done(graph, GRAPH_INPUT, chunk)
-        for name in full:
-            inbox = graph.inboxes[name]
-            dropped = next(item for item in inbox.queued if item.source == GRAPH_INPUT)
-            inbox.drop(dropped)
-            self.confirm_graph_input(graph, name, dropped.chunk)
+        for name, dropped in oldest_inputs.items():
+            if dropped is None:
+                pass
+            else:
+                graph.inboxes[name].drop(dropped)
+                self.confirm_graph_input(graph, name, dropped.chunk)
         for name in reading_nodes:
-            graph.inboxes[name].put(GRAPH_INPUT, chunk, chunk.seq, 0)
+            graph.inboxes[name].put(GRAPH_INPUT, chunk, chunk.seq, encoded_bytes)
         if chunk.eos:
             graph.end_input = chunk
             held_turn = graph.playback.held_turn
@@ -816,27 +826,53 @@ class SessionGraphRunner(CoordinatorSessions):
             for turn in graph.interrupted_turns.get(target, ())
         )
 
-    async def put_graph_inbox(
-        self, graph: SessionGraphRuntime, target: str, source: str, chunk: TimedChunk
-    ) -> None:
-        """Queue a node's chunk on its edge into target; a full edge holds the producer or drops its own oldest chunk, and a chunk of any turn interrupted at target is dropped."""
+    def is_edge_full(
+        self,
+        graph: SessionGraphRuntime,
+        target: str,
+        source: str,
+        encoded_bytes: int,
+    ) -> bool:
+        """Whether the edge from source into target holds its chunk bound, or a chunk of encoded_bytes would take target's inbox over max_pending_bytes; an empty inbox takes any chunk."""
         inbox = graph.inboxes[target]
-        capacity = self.edge_capacity(graph, target, source)
+        return inbox.counts[source] >= self.edge_capacity(graph, target, source) or (
+            inbox.held_bytes > 0
+            and inbox.held_bytes + encoded_bytes > graph.limits.max_pending_bytes
+        )
+
+    async def put_graph_inbox(
+        self,
+        graph: SessionGraphRuntime,
+        target: str,
+        source: str,
+        chunk: TimedChunk,
+        encoded_bytes: int,
+    ) -> None:
+        """Queue a node's chunk of encoded_bytes on its edge into target; a full edge holds the producer or drops its own oldest chunk, and a chunk of any turn interrupted at target is dropped."""
+        inbox = graph.inboxes[target]
         overflow = graph.graph.nodes[target].bound(source).overflow
         while (
             overflow == "block"
-            and inbox.counts[source] >= capacity
+            and self.is_edge_full(graph, target, source, encoded_bytes)
             and not self.is_interrupted(graph, target, chunk)
         ):
             inbox.wake.clear()
             await inbox.wake.wait()
         if self.is_interrupted(graph, target, chunk):
             return
-        elif overflow == "drop_oldest" and inbox.counts[source] >= capacity:
-            inbox.drop(next(item for item in inbox.queued if item.source == source))
+        elif overflow == "drop_oldest" and self.is_edge_full(
+            graph, target, source, encoded_bytes
+        ):
+            oldest = next(
+                (item for item in inbox.queued if item.source == source), None
+            )
+            if oldest is None:
+                pass
+            else:
+                inbox.drop(oldest)
         else:
             pass
-        inbox.put(source, chunk, None, 0)
+        inbox.put(source, chunk, None, encoded_bytes)
 
     async def route_graph_outputs(self, graph: SessionGraphRuntime, name: str) -> None:
         """Deliver one node's outputs to its readers and, when published, to the client.
@@ -927,12 +963,16 @@ class SessionGraphRunner(CoordinatorSessions):
                 chunk = output_chunk(output)
             else:
                 pass
+            # note (ratish): One size for the output's readers and its publishing, so a chunk is measured once.
+            encoded_bytes = wire_size(output.to_dict())
             if not holds_turn_end(chunk, pacer is not None, is_published):
                 for reader in readers:
                     reader_chunk = self.filter_tentative_barge_in_metadata(
                         graph, name, reader, chunk
                     )
-                    await self.put_graph_inbox(graph, reader, name, reader_chunk)
+                    await self.put_graph_inbox(
+                        graph, reader, name, reader_chunk, encoded_bytes
+                    )
                     # Note (ruoyu): The chunk passed the fence before a full edge held it, and the interrupt may have landed during the wait.
                     if any(
                         is_interrupted_reply(chunk, turn)
@@ -955,14 +995,14 @@ class SessionGraphRunner(CoordinatorSessions):
             ):
                 continue
             elif is_published and pacer is not None:
-                graph.playback.offer(name, output, pacer)
+                graph.playback.offer(name, output, pacer, encoded_bytes)
             elif is_published:
-                size = graph.playback.reserve_graph_output(name, output)
+                graph.playback.reserve_graph_output(name, encoded_bytes)
                 published = self.publish_graph_output(graph, name, output)
                 while graph.playback.is_full():
                     graph.playback.output_wake.clear()
                     await graph.playback.output_wake.wait()
-                graph.playback.unpaced.append((published, size, name))
+                graph.playback.unpaced.append((published, encoded_bytes, name))
                 graph.playback.output_wake.set()
                 self.return_turn_end(graph.nodes[name], output)
             else:
@@ -1239,8 +1279,10 @@ class SessionGraphRunner(CoordinatorSessions):
         self, graph: SessionGraphRuntime, name: str, output: OutputChunk
     ) -> None:
         """Hand the turn.done of a paced node the client took to the node's readers, then back to the node."""
+        chunk = output_chunk(output)
+        encoded_bytes = wire_size(chunk.to_dict())
         for reader in graph.graph.reading_nodes(name, output.format):
-            await self.put_graph_inbox(graph, reader, name, output_chunk(output))
+            await self.put_graph_inbox(graph, reader, name, chunk, encoded_bytes)
         self.return_turn_end(graph.nodes[name], output)
 
     def begin_graph_close(self, graph: SessionGraphRuntime) -> None:
