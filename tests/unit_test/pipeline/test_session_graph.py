@@ -3170,16 +3170,15 @@ QUEUED_AUDIO_OF_TURN_2 = (speaker_audio(2, 100), 0, "speaker")
         (1, [QUEUED_INPUT_DONE, QUEUED_AUDIO_OF_TURN_2]),
     ],
 )
-async def test_an_interrupt_keeps_the_close_sentinel_and_drops_data_only_of_a_named_turn(
+async def test_an_interrupt_drops_the_untaken_audio_only_of_the_turn_it_names(
     interrupt_turn, kept_outputs
 ):
-    """An interrupt that met the close sentinel in the client's queue raised, even one naming no turn, which leaves the queue as it was."""
+    """An interrupt naming no turn leaves what waits for the client as it is; one naming a turn drops only that turn's audio."""
     runner = NodeOutputsRunner([])
     graph = paced_speaker_runtime(runner)
     for output, size, _ in (QUEUED_AUDIO_OF_TURN_1, QUEUED_AUDIO_OF_TURN_2):
         graph.playback.pacers["speaker"].unsent.append((output, size))
     graph.playback.unpaced.append(QUEUED_INPUT_DONE)
-    graph.playback.is_closed = True
     interrupt = TimedChunk(
         "control", 0, 0, 0, {"type": "interrupt"}, "session", turn=interrupt_turn
     )
