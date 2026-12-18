@@ -263,25 +263,31 @@ class DeliveryPacer:
                 coalesced.append((output, size))
         return coalesced
 
+    def delay_s(self, now: float) -> float | None:
+        """Seconds from now until the first held item may leave; None when none is held or the first waits for a resume."""
+        if not self.items:
+            return None
+        else:
+            output, _ = self.items[0]
+        if self.is_held(output):
+            return None
+        elif control_type(output) == TURN_DONE:
+            due_ms = self.released_end_ms + self.lead_ms
+        else:
+            due_ms = output.t_start_ms + min(output.duration_ms, MIN_SLICE_MS)
+        return max(
+            self.reply_started_at
+            + (due_ms - self.reply_start_ms - self.lead_ms) / 1000
+            - now,
+            0,
+        )
+
     async def wait(self) -> None:
         loop = asyncio.get_running_loop()
-        if self.items and not self.wake.is_set():
-            output, _ = self.items[0]
-            if self.is_held(output):
-                await self.wake.wait()
-                return
-            else:
-                if control_type(output) == TURN_DONE:
-                    due_ms = self.released_end_ms + self.lead_ms
-                else:
-                    due_ms = output.t_start_ms + min(output.duration_ms, MIN_SLICE_MS)
-                delay_s = (
-                    self.reply_started_at
-                    + (due_ms - self.reply_start_ms - self.lead_ms) / 1000
-                    - loop.time()
-                )
-                timer = loop.call_later(max(delay_s, 0), self.wake.set)
-                await self.wake.wait()
-                timer.cancel()
+        delay_s = self.delay_s(loop.time())
+        if delay_s is not None and not self.wake.is_set():
+            timer = loop.call_later(delay_s, self.wake.set)
+            await self.wake.wait()
+            timer.cancel()
         else:
             await self.wake.wait()
