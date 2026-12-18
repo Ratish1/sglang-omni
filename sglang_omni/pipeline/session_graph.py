@@ -503,6 +503,15 @@ class SessionGraphRunner(CoordinatorSessions):
         await graph.outputs.put((published, size, name))
         graph.output_wake.set()
 
+    def sent(
+        self, graph: SessionGraphRuntime, name: str, output: OutputChunk, size: int
+    ) -> None:
+        graph.output_bytes -= size
+        if name in graph.pacers:
+            graph.pacers[name].sent(output)
+        else:
+            pass
+
     async def control_graph(
         self,
         graph: SessionGraphRuntime,
@@ -1542,16 +1551,11 @@ class SessionGraphRunner(CoordinatorSessions):
             while (item := await self.next_graph_output(graph)) is not None:
                 output, size, name = item
                 if self.is_presentation_interrupted(graph, name, output):
-                    graph.output_bytes -= size
-                    self.resolve_terminal_handoff(graph, name, output.turn, False)
+                    self.clear_output(graph, name, output, size)
                     continue
                 else:
                     pass
-                graph.output_bytes -= size
-                if name in graph.pacers:
-                    graph.pacers[name].sent(output)
-                else:
-                    pass
+                self.sent(graph, name, output, size)
                 if graph.graph.reply_owner is not None:
                     output = replace(output, seq=graph.next_output)
                     graph.next_output += 1
@@ -1563,11 +1567,7 @@ class SessionGraphRunner(CoordinatorSessions):
                     and name in graph.pacers
                 ):
                     self.resolve_terminal_handoff(graph, name, output.turn, True)
-                    if graph.active_reply_turn == output.turn:
-                        graph.active_reply_turn = None
-                        graph.active_reply_origin_group_id = None
-                    else:
-                        pass
+                    self.end_active_response(graph, output)
                     if (
                         graph.tentative_barge_in_policy is not None
                         and output.turn is not None
@@ -1576,11 +1576,7 @@ class SessionGraphRunner(CoordinatorSessions):
                     else:
                         pass
                 elif control_type(output) in (TURN_EMPTY, TURN_INTERRUPTED):
-                    if graph.active_reply_turn == output.turn:
-                        graph.active_reply_turn = None
-                        graph.active_reply_origin_group_id = None
-                    else:
-                        pass
+                    self.end_active_response(graph, output)
                 else:
                     pass
                 yield output
