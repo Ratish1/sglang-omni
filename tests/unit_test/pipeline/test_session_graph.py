@@ -26,7 +26,7 @@ from sglang_omni.models.streaming_cascade.base import (
 from sglang_omni.models.streaming_cascade.config import StreamingCascadePipelineConfig
 from sglang_omni.models.streaming_cascade.recognizers import UtteranceRecognizer
 from sglang_omni.pipeline.coordinator import Coordinator
-from sglang_omni.pipeline.session_delivery import DeliveryPacer
+from sglang_omni.pipeline.session_delivery import MIN_SLICE_MS, DeliveryPacer
 from sglang_omni.pipeline.session_graph import SessionGraphRunner
 from sglang_omni.pipeline.sessions import (
     CoordinatorSessions,
@@ -3138,6 +3138,31 @@ async def test_a_paced_speakers_readers_hear_its_audio_is_whole_before_its_held_
         [control_type(output) or output.format for output, _ in pacer.release(now)]
         for now in (0.0, 0.099, 0.101)
     ] == [["pcm16"], [], [TURN_DONE]]
+
+
+@pytest.mark.asyncio
+async def test_a_client_reading_at_once_gets_held_reply_audio_in_slices_of_at_least_min_slice_ms(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A client that read at once had the held tail of a reply cut again at every read, at a horizon that had moved by a few samples, so a long chunk reached it as tens of thousands of slices."""
+    runner = NodeOutputsRunner([])
+    graph = paced_speaker_runtime(runner)
+    pacer = graph.playback.pacers["speaker"]
+    horizons_ms = iter(range(250, 100_000))
+    monkeypatch.setattr(pacer, "horizon_ms", lambda now: next(horizons_ms))
+    pacer.offer(replace(speaker_audio(1, 0), duration_ms=2000, payload=bytes(64000)), 0)
+    outputs = runner.graph_outputs(graph)
+    handed: list[OutputChunk] = []
+
+    async def read() -> None:
+        async for output in outputs:
+            handed.append(output)
+
+    reading = asyncio.create_task(read())
+    await asyncio.sleep(0.05)
+    reading.cancel()
+    await asyncio.gather(reading, return_exceptions=True)
+    assert 1 <= len(handed) <= 2 + 50 // MIN_SLICE_MS
 
 
 QUEUED_AUDIO_OF_TURN_1 = (speaker_audio(1, 0), 0, "speaker")

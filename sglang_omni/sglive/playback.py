@@ -31,6 +31,8 @@ class Playback:
     interrupted_output: dict[int, dict[str, float]] = field(default_factory=dict)
     output_control_sink: OutputControlSink | None = None
     is_closed: bool = False
+    # note (ratish): A pacer cuts held audio at the horizon of its release, so it releases once per wait, which lets at least MIN_SLICE_MS more leave.
+    is_release_due: bool = True
 
     def release_hold(self, turn: int | None) -> bool:
         if turn is not None and self.held_turn == turn:
@@ -125,17 +127,21 @@ class Playback:
         return 0 < self.limits.max_output_chunks <= len(self.unpaced)
 
     def take(self, now: float) -> tuple[OutputChunk, int, str] | None:
-        """The next output for the client and its budgeted bytes and node: unpaced output first, then what a pacer releases at now, in node order; None when nothing may leave."""
-        self.output_wake.clear()
+        """The next output for the client and its budgeted bytes and node: unpaced output first, then what the pacers released, in node order, releasing at now once after each wait; None when nothing may leave."""
         if self.unpaced:
-            item = self.unpaced.popleft()
-            # note (ratish): A router waiting for room in unpaced waits on the same wake.
-            self.output_wake.set()
-            return item
+            if self.is_full():
+                # note (ratish): A router waiting for room in unpaced waits on the same wake.
+                self.output_wake.set()
+            else:
+                pass
+            return self.unpaced.popleft()
+        elif self.is_release_due:
+            self.is_release_due = False
+            for pacer in self.pacers.values():
+                pacer.unsent.extend(pacer.release(now))
         else:
             pass
         for name, pacer in self.pacers.items():
-            pacer.unsent.extend(pacer.release(now))
             if pacer.unsent:
                 output, size = pacer.unsent.popleft()
                 return output, size, name
@@ -144,7 +150,7 @@ class Playback:
         return None
 
     async def wait(self) -> None:
-        """Return at the wake, or once the first held output of a pacer may leave."""
+        """Return at the wake, or once the first held output of a pacer may leave; the next take releases again."""
         loop = asyncio.get_running_loop()
         now = loop.time()
         delays_s = [
@@ -158,6 +164,8 @@ class Playback:
             timer.cancel()
         else:
             await self.output_wake.wait()
+        self.output_wake.clear()
+        self.is_release_due = True
 
     def close(self) -> None:
         # Note (Junnan Li): Close fences output like a route close; queued data is dropped.
