@@ -1589,7 +1589,17 @@ async def test_session_open_resolves_opt_in_and_rejects_unsupported_modes(
 
     async def open_nodes(request, graph, limits, session_id):
         opened_requests[session_id] = request
-        return {name: SessionIdentity(f"{session_id}:{name}") for name in graph.nodes}
+        nodes = {name: SessionIdentity(f"{session_id}:{name}") for name in graph.nodes}
+        for name, identity in nodes.items():
+            runner.sessions[identity.id] = Session(
+                session_identity=identity,
+                request=request,
+                stages=(name,),
+                bindings={},
+                limits=limits,
+                is_node=True,
+            )
+        return nodes
 
     monkeypatch.setattr(runner, "open_graph_nodes", open_nodes)
     monkeypatch.setattr(runner, "start_graph_tasks", lambda graph: None)

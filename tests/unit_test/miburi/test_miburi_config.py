@@ -29,6 +29,7 @@ from sglang_omni.models.personaplex.config import PersonaPlexSessionPipelineConf
 from sglang_omni.models.personaplex.realtime import build_session_request
 from sglang_omni.models.personaplex.session_hooks import AGENT_FRAMES, PERSONAPLEX_REPLY
 from sglang_omni.pipeline.session_graph import SessionGraphRunner
+from sglang_omni.pipeline.sessions import Session
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import (
     ChunkPayload,
@@ -92,7 +93,19 @@ class ScriptedNodes(SessionGraphRunner):
         self.node_outputs = node_outputs
 
     async def open_graph_nodes(self, request, graph, limits, session_id):
-        return {name: SessionIdentity(f"{session_id}:{name}") for name in graph.order()}
+        nodes = {
+            name: SessionIdentity(f"{session_id}:{name}") for name in graph.order()
+        }
+        for name, identity in nodes.items():
+            self.sessions[identity.id] = Session(
+                session_identity=identity,
+                request=request,
+                stages=(name,),
+                bindings={},
+                limits=limits,
+                is_node=True,
+            )
+        return nodes
 
     def start_graph_tasks(self, graph) -> None:
         pass

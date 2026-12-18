@@ -804,8 +804,6 @@ class CoordinatorSessions:
                 else:
                     pass
                 inbox.queued.popleft()
-                inbox.counts[item.source] -= 1
-                inbox.wake.set()
                 try:
                     for chunk, continues, request_id in self.take_input(session, item):
                         session.in_flight_append = "accepted"
@@ -839,7 +837,10 @@ class CoordinatorSessions:
                             session.in_flight_append = None
                             inbox.wake.set()
                 finally:
+                    # note (ratish): An edge's count holds the item until its appends finish, as the node session's queue counted the append in flight.
+                    inbox.counts[item.source] -= 1
                     inbox.held_bytes -= item.encoded_bytes
+                    inbox.wake.set()
         except Exception as exc:
             self.fail_session(session, exc)
 
