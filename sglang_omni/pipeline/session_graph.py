@@ -571,6 +571,24 @@ class SessionGraphRunner(CoordinatorSessions):
         size = self.reserve_graph_output(graph, name, output)
         graph.output_bytes -= pacer.offer(output, size)
 
+    def put_input_done(
+        self,
+        graph: SessionGraphRuntime,
+        name: str,
+        chunk: TimedChunk,
+        output: OutputChunk,
+    ) -> None:
+        if graph.outputs.full():
+            raise SessionOutputBudgetError(
+                f"graph node {name!r} confirmed input seq {chunk.seq} while "
+                "max_output_chunks outputs wait for the client"
+            )
+        else:
+            graph.outputs.put_nowait(
+                (output, self.reserve_graph_output(graph, name, output), name)
+            )
+            graph.output_wake.set()
+
     async def control_graph(
         self,
         graph: SessionGraphRuntime,
@@ -1583,16 +1601,7 @@ class SessionGraphRunner(CoordinatorSessions):
             eos=chunk.eos,
             kind="input_done",
         )
-        if graph.outputs.full():
-            raise SessionOutputBudgetError(
-                f"graph node {name!r} confirmed input seq {chunk.seq} while "
-                "max_output_chunks outputs wait for the client"
-            )
-        else:
-            graph.outputs.put_nowait(
-                (output, self.reserve_graph_output(graph, name, output), name)
-            )
-            graph.output_wake.set()
+        self.put_input_done(graph, name, chunk, output)
         if graph.graph.reply_owner is None:
             graph.next_output += 1
         else:
