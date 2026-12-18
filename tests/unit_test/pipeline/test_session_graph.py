@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import math
 import random
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -3563,6 +3564,27 @@ async def test_an_interrupt_drops_the_turns_unsent_fragments(monkeypatch):
         list(reader.inbox.queued),
     ) == (0, 0, [])
     assert controlled == [graph.nodes["reader"]]
+
+
+@pytest.mark.parametrize(
+    ("t_start_ms", "seen_modalities", "error", "message"),
+    [
+        (math.inf, {}, ValueError, "input timing must be finite"),
+        (0.0, {AUDIO: 0.0}, QueueFullError, ""),
+    ],
+    ids=["non_finite_timing", "over_max_modalities"],
+)
+def test_a_node_input_its_node_session_cannot_take_fails_at_the_take(
+    t_start_ms, seen_modalities, error, message
+):
+    """A node's chunk with timing that is not finite, or of a modality past the node session's max_modalities, fails the node when the pump takes it, as the node session's admission refused it."""
+    sessions = SessionGraphRunner()
+    graph, reader = fragment_runtime(sessions, SessionLimits(max_modalities=1))
+    reader.modality_end_ms.update(seen_modalities)
+    unit = replace(blob_unit(1, 100), t_start_ms=t_start_ms)
+    reader.inbox.put("writer", unit, None, 0)
+    with pytest.raises(error, match=message):
+        list(sessions.take_input(reader, reader.inbox.queued[0]))
 
 
 class BlobWriter(SessionHooks):

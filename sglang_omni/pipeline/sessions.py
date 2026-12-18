@@ -107,13 +107,22 @@ def admit_input(
             f"input chunk is {encoded_bytes} bytes; max_chunk_bytes is "
             f"{limits.max_chunk_bytes}"
         )
-    elif (
+    else:
+        check_modalities(chunk, limits, modality_end_ms)
+        return chunk, encoded_bytes
+
+
+def check_modalities(
+    chunk: TimedChunk, limits: SessionLimits, modality_end_ms: dict[str, float]
+) -> None:
+    """A chunk of a new modality fits within max_modalities."""
+    if (
         chunk.modality not in modality_end_ms
         and len(modality_end_ms) >= limits.max_modalities
     ):
         raise QueueFullError()
     else:
-        return chunk, encoded_bytes
+        pass
 
 
 def output_chunk(output: OutputChunk) -> TimedChunk:
@@ -882,7 +891,14 @@ class CoordinatorSessions:
         if graph.is_closing:
             # note (ratish): A closing graph stops input; what its nodes have not taken is dropped.
             return
-        elif (
+        else:
+            pass
+        check_timing(item.chunk, None)
+        check_modalities(item.chunk, session.limits, session.modality_end_ms)
+        session.modality_end_ms[item.chunk.modality] = (
+            item.chunk.t_start_ms + item.chunk.duration_ms
+        )
+        if (
             item.client_seq is None
             and wire_size(replace(item.chunk, seq=seq).to_dict()) > max_chunk_bytes
         ):
