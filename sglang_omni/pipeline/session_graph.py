@@ -576,6 +576,7 @@ class SessionGraphRunner(CoordinatorSessions):
             metadata={**request.metadata, **recovery_metadata},
         )
         nodes = await self.open_graph_nodes(node_request, graph, limits, session_id)
+        output_wake = asyncio.Event()
         runtime = SessionGraphRuntime(
             session_identity=SessionIdentity(session_id, self.next_open_index),
             graph=graph,
@@ -583,11 +584,11 @@ class SessionGraphRunner(CoordinatorSessions):
             limits=limits,
             inboxes={name: NodeInbox() for name in nodes},
             playback=Playback(
-                outputs=asyncio.Queue(maxsize=limits.max_output_chunks),
+                output_wake=output_wake,
                 pacers={
-                    name: DeliveryPacer(self.max_output_lead_ms, asyncio.Event())
-                    for name, formats in graph.publish.items()
-                    if AUDIO_FORMATS & set(formats)
+                    name: DeliveryPacer(self.max_output_lead_ms, output_wake)
+                    for name in graph.order()
+                    if AUDIO_FORMATS & set(graph.publish.get(name, ()))
                 },
                 limits=limits,
             ),
@@ -638,17 +639,13 @@ class SessionGraphRunner(CoordinatorSessions):
         return nodes
 
     def start_graph_tasks(self, graph: SessionGraphRuntime) -> None:
-        """Start, per node, the task feeding its inbox, the task routing its outputs and, with a pacer, the task delivering them."""
+        """Start, per node, the task feeding its inbox and the task routing its outputs."""
         for name in graph.nodes:
             graph.forwarders.append(
                 self.graph_task(graph, name, self.forward_graph_inputs(graph, name))
             )
             graph.tasks.append(
                 self.graph_task(graph, name, self.route_graph_outputs(graph, name))
-            )
-        for name in graph.playback.pacers:
-            graph.tasks.append(
-                self.graph_task(graph, name, self.deliver_paced_outputs(graph, name))
             )
         if graph.reply_admission_target is not None:
             graph.reply_admission_queue = asyncio.Queue(
@@ -766,9 +763,9 @@ class SessionGraphRunner(CoordinatorSessions):
             graph.graph.nodes[name].bound(GRAPH_INPUT).overflow == "block"
             for name in full
         ) or (
-            graph.playback.outputs.maxsize > 0
-            and graph.playback.outputs.qsize() + confirmations
-            > graph.playback.outputs.maxsize
+            graph.playback.limits.max_output_chunks > 0
+            and len(graph.playback.unpaced) + confirmations
+            > graph.playback.limits.max_output_chunks
         ):
             raise QueueFullError()
         else:
@@ -1005,8 +1002,9 @@ class SessionGraphRunner(CoordinatorSessions):
         """Deliver one node's outputs to its readers and, when published, to the client.
 
         A node with a pacer hands it what it publishes, and its published
-        turn.done reaches the readers only when the pacer releases it; a
-        node without one gets its published turn.done back once published.
+        turn.done reaches the readers only when the client takes it; a
+        node without one gets its published turn.done back once published,
+        waiting while the client has max_output_chunks of them to take.
         A control is fenced at its targets at once and reaches their owners
         in the background: until it has, the node's input confirmations and
         the outputs only the client hears go on, and every other output waits.
@@ -1119,12 +1117,13 @@ class SessionGraphRunner(CoordinatorSessions):
             elif is_published and pacer is not None:
                 graph.playback.offer(name, output, pacer)
             elif is_published:
-                await self.publish_graph_output(
-                    graph,
-                    name,
-                    output,
-                    graph.playback.reserve_graph_output(name, output),
-                )
+                size = graph.playback.reserve_graph_output(name, output)
+                published = self.publish_graph_output(graph, name, output)
+                while graph.playback.is_full():
+                    graph.playback.output_wake.clear()
+                    await graph.playback.output_wake.wait()
+                graph.playback.unpaced.append((published, size, name))
+                graph.playback.output_wake.set()
                 self.return_turn_end(graph.nodes[name], output)
             else:
                 pass
@@ -1195,63 +1194,10 @@ class SessionGraphRunner(CoordinatorSessions):
             start = input_end_ms
         return replace(output, t_start_ms=start)
 
-    async def deliver_paced_outputs(
-        self, graph: SessionGraphRuntime, name: str
-    ) -> None:
-        """Publish what one node's pacer releases; a released turn.done reaches the readers and returns to the node as a control."""
-        pacer = graph.playback.pacers[name]
-        loop = asyncio.get_running_loop()
-        while True:
-            pacer.unsent.extend(pacer.release(loop.time()))
-            while pacer.unsent:
-                # Note (Junnan Li): A released chunk waits in the pacer, where an interrupt still drops it, until the client's queue has room.
-                if graph.playback.outputs.full():
-                    await asyncio.sleep(FULL_QUEUE_RETRY_S)
-                    continue
-                else:
-                    pass
-                output, size = pacer.unsent.popleft()
-                if any(
-                    is_interrupted_reply(output, turn)
-                    for turn in graph.interrupted_turns.get(name, ())
-                ):
-                    graph.playback.output_bytes -= size
-                    continue
-                else:
-                    pass
-                if graph.playback.is_presentation_interrupted(name, output):
-                    graph.playback.clear_output(name, output, size)
-                    continue
-                else:
-                    pass
-                terminal: asyncio.Future[bool] | None = None
-                if (
-                    control_type(output) == TURN_DONE
-                    and graph.graph.reply_owner is not None
-                ):
-                    terminal = loop.create_future()
-                    graph.playback.pending_terminals[name] = (output.turn, terminal)
-                else:
-                    pass
-                await self.publish_graph_output(graph, name, output, size)
-                if terminal is not None and not await terminal:
-                    continue
-                else:
-                    pass
-                if control_type(output) == TURN_DONE:
-                    for reader in graph.graph.reading_nodes(name, output.format):
-                        await self.put_graph_inbox(
-                            graph, reader, name, output_chunk(output)
-                        )
-                else:
-                    pass
-                self.return_turn_end(graph.nodes[name], output)
-            await pacer.wait()
-
-    async def publish_graph_output(
-        self, graph: SessionGraphRuntime, name: str, output: OutputChunk, size: int
-    ) -> None:
-        """Hand a node output to the client, counted as size bytes of the output budget."""
+    def publish_graph_output(
+        self, graph: SessionGraphRuntime, name: str, output: OutputChunk
+    ) -> OutputChunk:
+        """A node output as the client gets it, its open turns counted; the client's read numbers it."""
         output = self.filter_tentative_barge_in_metadata(graph, name, None, output)
         event = control_type(output)
         if event == TURN_QUEUED:
@@ -1261,21 +1207,15 @@ class SessionGraphRunner(CoordinatorSessions):
             graph.eos_wake.set()
         else:
             pass
-        published = replace(
+        return replace(
             output,
             session_identity=graph.session_identity,
-            seq=graph.next_output if graph.graph.reply_owner is None else output.seq,
             input_seq=(
                 output.input_seq
                 if len(graph.graph.nodes) == 1
                 else max(graph.next_input - 1, 0)
             ),
         )
-        if graph.graph.reply_owner is None:
-            graph.next_output += 1
-        else:
-            pass
-        await graph.playback.put_output(published, size, name)
 
     def filter_tentative_barge_in_metadata(
         self,
@@ -1363,15 +1303,11 @@ class SessionGraphRunner(CoordinatorSessions):
                     or self.sessions[identity.id].outputs
                     for identity in graph.nodes.values()
                 )
-                or any(pacer.items for pacer in graph.playback.pacers.values())
-                or (
-                    graph.graph.reply_owner is not None
-                    and (
-                        any(pacer.unsent for pacer in graph.playback.pacers.values())
-                        or graph.playback.retained_outputs
-                        or graph.playback.pending_terminals
-                    )
+                or any(
+                    pacer.items or pacer.unsent
+                    for pacer in graph.playback.pacers.values()
                 )
+                or graph.playback.unpaced
             ):
                 if asyncio.get_running_loop().time() >= deadline:
                     raise TimeoutError("Session graph did not drain after EOS")
@@ -1387,7 +1323,7 @@ class SessionGraphRunner(CoordinatorSessions):
     ) -> None:
         output = OutputChunk(
             session_identity=graph.session_identity,
-            seq=graph.next_output if graph.graph.reply_owner is None else 0,
+            seq=0,
             input_seq=chunk.seq,
             modality=chunk.modality,
             t_start_ms=chunk.t_start_ms,
@@ -1398,10 +1334,6 @@ class SessionGraphRunner(CoordinatorSessions):
             kind="input_done",
         )
         graph.playback.put_input_done(name, chunk, output)
-        if graph.graph.reply_owner is None:
-            graph.next_output += 1
-        else:
-            pass
 
     async def graph_outputs(
         self, graph: SessionGraphRuntime
@@ -1410,27 +1342,35 @@ class SessionGraphRunner(CoordinatorSessions):
             raise RuntimeError("session already has an output consumer")
         else:
             graph.has_output_consumer = True
+        loop = asyncio.get_running_loop()
         try:
-            while (item := await self.next_graph_output(graph)) is not None:
-                output, size, name = item
-                if graph.playback.is_presentation_interrupted(name, output):
-                    graph.playback.clear_output(name, output, size)
+            while not graph.playback.is_closed:
+                item = graph.playback.take(loop.time())
+                if item is None:
+                    await graph.playback.wait()
                     continue
                 else:
-                    pass
-                graph.playback.sent(name, output, size)
-                if graph.graph.reply_owner is not None:
-                    output = replace(output, seq=graph.next_output)
-                    graph.next_output += 1
-                else:
-                    pass
-                if (
-                    control_type(output) == TURN_DONE
-                    and graph.graph.reply_owner is not None
-                    and name in graph.playback.pacers
+                    output, size, name = item
+                # note (ratish): A paced node's input confirmations wait in unpaced, already published.
+                is_paced = name in graph.playback.pacers and output.kind == "data"
+                if is_paced and any(
+                    is_interrupted_reply(output, turn)
+                    for turn in graph.interrupted_turns.get(name, ())
                 ):
-                    graph.playback.resolve_terminal_handoff(name, output.turn, True)
-                    graph.playback.end_active_response(output)
+                    graph.playback.output_bytes -= size
+                    continue
+                elif graph.playback.is_presentation_interrupted(name, output):
+                    graph.playback.output_bytes -= size
+                    continue
+                elif is_paced:
+                    published = self.publish_graph_output(graph, name, output)
+                else:
+                    published = output
+                graph.playback.sent(name, published, size)
+                published = replace(published, seq=graph.next_output)
+                graph.next_output += 1
+                if is_paced and control_type(output) == TURN_DONE:
+                    graph.playback.end_active_response(published)
                     if (
                         graph.tentative_barge_in_policy is not None
                         and output.turn is not None
@@ -1438,11 +1378,16 @@ class SessionGraphRunner(CoordinatorSessions):
                         graph.tentative_barge_in_policy.reply_finished(output.turn)
                     else:
                         pass
+                    turn_end = asyncio.create_task(
+                        self.put_turn_end(graph, name, output)
+                    )
+                    graph.tasks.append(turn_end)
+                    turn_end.add_done_callback(graph.tasks.remove)
                 elif control_type(output) in (TURN_EMPTY, TURN_INTERRUPTED):
-                    graph.playback.end_active_response(output)
+                    graph.playback.end_active_response(published)
                 else:
                     pass
-                yield output
+                yield published
             if graph.error is not None:
                 raise graph.error
             else:
@@ -1451,14 +1396,13 @@ class SessionGraphRunner(CoordinatorSessions):
             graph.has_output_consumer = False
             await asyncio.shield(self.close_graph(graph))
 
-    async def next_graph_output(
-        self, graph: SessionGraphRuntime
-    ) -> tuple[OutputChunk, int, str] | None:
-        if graph.graph.reply_owner is None:
-            return await graph.playback.outputs.get()
-        else:
-            pass
-        return await graph.playback.take_output()
+    async def put_turn_end(
+        self, graph: SessionGraphRuntime, name: str, output: OutputChunk
+    ) -> None:
+        """Hand the turn.done of a paced node the client took to the node's readers, then back to the node."""
+        for reader in graph.graph.reading_nodes(name, output.format):
+            await self.put_graph_inbox(graph, reader, name, output_chunk(output))
+        self.return_turn_end(graph.nodes[name], output)
 
     def begin_graph_close(self, graph: SessionGraphRuntime) -> None:
         if graph.close_task is None:
@@ -1507,7 +1451,6 @@ class SessionGraphRunner(CoordinatorSessions):
                 pass
         else:
             pass
-        graph.playback.clear_terminal_handoffs()
         await self.stop_graph_tasks(graph, graph.forwarders)
         unclosed: dict[str, Exception] = {}
         for name, identity in reversed(list(graph.nodes.items())):

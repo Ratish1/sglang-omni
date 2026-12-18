@@ -129,10 +129,9 @@ async def test_turnless_motion_leaves_as_the_gesture_node_emits_it_on_its_own_st
 
     await sessions.route_graph_outputs(graph, GESTURE_NODE)
 
-    published = [
-        graph.playback.outputs.get_nowait()[0]
-        for _ in range(graph.playback.outputs.qsize())
-    ]
+    published = []
+    while (item := graph.playback.take(asyncio.get_running_loop().time())) is not None:
+        published.append(item[0])
     assert [
         (output.format, output.t_start_ms, output.turn) for output in published
     ] == [
