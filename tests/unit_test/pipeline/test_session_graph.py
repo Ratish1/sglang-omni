@@ -765,6 +765,28 @@ async def test_a_producer_held_on_a_full_edge_drops_a_turn_interrupted_meanwhile
     ] == [({"text": "first"}, 1), ({"text": "next"}, 2)]
 
 
+@pytest.mark.asyncio
+async def test_a_node_without_a_pacer_waits_while_the_client_has_max_output_chunks_to_take():
+    sessions = NodeOutputsRunner(
+        [
+            reply_output("text_delta", {"text": "first"}, 1),
+            reply_output("text_delta", {"text": "second"}, 1),
+        ]
+    )
+    graph = reply_runtime(sessions)
+    graph.playback.limits = SessionLimits(max_output_chunks=1)
+    routing = asyncio.create_task(sessions.route_graph_outputs(graph, "reply"))
+    await wait_until(lambda: len(graph.playback.unpaced) == 1)
+    await asyncio.sleep(0)
+    assert not routing.done()
+    now = asyncio.get_running_loop().time()
+    assert graph.playback.take(now)[0].payload == {"text": "first"}
+    await asyncio.wait_for(routing, OUTPUT_TIMEOUT_S)
+    assert [output.payload for output, _, _ in graph.playback.unpaced] == [
+        {"text": "second"}
+    ]
+
+
 def timeline_runtime(
     sessions: SessionGraphRunner,
     publish: tuple[str, ...],
