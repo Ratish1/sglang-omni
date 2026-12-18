@@ -114,11 +114,7 @@ class SessionGraphRunner(CoordinatorSessions):
                 self.notify_output_control(graph, resume)
             else:
                 pass
-            if graph.active_reply_turn == output.turn:
-                graph.active_reply_turn = None
-                graph.active_reply_origin_group_id = None
-            else:
-                pass
+            self.end_active_response(graph, output)
             if policy is not None and output.turn is not None:
                 policy.reply_finished(output.turn)
             else:
@@ -440,6 +436,15 @@ class SessionGraphRunner(CoordinatorSessions):
             return True
         else:
             return False
+
+    def end_active_response(
+        self, graph: SessionGraphRuntime, output: OutputChunk
+    ) -> None:
+        if graph.active_reply_turn == output.turn:
+            graph.active_reply_turn = None
+            graph.active_reply_origin_group_id = None
+        else:
+            pass
 
     async def control_graph(
         self,
