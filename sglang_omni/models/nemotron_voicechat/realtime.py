@@ -21,15 +21,7 @@ from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
-from sglang_omni.serve.realtime.output import (
-    AudioDelta,
-    AudioFinished,
-    OutputEvent,
-    ResponseFinished,
-    ResponseStarted,
-    TextDelta,
-    TextFinished,
-)
+from sglang_omni.serve.realtime.output import OutputEvent, ResponseWriter
 from sglang_omni.serve.realtime.runtime import SessionRuntime
 from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.types import Capabilities, RuntimeLimits
@@ -38,8 +30,7 @@ from sglang_omni.serve.realtime.types import Capabilities, RuntimeLimits
 class VoiceChatOutput:
     def __init__(self) -> None:
         self.session_identity: SessionIdentity | None = None
-        self.response_id: str | None = None
-        self.transcript = ""
+        self.response = ResponseWriter()
 
     def __call__(self, output: OutputChunk) -> Iterable[OutputEvent]:
         payload = output.payload
@@ -55,35 +46,28 @@ class VoiceChatOutput:
             raise ValueError("invalid VoiceChat audio, text or EOS")
         else:
             pass
-        if self.session_identity != output.session_identity or self.response_id is None:
+        if (
+            self.session_identity != output.session_identity
+            or self.response.response_id is None
+        ):
             self.session_identity = output.session_identity
-            self.response_id = f"{output.session_identity.id}-o{output.session_identity.open_index}-u{output.input_seq}"
-            self.transcript = ""
-            yield ResponseStarted(self.response_id)
+            response_id = f"{output.session_identity.id}-o{output.session_identity.open_index}-u{output.input_seq}"
+            response_started = self.response.start(response_id, response_id + "-item")
+            # note (ratish): VoiceChat answers in audio, so its response has an audio part before the first sample.
+            self.response.has_audio = True
+            yield response_started
         else:
             pass
-        response_id, item_id = self.response_id, self.response_id + "-item"
         if text:
-            self.transcript += text
-            yield TextDelta(response_id, item_id, text)
+            yield self.response.write_text(text)
         else:
             pass
         if pcm:
-            yield AudioDelta(response_id, item_id, pcm)
+            yield self.response.write_audio(pcm)
         else:
             pass
         if eos:
-            yield TextFinished(response_id, item_id, self.transcript)
-            yield AudioFinished(response_id, item_id)
-            yield ResponseFinished(
-                response_id=response_id,
-                item_id=item_id,
-                text=self.transcript,
-                has_audio=True,
-                status="completed",
-                reason="stop",
-            )
-            self.response_id = None
+            yield from self.response.finish("completed", "stop")
         else:
             pass
 
