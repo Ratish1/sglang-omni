@@ -2905,7 +2905,7 @@ async def test_close_releases_a_held_terminal_and_rejects_old_identity_commands(
         runner.close_session(old_identity), graph.limits.operation_timeout_s
     )
 
-    assert [control_type(output) for output, _ in pacer.items] == [None, TURN_DONE]
+    assert not pacer.items and not pacer.unsent
     assert not any(control_type(event) == TURN_DONE for event in runner.controls)
     assert graph.playback.output_bytes == 0
     assert old_identity.id not in runner.graphs

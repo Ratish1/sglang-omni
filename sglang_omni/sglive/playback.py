@@ -162,6 +162,9 @@ class Playback:
     def close(self) -> None:
         # Note (Junnan Li): Close fences output like a route close; queued data is dropped.
         self.unpaced.clear()
+        for pacer in self.pacers.values():
+            pacer.items.clear()
+            pacer.unsent.clear()
         self.held_turn = None
         self.output_control_sink = None
         self.output_bytes = 0
