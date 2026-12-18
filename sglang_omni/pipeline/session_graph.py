@@ -512,6 +512,40 @@ class SessionGraphRunner(CoordinatorSessions):
         else:
             pass
 
+    async def take_output(
+        self, graph: SessionGraphRuntime
+    ) -> tuple[OutputChunk, int, str] | None:
+        while True:
+            if graph.retained_outputs:
+                output, _, name = graph.retained_outputs[0]
+                if graph.held_turn is None or not self.is_presentation_output(
+                    graph, name, output, graph.held_turn
+                ):
+                    return graph.retained_outputs.popleft()
+                else:
+                    pass
+            else:
+                pass
+            try:
+                item = graph.outputs.get_nowait()
+            except asyncio.QueueEmpty:
+                graph.output_wake.clear()
+                if not graph.outputs.empty() or (
+                    graph.retained_outputs and graph.held_turn is None
+                ):
+                    continue
+                else:
+                    await graph.output_wake.wait()
+                continue
+            if item is None:
+                return None
+            elif graph.held_turn is not None and self.is_presentation_output(
+                graph, item[2], item[0], graph.held_turn
+            ):
+                graph.retained_outputs.append(item)
+            else:
+                return item
+
     async def control_graph(
         self,
         graph: SessionGraphRuntime,
@@ -1595,36 +1629,7 @@ class SessionGraphRunner(CoordinatorSessions):
             return await graph.outputs.get()
         else:
             pass
-        while True:
-            if graph.retained_outputs:
-                output, _, name = graph.retained_outputs[0]
-                if graph.held_turn is None or not self.is_presentation_output(
-                    graph, name, output, graph.held_turn
-                ):
-                    return graph.retained_outputs.popleft()
-                else:
-                    pass
-            else:
-                pass
-            try:
-                item = graph.outputs.get_nowait()
-            except asyncio.QueueEmpty:
-                graph.output_wake.clear()
-                if not graph.outputs.empty() or (
-                    graph.retained_outputs and graph.held_turn is None
-                ):
-                    continue
-                else:
-                    await graph.output_wake.wait()
-                continue
-            if item is None:
-                return None
-            elif graph.held_turn is not None and self.is_presentation_output(
-                graph, item[2], item[0], graph.held_turn
-            ):
-                graph.retained_outputs.append(item)
-            else:
-                return item
+        return await self.take_output(graph)
 
     def begin_graph_close(self, graph: SessionGraphRuntime) -> None:
         if graph.close_task is None:
