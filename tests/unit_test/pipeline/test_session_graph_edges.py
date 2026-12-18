@@ -498,3 +498,60 @@ async def test_an_interrupted_node_publishes_only_the_end_of_the_interrupted_tur
         ]
         assert log.of("control", "reply") == [(interrupt.payload, 1)]
         await outputs.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_producer_held_on_a_full_edge_drops_a_turn_interrupted_meanwhile(
+    tmp_path,
+):
+    """A chunk that waits for room on a reader's edge reaches neither the client nor a later reader once its turn is interrupted during the wait."""
+    interrupt = ControlEdge("input", INTERRUPT)
+    graph = SessionGraph(
+        {
+            "reply": SessionNode(("reply",), ("input",), controls=(interrupt,)),
+            "reader": SessionNode(
+                ("reader",),
+                (DataEdge(f"reply:{TEXT_DELTA}", capacity=1),),
+                controls=(interrupt,),
+            ),
+            "observer": SessionNode(("observer",), (f"reply:{TEXT_DELTA}",)),
+        },
+        {"reply": (TEXT_DELTA, SESSION_CONTROL)},
+    )
+    reply = [
+        TimedChunk("text", 0, 0, 0, {"text": text}, TEXT_DELTA, turn=1)
+        for text in ("first", "second", "third")
+    ] + [
+        control_chunk(TURN_INTERRUPTED, turn=1),
+        TimedChunk("text", 0, 0, 0, {"text": "next"}, TEXT_DELTA, turn=2),
+    ]
+    async with open_graph(
+        tmp_path,
+        graph,
+        ("reply", "reader", "observer"),
+        params=script_params({"reply": [reply]}),
+    ) as (coordinator, identity, gates, log):
+        outputs = coordinator.session_outputs(identity)
+        gates.hold("reader")
+        await append(coordinator, identity, text_chunk("go", 0))
+        published = [await next_data(outputs) for _ in range(2)]
+        await settle()
+        control = asyncio.create_task(
+            coordinator.control_session(identity, control_chunk(INTERRUPT, turn=1))
+        )
+        published += await data_until_input_done(outputs, 0)
+        gates.release("reader")
+        await asyncio.wait_for(control, OUTPUT_TIMEOUT_S)
+        await wait_until(lambda: len(log.of("append", "observer")) == 3)
+        assert [(output.payload, output.turn) for output in published] == [
+            ({"text": "first"}, 1),
+            ({"text": "second"}, 1),
+            ({"type": TURN_INTERRUPTED}, 1),
+            ({"text": "next"}, 2),
+        ]
+        assert log.of("append", "observer") == [
+            "text_delta:first",
+            "text_delta:second",
+            "text_delta:next",
+        ]
+        await outputs.aclose()
