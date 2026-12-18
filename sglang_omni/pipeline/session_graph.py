@@ -7,7 +7,7 @@ import asyncio
 import logging
 import math
 import uuid
-from collections import Counter, deque
+from collections import Counter
 from collections.abc import AsyncIterator, Coroutine
 from dataclasses import replace
 
@@ -15,7 +15,6 @@ from sglang_omni.admission import QueueFullError
 from sglang_omni.pipeline.session_delivery import DeliveryPacer
 from sglang_omni.pipeline.sessions import (
     CoordinatorSessions,
-    NodeInbox,
     SessionGraphRuntime,
     admit_input,
     check_timing,
@@ -32,8 +31,6 @@ from sglang_omni.proto.session import (
     SessionLimits,
     TentativeBargeInContext,
     TimedChunk,
-    fragment_chunk,
-    wire_size,
 )
 from sglang_omni.proto.streams import (
     AUDIO,
@@ -361,8 +358,8 @@ class SessionGraphRunner(CoordinatorSessions):
             (inbox,) = graph.inboxes.values()
             next_input = graph.next_input
             while any(
-                client_seq is not None and client_seq < next_input
-                for _, _, client_seq in inbox.queued
+                item.client_seq is not None and item.client_seq < next_input
+                for item in inbox.queued
             ):
                 if graph.is_closing:
                     raise RuntimeError("session is closing")
@@ -422,10 +419,9 @@ class SessionGraphRunner(CoordinatorSessions):
     ) -> bool:
         """An interrupt naming a turn first drops what the Session still holds of that turn on its way to the target and from it; returns whether the event still goes to the target's owners.
 
-        The target's inbox and its node session's unsent appends lose the
-        turn's chunks from other nodes other than the controls about the
-        interruption, and a later chunk of the turn no longer enters the
-        inbox; the target's pacer drops the turn's output, the client's queue
+        The target's inbox loses the turn's chunks from other nodes other
+        than the controls about the interruption, and a later chunk of the
+        turn no longer enters the inbox; the target's pacer drops the turn's output, the client's queue
         drops the turn's unread reply data, and the target's readers are told
         how much of the turn's audio the connection took. The client's own
         input stays.
@@ -433,26 +429,13 @@ class SessionGraphRunner(CoordinatorSessions):
         if control_type(event) == INTERRUPT and event.turn is not None:
             graph.interrupted_turns.setdefault(target, set()).add(event.turn)
             inbox = graph.inboxes[target]
-            inbox.queued = deque(
+            for item in [
                 item
                 for item in inbox.queued
-                if item[0] == GRAPH_INPUT
-                or not is_interrupted_reply(item[1], event.turn)
-            )
-            inbox.counts = Counter(source for source, _, _ in inbox.queued)
-            inbox.wake.set()
-            node = self.sessions[graph.nodes[target].id]
-            kept = deque(
-                pending
-                for pending in node.pending
-                if not is_interrupted_reply(pending.chunk, event.turn)
-                or pending.chunk.seq in graph.client_sequences[target]
-            )
-            node.pending_count -= len(node.pending) - len(kept)
-            node.pending_bytes -= sum(
-                pending.encoded_bytes for pending in node.pending
-            ) - sum(pending.encoded_bytes for pending in kept)
-            node.pending = kept
+                if item.source != GRAPH_INPUT
+                and is_interrupted_reply(item.chunk, event.turn)
+            ]:
+                inbox.drop(item)
         else:
             pass
         if control_type(event) == INTERRUPT and target in graph.playback.pacers:
@@ -483,8 +466,8 @@ class SessionGraphRunner(CoordinatorSessions):
             node = self.sessions[graph.nodes[target].id]
             # Note (Junnan Li): An append of the turn still being submitted is named once it is out, so no owner meets it after the control without its name.
             while node.in_flight_append == "accepted" and not node.is_closing:
-                node.wake.clear()
-                await node.wake.wait()
+                node.inbox.wake.clear()
+                await node.inbox.wake.wait()
             preempted_request_ids = tuple(
                 request_id
                 for request_id, chunk in node.submitted_appends.items()
@@ -582,7 +565,10 @@ class SessionGraphRunner(CoordinatorSessions):
             graph=graph,
             nodes=nodes,
             limits=limits,
-            inboxes={name: NodeInbox() for name in nodes},
+            inboxes={
+                name: self.sessions[identity.id].inbox
+                for name, identity in nodes.items()
+            },
             playback=Playback(
                 output_wake=output_wake,
                 pacers={
@@ -639,11 +625,8 @@ class SessionGraphRunner(CoordinatorSessions):
         return nodes
 
     def start_graph_tasks(self, graph: SessionGraphRuntime) -> None:
-        """Start, per node, the task feeding its inbox and the task routing its outputs."""
+        """Start, per node, the task routing its outputs."""
         for name in graph.nodes:
-            graph.forwarders.append(
-                self.graph_task(graph, name, self.forward_graph_inputs(graph, name))
-            )
             graph.tasks.append(
                 self.graph_task(graph, name, self.route_graph_outputs(graph, name))
             )
@@ -749,9 +732,9 @@ class SessionGraphRunner(CoordinatorSessions):
         # Note (Junnan Li): Every input the append confirms, its own or a dropped one, needs an output slot before anything changes.
         dropped_inputs = Counter(
             next(
-                seq
-                for source, _, seq in graph.inboxes[name].queued
-                if source == GRAPH_INPUT
+                item.client_seq
+                for item in graph.inboxes[name].queued
+                if item.source == GRAPH_INPUT
             )
             for name in full
         )
@@ -780,18 +763,11 @@ class SessionGraphRunner(CoordinatorSessions):
             self.emit_graph_input_done(graph, GRAPH_INPUT, chunk)
         for name in full:
             inbox = graph.inboxes[name]
-            index = next(
-                i for i, item in enumerate(inbox.queued) if item[0] == GRAPH_INPUT
-            )
-            _, dropped, _ = inbox.queued[index]
-            del inbox.queued[index]
-            inbox.counts[GRAPH_INPUT] -= 1
-            self.confirm_graph_input(graph, name, dropped)
+            dropped = next(item for item in inbox.queued if item.source == GRAPH_INPUT)
+            inbox.drop(dropped)
+            self.confirm_graph_input(graph, name, dropped.chunk)
         for name in reading_nodes:
-            inbox = graph.inboxes[name]
-            inbox.queued.append((GRAPH_INPUT, chunk, chunk.seq))
-            inbox.counts[GRAPH_INPUT] += 1
-            inbox.wake.set()
+            graph.inboxes[name].put(GRAPH_INPUT, chunk, chunk.seq, 0)
         if chunk.eos:
             graph.end_input = chunk
             held_turn = graph.playback.held_turn
@@ -825,11 +801,12 @@ class SessionGraphRunner(CoordinatorSessions):
     def edge_capacity(
         self, graph: SessionGraphRuntime, target: str, source: str
     ) -> int:
+        """The chunks an edge holds that the target's pump has not taken: the edge's bound and the node session's max_pending_chunks, the two bounds of its inbox and its node session's queue in series."""
         capacity = graph.graph.nodes[target].bound(source).capacity
         if capacity is None:
-            return graph.limits.max_pending_chunks
+            return 2 * graph.limits.max_pending_chunks
         else:
-            return capacity
+            return capacity + graph.limits.max_pending_chunks
 
     def is_interrupted(
         self, graph: SessionGraphRuntime, target: str, chunk: TimedChunk
@@ -856,147 +833,10 @@ class SessionGraphRunner(CoordinatorSessions):
         if self.is_interrupted(graph, target, chunk):
             return
         elif overflow == "drop_oldest" and inbox.counts[source] >= capacity:
-            del inbox.queued[
-                next(i for i, item in enumerate(inbox.queued) if item[0] == source)
-            ]
-            inbox.counts[source] -= 1
+            inbox.drop(next(item for item in inbox.queued if item.source == source))
         else:
             pass
-        inbox.queued.append((source, chunk, None))
-        inbox.counts[source] += 1
-        inbox.wake.set()
-        graph.eos_wake.set()
-
-    async def forward_graph_inputs(self, graph: SessionGraphRuntime, name: str) -> None:
-        """Append one node's inbox in that node's own seq order; a chunk leaves the inbox once its node session accepts it.
-
-        A node's chunk over the node session's max_chunk_bytes leaves the
-        inbox as its fragments start to enter; the client's input was
-        admitted within the same bound.
-        """
-        identity = graph.nodes[name]
-        inbox = graph.inboxes[name]
-        max_chunk_bytes = self.sessions[identity.id].limits.max_chunk_bytes
-        seq = 0
-        deadline: float | None = None
-        while True:
-            if not inbox.queued:
-                inbox.wake.clear()
-                await inbox.wake.wait()
-                continue
-            else:
-                source, chunk, client_seq = inbox.queued[0]
-            if chunk.eos and client_seq is not None:
-                earlier = graph.graph.order()[: graph.graph.order().index(name)]
-                waiting = (
-                    set(earlier)
-                    & set(graph.graph.reading_nodes(GRAPH_INPUT, chunk.format))
-                    - graph.eos_confirmed
-                )
-                node = graph.graph.nodes[name]
-                # Note (Junnan Li): A node with a feedback edge takes the client EOS after the open turns end, so it still reads their replies' feedback.
-                if waiting or (
-                    graph.open_turns
-                    and any(node.bound(source).feedback for source in node.edges())
-                ):
-                    if len(inbox.queued) > 1:
-                        inbox.queued.rotate(-1)
-                    else:
-                        graph.eos_wake.clear()
-                        await graph.eos_wake.wait()
-                    continue
-                else:
-                    pass
-            else:
-                pass
-            if (
-                client_seq is None
-                and wire_size(replace(chunk, seq=seq).to_dict()) > max_chunk_bytes
-            ):
-                inbox.queued.popleft()
-                inbox.counts[source] -= 1
-                inbox.wake.set()
-                seq = await self.append_fragments(graph, name, chunk, seq)
-                deadline = None
-                continue
-            else:
-                pass
-            ready_timestamp_ns, ready_run_id = (
-                (None, None)
-                if client_seq is None
-                else graph.unit_readiness.get(client_seq, (None, None))
-            )
-            try:
-                await self.append_session(
-                    identity,
-                    replace(chunk, seq=seq),
-                    ready_timestamp_ns=ready_timestamp_ns,
-                    ready_run_id=ready_run_id,
-                )
-            except QueueFullError:
-                deadline = self.full_input_deadline(graph, name, seq, deadline)
-                await asyncio.sleep(FULL_QUEUE_RETRY_S)
-            else:
-                # Note (Junnan Li): The append completes without yielding, so the head is still the chunk it took.
-                inbox.queued.popleft()
-                inbox.counts[source] -= 1
-                inbox.wake.set()
-                if client_seq is not None:
-                    graph.client_sequences[name][seq] = client_seq
-                else:
-                    pass
-                seq += 1
-                deadline = None
-
-    async def append_fragments(
-        self, graph: SessionGraphRuntime, name: str, chunk: TimedChunk, seq: int
-    ) -> int:
-        """Append a node's chunk over max_chunk_bytes to node name as fragments from seq; returns the seq after the last one taken.
-
-        Every fragment but the last continues: the node session sends it to
-        its route's first owner, which holds it until the append of the last
-        restores the chunk. Once the chunk's turn is interrupted at name,
-        no more of its fragments enter, and the first owner drops the ones
-        it holds when input of another turn arrives.
-        """
-        identity = graph.nodes[name]
-        fragments = fragment_chunk(
-            chunk, seq, self.sessions[identity.id].limits.max_chunk_bytes
-        )
-        fragment, continues = next(fragments)
-        deadline: float | None = None
-        while not self.is_interrupted(graph, name, chunk):
-            try:
-                await self.append_session(identity, fragment, continues=continues)
-            except QueueFullError:
-                deadline = self.full_input_deadline(graph, name, fragment.seq, deadline)
-                await asyncio.sleep(FULL_QUEUE_RETRY_S)
-            else:
-                if continues:
-                    fragment, continues = next(fragments)
-                    deadline = None
-                else:
-                    return fragment.seq + 1
-        return fragment.seq
-
-    def full_input_deadline(
-        self,
-        graph: SessionGraphRuntime,
-        name: str,
-        seq: int,
-        deadline: float | None,
-    ) -> float:
-        """When node name must have taken input seq seq it refused as full; past it, the refusal fails the graph."""
-        now = asyncio.get_running_loop().time()
-        if deadline is None:
-            return now + graph.limits.operation_timeout_s
-        elif now >= deadline:
-            raise TimeoutError(
-                f"graph node {name!r} rejected input seq {seq} for "
-                f"{graph.limits.operation_timeout_s} s"
-            ) from None
-        else:
-            return deadline
+        inbox.put(source, chunk, None, 0)
 
     async def route_graph_outputs(self, graph: SessionGraphRuntime, name: str) -> None:
         """Deliver one node's outputs to its readers and, when published, to the client.
@@ -1204,7 +1044,7 @@ class SessionGraphRunner(CoordinatorSessions):
             graph.open_turns.add(output.turn)
         elif event in (TURN_DONE, TURN_EMPTY, TURN_INTERRUPTED):
             graph.open_turns.discard(output.turn)
-            graph.eos_wake.set()
+            graph.wake_inputs()
         else:
             pass
         return replace(
@@ -1271,7 +1111,7 @@ class SessionGraphRunner(CoordinatorSessions):
         """One reader is done with the client's input chunk, by taking or by dropping it; the client hears of it once every reader is."""
         if chunk.eos:
             graph.eos_confirmed.add(name)
-            graph.eos_wake.set()
+            graph.wake_inputs()
         else:
             pass
         graph.pending_input_done[chunk.seq] -= 1
@@ -1299,7 +1139,7 @@ class SessionGraphRunner(CoordinatorSessions):
                 or graph.pending_input_done
                 or any(inbox.queued for inbox in graph.inboxes.values())
                 or any(
-                    self.sessions[identity.id].pending_count
+                    self.sessions[identity.id].in_flight_append is not None
                     or self.sessions[identity.id].outputs
                     for identity in graph.nodes.values()
                 )
@@ -1450,7 +1290,6 @@ class SessionGraphRunner(CoordinatorSessions):
                 pass
         else:
             pass
-        await self.stop_graph_tasks(graph, graph.forwarders)
         unclosed: dict[str, Exception] = {}
         for name, identity in reversed(list(graph.nodes.items())):
             node = self.sessions.get(identity.id)

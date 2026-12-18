@@ -189,9 +189,9 @@ def test_queue_full_retry_admits_exact_sequence_once(tmp_path: Path) -> None:
                 ready_run_id="queue-full-test",
             )
         session = coordinator.sessions[identity.id]
-        pending_chunk = session.pending.popleft()
-        session.pending_count -= 1
-        session.pending_bytes -= pending_chunk.encoded_bytes
+        item = session.inbox.queued.popleft()
+        session.inbox.counts[item.source] -= 1
+        session.inbox.held_bytes -= item.encoded_bytes
         assert (
             await coordinator.append_session(
                 identity,

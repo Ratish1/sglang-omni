@@ -8,7 +8,7 @@ import logging
 import math
 import uuid
 from collections import Counter, deque
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from dataclasses import dataclass, field, replace
 from typing import Literal, Protocol
 
@@ -27,6 +27,7 @@ from sglang_omni.proto import OmniRequest, StreamMessage
 from sglang_omni.proto.avatar import params_without_avatar_image
 from sglang_omni.proto.session import (
     DEFAULT_MAX_OUTPUT_LEAD_MS,
+    GRAPH_INPUT,
     SESSION_METADATA_KEY,
     TENTATIVE_BARGE_IN_METADATA_KEY,
     OutputChunk,
@@ -38,6 +39,7 @@ from sglang_omni.proto.session import (
     TentativeBargeInSources,
     TentativeBargeInSourcesResolver,
     TimedChunk,
+    fragment_chunk,
     wire_size,
 )
 from sglang_omni.proto.streams import (
@@ -54,6 +56,7 @@ from sglang_omni.proto.streams import (
     TURN_STARTED,
     YIELD_OUTPUT,
     control_type,
+    is_interrupted_reply,
 )
 from sglang_omni.sglive.playback import OutputControlSink, Playback
 from sglang_omni.sglive.recovery import TentativeBargeInPolicy
@@ -63,15 +66,6 @@ logger = logging.getLogger(__name__)
 
 class SessionStreamHandler(Protocol):
     def __call__(self, message: StreamMessage) -> None: ...
-
-
-@dataclass(frozen=True, kw_only=True)
-class PendingSessionChunk:
-    chunk: TimedChunk
-    encoded_bytes: int
-    request_id: str
-    # note (luojiaxuan): the chunk is a fragment the next input continues; it goes only to the route's first owner.
-    continues: bool
 
 
 def check_timing(chunk: TimedChunk, modality_end_ms: dict[str, float] | None) -> None:
@@ -136,6 +130,53 @@ def output_chunk(output: OutputChunk) -> TimedChunk:
     )
 
 
+@dataclass(frozen=True, kw_only=True)
+class InboxItem:
+    """An input a session has not taken: its source, the client seq it carries, its request id, its wire bytes against max_pending_bytes, and its arrival number, which places it against the session's waiting controls."""
+
+    source: str
+    chunk: TimedChunk
+    client_seq: int | None
+    request_id: str
+    encoded_bytes: int
+    arrival: int
+
+
+@dataclass(kw_only=True)
+class NodeInbox:
+    """What a session has not taken yet, in arrival order: the items each source holds, the bytes it holds until their appends finish, the next arrival number, and wake, set whenever the inbox, a control or the session changes."""
+
+    queued: deque[InboxItem] = field(default_factory=deque)
+    counts: Counter[str] = field(default_factory=Counter)
+    held_bytes: int = 0
+    next_arrival: int = 0
+    wake: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def put(
+        self, source: str, chunk: TimedChunk, client_seq: int | None, encoded_bytes: int
+    ) -> None:
+        self.queued.append(
+            InboxItem(
+                source=source,
+                chunk=chunk,
+                client_seq=client_seq,
+                request_id=f"session-{uuid.uuid4()}",
+                encoded_bytes=encoded_bytes,
+                arrival=self.next_arrival,
+            )
+        )
+        self.next_arrival += 1
+        self.counts[source] += 1
+        self.held_bytes += encoded_bytes
+        self.wake.set()
+
+    def drop(self, item: InboxItem) -> None:
+        self.queued.remove(item)
+        self.counts[item.source] -= 1
+        self.held_bytes -= item.encoded_bytes
+        self.wake.set()
+
+
 @dataclass(kw_only=True)
 class Session:
     session_identity: SessionIdentity
@@ -146,9 +187,7 @@ class Session:
     # A node of a graph merges its sources' clocks and ends; only a client's input keeps one timeline and one EOS per modality.
     is_node: bool = False
     opened: list[str] = field(default_factory=list)
-    pending: deque[PendingSessionChunk] = field(default_factory=deque)
-    pending_bytes: int = 0
-    pending_count: int = 0
+    inbox: NodeInbox = field(default_factory=NodeInbox)
     # Note (Junnan Li): Waiting controls in arrival order, each with the input seq it arrived at; the pump stops before the first.
     control_barriers: deque[tuple[int, object]] = field(default_factory=deque)
     in_flight_append: Literal["accepted", "submitted"] | None = None
@@ -162,7 +201,6 @@ class Session:
     next_delivered: int = 0
     modality_end_ms: dict[str, float] = field(default_factory=dict)
     ended_modalities: set[str] = field(default_factory=set)
-    wake: asyncio.Event = field(default_factory=asyncio.Event)
     output_wake: asyncio.Event = field(default_factory=asyncio.Event)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pump: asyncio.Task[None] | None = None
@@ -176,15 +214,6 @@ class Session:
 
 
 @dataclass(kw_only=True)
-class NodeInbox:
-    """What one node of a graph has not taken yet: (source, chunk, client seq) in arrival order, the chunks each source's edge holds, and wake, set whenever either changes."""
-
-    queued: deque[tuple[str, TimedChunk, int | None]] = field(default_factory=deque)
-    counts: Counter[str] = field(default_factory=Counter)
-    wake: asyncio.Event = field(default_factory=asyncio.Event)
-
-
-@dataclass(kw_only=True)
 class SessionGraphRuntime:
     """One open of a session graph: one node session per node, routed by format.
 
@@ -192,10 +221,10 @@ class SessionGraphRuntime:
     the nodes reading that format from it and, when published, to the
     client. Each node numbers its own input, so client_sequences maps a node's
     input seq back to the client seq it carries, and the client's input_done
-    arrives once every input node has confirmed its copy. A node's inbox
-    holds what its edges carry until its node session accepts it, each
-    edge within its own bound. A node that publishes audio publishes
-    through its pacer in playback.pacers.
+    arrives once every input node has confirmed its copy. A node's inbox is
+    its node session's inbox and holds what its edges carry until the node's
+    pump takes it, each edge within its own bound. A node that publishes
+    audio publishes through its pacer in playback.pacers.
     """
 
     session_identity: SessionIdentity
@@ -220,7 +249,6 @@ class SessionGraphRuntime:
     reply_start_ms: float = 0.0
     open_turns: set[int] = field(default_factory=set)
     eos_confirmed: set[str] = field(default_factory=set)
-    eos_wake: asyncio.Event = field(default_factory=asyncio.Event)
     end_input: TimedChunk | None = None
     drain_task: asyncio.Task[None] | None = None
     modality_end_ms: dict[str, float] = field(default_factory=dict)
@@ -228,7 +256,6 @@ class SessionGraphRuntime:
     next_input: int = 0
     next_output: int = 0
     tasks: list[asyncio.Task[None]] = field(default_factory=list)
-    forwarders: list[asyncio.Task[None]] = field(default_factory=list)
     error: BaseException | None = None
     cleanup_error: BaseException | None = None
     is_closing: bool = False
@@ -239,6 +266,11 @@ class SessionGraphRuntime:
     def reply_admission_target(self) -> str | None:
         sources = self.tentative_barge_in_sources
         return sources.reply_admission_target if sources is not None else None
+
+    def wake_inputs(self) -> None:
+        """A client EOS held in a node's inbox may go now: wake every node's pump."""
+        for inbox in self.inboxes.values():
+            inbox.wake.set()
 
 
 class CoordinatorSessions:
@@ -505,13 +537,11 @@ class CoordinatorSessions:
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
-        continues: bool = False,
     ) -> int:
         """Accept input in global seq order, independently of output consumption.
 
         Rejected input keeps its seq for retry; accepted input must not be
-        resubmitted. A chunk that continues is a fragment of a graph node's
-        chunk over max_chunk_bytes, and the next input continues it.
+        resubmitted.
         """
         graph = self.graphs.get(session_identity.id)
         if graph is not None and graph.session_identity == session_identity:
@@ -532,34 +562,47 @@ class CoordinatorSessions:
             raise ValueError("input seq must be contiguous within an open index")
         else:
             pass
-        check_timing(chunk, None if session.is_node else session.modality_end_ms)
+        check_timing(chunk, session.modality_end_ms)
         chunk, encoded_bytes = admit_input(
             chunk, session.limits, session.modality_end_ms, session.ended_modalities
         )
+        inbox = session.inbox
         if (
-            session.pending_count >= session.limits.max_pending_chunks
-            or session.pending_bytes + encoded_bytes > session.limits.max_pending_bytes
+            len(inbox.queued) + (session.in_flight_append is not None)
+            >= session.limits.max_pending_chunks
+            or inbox.held_bytes + encoded_bytes > session.limits.max_pending_bytes
         ):
             raise QueueFullError()
         else:
             pass
-        request_id = f"session-{uuid.uuid4()}"
-        session.pending.append(
-            PendingSessionChunk(
-                chunk=chunk,
-                encoded_bytes=encoded_bytes,
-                request_id=request_id,
-                continues=continues,
-            )
-        )
-        session.pending_count += 1
-        session.pending_bytes += encoded_bytes
         session.next_input += 1
         session.modality_end_ms[chunk.modality] = chunk.t_start_ms + chunk.duration_ms
-        if chunk.eos and not session.is_node:
+        if chunk.eos:
             session.ended_modalities.add(chunk.modality)
         else:
             pass
+        inbox.put(GRAPH_INPUT, chunk, chunk.seq, encoded_bytes)
+        self.emit_input_events(
+            session,
+            inbox.queued[-1].request_id,
+            chunk,
+            ready_timestamp_ns,
+            ready_run_id,
+        )
+        if chunk.eos and session.pacer is not None:
+            session.pacer.end_input()
+        else:
+            pass
+        return chunk.seq
+
+    def emit_input_events(
+        self,
+        session: Session,
+        request_id: str,
+        chunk: TimedChunk,
+        ready_timestamp_ns: int | None,
+        ready_run_id: str | None,
+    ) -> None:
         emit_session_unit_ready_event(
             request_id=request_id,
             session_identity=session.session_identity,
@@ -573,13 +616,6 @@ class CoordinatorSessions:
             session_identity=session.session_identity,
             input_chunk=chunk,
         )
-
-        if chunk.eos and session.pacer is not None:
-            session.pacer.end_input()
-        else:
-            pass
-        session.wake.set()
-        return chunk.seq
 
     async def session_outputs(
         self, session_identity: SessionIdentity
@@ -734,16 +770,30 @@ class CoordinatorSessions:
         session.output_wake.set()
 
     async def pump_session(self, session: Session) -> None:
+        """Submit the session's inputs one at a time, in arrival order, each after the controls that arrived before it."""
+        inbox = session.inbox
         try:
             while not session.is_closing:
-                if not session.pending or (
-                    session.control_barriers
-                    and session.pending[0].chunk.seq >= session.control_barriers[0][0]
+                item = inbox.queued[0] if inbox.queued else None
+                if (
+                    item is not None
+                    and len(inbox.queued) > 1
+                    and self.is_held_input(session, item)
                 ):
-                    session.wake.clear()
+                    inbox.queued.rotate(-1)
+                    continue
+                elif (
+                    item is None
+                    or self.is_held_input(session, item)
+                    or (
+                        session.control_barriers
+                        and item.arrival >= session.control_barriers[0][0]
+                    )
+                ):
+                    inbox.wake.clear()
                     try:
                         await asyncio.wait_for(
-                            session.wake.wait(), session.limits.idle_timeout_s
+                            inbox.wake.wait(), session.limits.idle_timeout_s
                         )
                     except TimeoutError as exc:
                         raise SessionIdleTimeoutError(
@@ -753,39 +803,113 @@ class CoordinatorSessions:
                         continue
                 else:
                     pass
-                pending_chunk = session.pending.popleft()
-                chunk = pending_chunk.chunk
-                session.in_flight_append = "accepted"
+                inbox.queued.popleft()
+                inbox.counts[item.source] -= 1
+                inbox.wake.set()
                 try:
-                    operation = "fragment" if pending_chunk.continues else "append"
-                    request_id = await self.submit_session_operation(
-                        session,
-                        operation,
-                        owner=session.stages[0] if pending_chunk.continues else None,
-                        chunk=chunk,
-                        request_id=pending_chunk.request_id,
-                    )
-                    if operation == "append":
-                        session.submitted_appends[request_id] = chunk
-                    else:
-                        pass
-                    session.in_flight_append = "submitted"
-                    session.wake.set()
-                    await self.finish_session_operation(session, operation, request_id)
-                    self.emit_session_output(
-                        session,
-                        pending_chunk.request_id,
-                        chunk.seq,
-                        replace(chunk, payload=None),
-                        kind="input_done",
-                    )
+                    for chunk, continues, request_id in self.take_input(session, item):
+                        session.in_flight_append = "accepted"
+                        try:
+                            operation = "fragment" if continues else "append"
+                            # note (luojiaxuan): the chunk is a fragment the next input continues; it goes only to the route's first owner.
+                            request_id = await self.submit_session_operation(
+                                session,
+                                operation,
+                                owner=session.stages[0] if continues else None,
+                                chunk=chunk,
+                                request_id=request_id,
+                            )
+                            if operation == "append":
+                                session.submitted_appends[request_id] = chunk
+                            else:
+                                pass
+                            session.in_flight_append = "submitted"
+                            inbox.wake.set()
+                            await self.finish_session_operation(
+                                session, operation, request_id
+                            )
+                            self.emit_session_output(
+                                session,
+                                request_id,
+                                chunk.seq,
+                                replace(chunk, payload=None),
+                                kind="input_done",
+                            )
+                        finally:
+                            session.in_flight_append = None
+                            inbox.wake.set()
                 finally:
-                    session.in_flight_append = None
-                    session.pending_count -= 1
-                    session.pending_bytes -= pending_chunk.encoded_bytes
-                    session.wake.set()
+                    inbox.held_bytes -= item.encoded_bytes
         except Exception as exc:
             self.fail_session(session, exc)
+
+    def is_held_input(self, session: Session, item: InboxItem) -> bool:
+        """Whether a client EOS waits in a graph node's inbox: until the nodes before the node confirmed theirs and, with a feedback edge, until the open turns ended."""
+        association = self.graph_node_associations.get(session.session_identity)
+        if association is None or not item.chunk.eos or item.client_seq is None:
+            return False
+        else:
+            graph_identity, name = association
+        graph = self.graphs[graph_identity.id]
+        order = graph.graph.order()
+        earlier = order[: order.index(name)]
+        waiting = (
+            set(earlier)
+            & set(graph.graph.reading_nodes(GRAPH_INPUT, item.chunk.format))
+            - graph.eos_confirmed
+        )
+        node = graph.graph.nodes[name]
+        # Note (Junnan Li): A node with a feedback edge takes the client EOS after the open turns end, so it still reads their replies' feedback.
+        return bool(waiting) or bool(
+            graph.open_turns
+            and any(node.bound(source).feedback for source in node.edges())
+        )
+
+    def take_input(
+        self, session: Session, item: InboxItem
+    ) -> Iterator[tuple[TimedChunk, bool, str]]:
+        """The appends that carry an item the pump took, with whether a fragment follows and the request id: a route's chunk as admitted; a graph node's chunk at the node's next seq, or its fragments while its turn is not interrupted at the node."""
+        association = self.graph_node_associations.get(session.session_identity)
+        if association is None:
+            yield item.chunk, False, item.request_id
+            return
+        else:
+            graph_identity, name = association
+        graph = self.graphs[graph_identity.id]
+        seq = session.next_input
+        max_chunk_bytes = session.limits.max_chunk_bytes
+        if graph.is_closing:
+            # note (ratish): A closing graph stops input; what its nodes have not taken is dropped.
+            return
+        elif (
+            item.client_seq is None
+            and wire_size(replace(item.chunk, seq=seq).to_dict()) > max_chunk_bytes
+        ):
+            for fragment, continues in fragment_chunk(item.chunk, seq, max_chunk_bytes):
+                if any(
+                    is_interrupted_reply(item.chunk, turn)
+                    for turn in graph.interrupted_turns.get(name, ())
+                ):
+                    return
+                else:
+                    session.next_input = fragment.seq + 1
+                    request_id = f"session-{uuid.uuid4()}"
+                    self.emit_input_events(session, request_id, fragment, None, None)
+                    yield fragment, continues, request_id
+        else:
+            chunk = replace(item.chunk, seq=seq)
+            session.next_input = seq + 1
+            if item.client_seq is None:
+                ready_timestamp_ns, ready_run_id = None, None
+            else:
+                graph.client_sequences[name][seq] = item.client_seq
+                ready_timestamp_ns, ready_run_id = graph.unit_readiness.get(
+                    item.client_seq, (None, None)
+                )
+            self.emit_input_events(
+                session, item.request_id, chunk, ready_timestamp_ns, ready_run_id
+            )
+            yield chunk, False, item.request_id
 
     def fail_session(self, session: Session, error: BaseException) -> None:
         """End the session with its first error; its output stream raises it."""
@@ -863,7 +987,15 @@ class CoordinatorSessions:
             )
         else:
             pass
-        barrier = (session.next_input, object())
+        inbox = session.inbox
+        barrier = (inbox.next_arrival, object())
+        # note (ratish): A client EOS held in a node's inbox goes behind the control, as if it arrived after it.
+        for index, item in enumerate(inbox.queued):
+            if self.is_held_input(session, item):
+                inbox.queued[index] = replace(item, arrival=inbox.next_arrival)
+                inbox.next_arrival += 1
+            else:
+                pass
         session.control_barriers.append(barrier)
         try:
             while is_ordered:
@@ -871,9 +1003,10 @@ class CoordinatorSessions:
                     raise RuntimeError("session is closing")
                 elif (
                     session.control_barriers[0] is barrier
-                    and (
-                        not session.pending
-                        or session.pending[0].chunk.seq >= barrier[0]
+                    and not any(
+                        item.arrival < barrier[0]
+                        and not self.is_held_input(session, item)
+                        for item in inbox.queued
                     )
                     and (
                         session.in_flight_append is None
@@ -882,8 +1015,8 @@ class CoordinatorSessions:
                 ):
                     break
                 else:
-                    session.wake.clear()
-                    await session.wake.wait()
+                    inbox.wake.clear()
+                    await inbox.wake.wait()
             for owner in owners:
                 if session.is_closing:
                     raise RuntimeError("session is closing")
@@ -906,7 +1039,7 @@ class CoordinatorSessions:
                     pass
         finally:
             session.control_barriers.remove(barrier)
-            session.wake.set()
+            inbox.wake.set()
 
     async def session_operation(
         self,
@@ -1111,7 +1244,7 @@ class CoordinatorSessions:
         else:
             pass
         session.output_bytes = 0
-        session.wake.set()
+        session.inbox.wake.set()
         session.output_wake.set()
 
     def close_session_state(self, session: Session) -> Coroutine[None, None, None]:
@@ -1156,8 +1289,9 @@ class CoordinatorSessions:
                 return
         else:
             pass
-        session.pending.clear()
-        session.pending_count = session.pending_bytes = 0
+        session.inbox.queued.clear()
+        session.inbox.counts.clear()
+        session.inbox.held_bytes = 0
         unconfirmed = list(session.opened)
         for owner in reversed(session.opened):
             try:

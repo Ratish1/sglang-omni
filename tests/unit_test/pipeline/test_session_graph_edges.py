@@ -167,7 +167,7 @@ async def test_interrupt_drops_queued_stale_output_but_not_the_next_turn(
         await settle()
         assert log.of("append", "tts") == ["text:llm(old0)"]
         tts_node = coordinator.sessions[coordinator.graphs[identity.id].nodes["tts"].id]
-        await wait_until(lambda: len(tts_node.pending) == unsent_appends)
+        await wait_until(lambda: len(tts_node.inbox.queued) == 2)
         await append(coordinator, identity, speech_chunk(3, turn=1))
         await wait_until(lambda: log.names("control") == ["llm", "tts"])
         gates.release("tts")
