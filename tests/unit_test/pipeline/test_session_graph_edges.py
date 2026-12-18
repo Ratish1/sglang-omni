@@ -30,6 +30,7 @@ from sglang_omni.proto.streams import (
     SESSION_CONTROL,
     SPEECH_ID,
     TEXT_DELTA,
+    TOOL,
     TOOL_CALL,
     TOOL_RESPONSE,
     TURN_DONE,
@@ -582,6 +583,18 @@ async def test_an_output_of_a_graph_of_one_node_names_the_input_that_produced_it
         output = await next_data(outputs)
         assert (output.payload, output.input_seq) == ({"text": "first"}, 0)
         await outputs.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_control_for_named_stages_reaches_them_on_a_graph_of_one_node(
+    tmp_path,
+):
+    """A control that names stages reaches those stages of a graph of one node, as on a route."""
+    graph = SessionGraph({"rt": SessionNode(("rt",), ("input",))}, {"rt": ("text",)})
+    async with open_graph(tmp_path, graph, ("rt",)) as (coordinator, identity, _, log):
+        result = TimedChunk(TOOL, 0, 0, 0, {"responses": []}, TOOL_RESPONSE)
+        await coordinator.control_session(identity, result, stages=["rt"])
+        await wait_until(lambda: log.of("control", "rt") == [TOOL_RESPONSE])
 
 
 def stamped_motion(t_start_ms: float, turn: int | None) -> TimedChunk:
