@@ -356,6 +356,21 @@ class SessionGraphRunner(CoordinatorSessions):
             self.apply_output_control(graph.session_identity, event)
         else:
             pass
+        if len(graph.graph.nodes) == 1:
+            # note (ratish): A graph of one node is a route, so a client control follows the input accepted before it, which may still wait in the inbox.
+            (inbox,) = graph.inboxes.values()
+            next_input = graph.next_input
+            while any(
+                client_seq is not None and client_seq < next_input
+                for _, _, client_seq in inbox.queued
+            ):
+                if graph.is_closing:
+                    raise RuntimeError("session is closing")
+                else:
+                    inbox.wake.clear()
+                    await inbox.wake.wait()
+        else:
+            pass
         if stages is not None:
             # note (ratish): A graph of one node is a route, so a control for named stages reaches them on its node.
             (node,) = graph.nodes.values()
@@ -1454,6 +1469,9 @@ class SessionGraphRunner(CoordinatorSessions):
         """Stop input, close the nodes downstream first (nodes holds them upstream first), then stop routing."""
         graph.is_closing = True
         graph.playback.output_wake.set()
+        # note (ratish): A client control waiting for its earlier input wakes to the close.
+        for inbox in graph.inboxes.values():
+            inbox.wake.set()
         reply_admission_task = graph.reply_admission_task
         if reply_admission_task is not None:
             await self.stop_graph_tasks(graph, [reply_admission_task])

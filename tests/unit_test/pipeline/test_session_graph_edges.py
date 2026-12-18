@@ -24,6 +24,7 @@ from sglang_omni.proto.session import (
     TimedChunk,
 )
 from sglang_omni.proto.streams import (
+    CONFIGURE,
     INTERRUPT,
     PCM16,
     REPLY_PROGRESS,
@@ -595,6 +596,80 @@ async def test_a_control_for_named_stages_reaches_them_on_a_graph_of_one_node(
         result = TimedChunk(TOOL, 0, 0, 0, {"responses": []}, TOOL_RESPONSE)
         await coordinator.control_session(identity, result, stages=["rt"])
         await wait_until(lambda: log.of("control", "rt") == [TOOL_RESPONSE])
+
+
+def configurable_graph() -> SessionGraph:
+    """One node that reads the client input and takes the client's configure."""
+    return SessionGraph(
+        {
+            "rt": SessionNode(
+                ("rt",), ("input",), controls=(ControlEdge("input", CONFIGURE),)
+            )
+        },
+        {"rt": ("text",)},
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_client_control_follows_the_input_sent_before_it_on_a_graph_of_one_node(
+    tmp_path,
+):
+    """A client control on a graph of one node reaches the stage after the input appended before it, as on a route."""
+    async with open_graph(tmp_path, configurable_graph(), ("rt",)) as (
+        coordinator,
+        identity,
+        gates,
+        log,
+    ):
+        gates.hold("rt")
+        await append(coordinator, identity, text_chunk("0", 0))
+        await wait_until(lambda: log.of("append", "rt") == ["text:0"])
+        await append(coordinator, identity, text_chunk("1", 1))
+        control = asyncio.create_task(
+            coordinator.control_session(identity, control_chunk(CONFIGURE))
+        )
+        await settle()
+        gates.release("rt")
+        await asyncio.wait_for(control, OUTPUT_TIMEOUT_S)
+
+        def stage_operations() -> list[tuple[str, str]]:
+            return [
+                (event[0], event[-1])
+                for event in log.read()
+                if event[1] == "rt" and event[0] in ("append", "control")
+            ]
+
+        await wait_until(lambda: len(stage_operations()) == 3)
+        assert stage_operations() == [
+            ("append", "text:0"),
+            ("append", "text:1"),
+            ("control", CONFIGURE),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_a_client_control_waiting_for_earlier_input_ends_when_the_graph_closes(
+    tmp_path,
+):
+    async with open_graph(tmp_path, configurable_graph(), ("rt",)) as (
+        coordinator,
+        identity,
+        gates,
+        log,
+    ):
+        gates.hold("rt")
+        await append(coordinator, identity, text_chunk("0", 0))
+        await wait_until(lambda: log.of("append", "rt") == ["text:0"])
+        await append(coordinator, identity, text_chunk("1", 1))
+        control = asyncio.create_task(
+            coordinator.control_session(identity, control_chunk(CONFIGURE))
+        )
+        await settle()
+        closing = asyncio.create_task(coordinator.close_session(identity))
+        with pytest.raises(RuntimeError, match="session is closing"):
+            await asyncio.wait_for(control, OUTPUT_TIMEOUT_S)
+        gates.release("rt")
+        await asyncio.wait_for(closing, OUTPUT_TIMEOUT_S)
 
 
 def stamped_motion(t_start_ms: float, turn: int | None) -> TimedChunk:
