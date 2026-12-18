@@ -454,6 +454,31 @@ class SessionGraphRunner(CoordinatorSessions):
         else:
             pass
 
+    def clear_turn(
+        self, graph: SessionGraphRuntime, target: str, event: TimedChunk
+    ) -> None:
+        graph.output_bytes -= graph.pacers[target].purge(event.turn)
+        if event.turn is not None:
+            # Note (ruoyu): Reply data in the client's queue is not delivered until the connection takes it, so the interrupt drops it there too, while a queued control stays because the graph acted on it when publishing it.
+            unread_outputs = [
+                graph.outputs.get_nowait() for _ in range(graph.outputs.qsize())
+            ]
+            for unread_output in unread_outputs:
+                if unread_output is None:
+                    graph.outputs.put_nowait(unread_output)
+                else:
+                    output, size, name = unread_output
+                    if (
+                        name == target
+                        and output.turn == event.turn
+                        and control_type(output) is None
+                    ):
+                        graph.output_bytes -= size
+                    else:
+                        graph.outputs.put_nowait(unread_output)
+        else:
+            pass
+
     async def control_graph(
         self,
         graph: SessionGraphRuntime,
@@ -554,27 +579,7 @@ class SessionGraphRunner(CoordinatorSessions):
         else:
             pass
         if control_type(event) == INTERRUPT and target in graph.pacers:
-            graph.output_bytes -= graph.pacers[target].purge(event.turn)
-            if event.turn is not None:
-                # Note (ruoyu): Reply data in the client's queue is not delivered until the connection takes it, so the interrupt drops it there too, while a queued control stays because the graph acted on it when publishing it.
-                unread_outputs = [
-                    graph.outputs.get_nowait() for _ in range(graph.outputs.qsize())
-                ]
-                for unread_output in unread_outputs:
-                    if unread_output is None:
-                        graph.outputs.put_nowait(unread_output)
-                    else:
-                        output, size, name = unread_output
-                        if (
-                            name == target
-                            and output.turn == event.turn
-                            and control_type(output) is None
-                        ):
-                            graph.output_bytes -= size
-                        else:
-                            graph.outputs.put_nowait(unread_output)
-            else:
-                pass
+            self.clear_turn(graph, target, event)
             await self.report_delivered(graph, target, event.turn)
             return True
         elif control_type(event) is None and self.is_interrupted(graph, target, event):
