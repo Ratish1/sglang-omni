@@ -3163,6 +3163,37 @@ async def test_a_client_reading_at_once_gets_held_reply_audio_in_slices_of_at_le
     assert 1 <= len(handed) <= 2 + 50 // MIN_SLICE_MS
 
 
+@pytest.mark.asyncio
+async def test_output_that_needs_no_pacing_does_not_cut_the_held_reply_audio():
+    """Text and input confirmations arriving beside held reply audio made the next read release the pacer again, cutting the held audio at a horizon that had moved only a little."""
+    runner = NodeOutputsRunner([])
+    graph = paced_speaker_runtime(runner)
+    pacer = graph.playback.pacers["speaker"]
+    pacer.offer(replace(speaker_audio(1, 0), duration_ms=2000, payload=bytes(64000)), 0)
+    outputs = runner.graph_outputs(graph)
+    handed: list[OutputChunk] = []
+
+    async def read() -> None:
+        async for output in outputs:
+            handed.append(output)
+
+    reading = asyncio.create_task(read())
+    started_at = asyncio.get_running_loop().time()
+    for index in range(40):
+        await asyncio.sleep(0.001)
+        text = reply_output("text_delta", {"text": str(index)}, 1)
+        graph.playback.unpaced.append((text, 0, "dialog"))
+        graph.playback.output_wake.set()
+        graph.pending_input_done[index] = 1
+        runner.confirm_graph_input(graph, "dialog", chunk(index))
+    await wait_until(lambda: sum(output.format != PCM16 for output in handed) == 80)
+    elapsed_ms = (asyncio.get_running_loop().time() - started_at) * 1000
+    reading.cancel()
+    await asyncio.gather(reading, return_exceptions=True)
+    audio = [output for output in handed if output.format == PCM16]
+    assert 1 <= len(audio) <= 2 + elapsed_ms // MIN_SLICE_MS
+
+
 QUEUED_AUDIO_OF_TURN_1 = (speaker_audio(1, 0), 0, "speaker")
 QUEUED_INPUT_DONE = (
     OutputChunk(
