@@ -479,6 +479,14 @@ class SessionGraphRunner(CoordinatorSessions):
         else:
             pass
 
+    def sent_ms(self, graph: SessionGraphRuntime, name: str, turn: int) -> float:
+        snapshot = graph.interrupted_output.get(turn)
+        if snapshot is not None:
+            audio_ms = snapshot[name]
+        else:
+            audio_ms = graph.pacers[name].delivered_ms(turn)
+        return audio_ms
+
     async def control_graph(
         self,
         graph: SessionGraphRuntime,
@@ -631,11 +639,7 @@ class SessionGraphRunner(CoordinatorSessions):
         if turn is None:
             pass
         else:
-            snapshot = graph.interrupted_output.get(turn)
-            if snapshot is not None:
-                audio_ms = snapshot[name]
-            else:
-                audio_ms = graph.pacers[name].delivered_ms(turn)
+            audio_ms = self.sent_ms(graph, name, turn)
             delivered = TimedChunk(
                 CONTROL,
                 0,
