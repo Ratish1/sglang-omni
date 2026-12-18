@@ -65,15 +65,10 @@ from sglang_omni.serve.realtime.manager import (
     runtime_limits_for_pipeline,
 )
 from sglang_omni.serve.realtime.output import (
-    AudioDelta,
-    AudioFinished,
     FunctionCallFinished,
     OutputEvent,
-    ResponseFinished,
-    ResponseStarted,
     ResponseStatus,
-    TextDelta,
-    TextFinished,
+    ResponseWriter,
 )
 from sglang_omni.serve.realtime.types import (
     Capabilities,
@@ -692,8 +687,6 @@ class Reply:
     response_id: str
     item_id: str
     turn: int | None
-    text: str = ""
-    has_audio: bool = False
     audio_samples: int = 0
     is_open: bool = True
     is_cancelled: bool = False
@@ -726,6 +719,7 @@ class Reply:
 class OutputConverter:
     def __init__(self) -> None:
         self.reply: Reply | None = None
+        self.response = ResponseWriter()
         self.serial: int = 0
         self.call_serial: int = 0
         self.unanswered_call_ids: set[str] = set()
@@ -786,23 +780,7 @@ class OutputConverter:
             else:
                 status = "completed"
                 reason = "stop"
-            events: list[OutputEvent] = [
-                TextFinished(reply.response_id, reply.item_id, reply.text)
-            ]
-            if reply.has_audio:
-                events.append(AudioFinished(reply.response_id, reply.item_id))
-            else:
-                pass
-            events.append(
-                ResponseFinished(
-                    reply.response_id,
-                    reply.item_id,
-                    reply.text,
-                    reply.has_audio,
-                    status,
-                    reason,
-                )
-            )
+            events = self.response.finish(status, reason)
             reply.is_open = False
             reply.completed_input_unit_index = input_unit_index
             return events
@@ -831,7 +809,9 @@ class OutputConverter:
                 )
                 self.reply = reply
                 self.serial += 1
-                events.append(ResponseStarted(response_id))
+                events.append(
+                    self.response.start(response_id, response_id + "-message")
+                )
             else:
                 pass
             reply.audio_samples += len(value["pcm"]) // PCM16_BYTES_PER_SAMPLE
@@ -849,17 +829,11 @@ class OutputConverter:
             else:
                 reply.delivered_units.append(delivered_unit)
             if value["text"]:
-                reply.text += value["text"]
-                events.append(
-                    TextDelta(reply.response_id, reply.item_id, value["text"])
-                )
+                events.append(self.response.write_text(value["text"]))
             else:
                 pass
             if value["pcm"]:
-                reply.has_audio = True
-                events.append(
-                    AudioDelta(reply.response_id, reply.item_id, value["pcm"])
-                )
+                events.append(self.response.write_audio(value["pcm"]))
             else:
                 pass
             for task in value["delegates"]:
