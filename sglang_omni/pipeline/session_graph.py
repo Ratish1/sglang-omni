@@ -491,6 +491,12 @@ class SessionGraphRunner(CoordinatorSessions):
         for pacer in graph.pacers.values():
             pacer.end_input()
 
+    def clear_output(
+        self, graph: SessionGraphRuntime, name: str, output: OutputChunk, size: int
+    ) -> None:
+        graph.output_bytes -= size
+        self.resolve_terminal_handoff(graph, name, output.turn, False)
+
     async def control_graph(
         self,
         graph: SessionGraphRuntime,
@@ -1318,8 +1324,7 @@ class SessionGraphRunner(CoordinatorSessions):
                 else:
                     pass
                 if self.is_presentation_interrupted(graph, name, output):
-                    graph.output_bytes -= size
-                    self.resolve_terminal_handoff(graph, name, output.turn, False)
+                    self.clear_output(graph, name, output, size)
                     continue
                 else:
                     pass
