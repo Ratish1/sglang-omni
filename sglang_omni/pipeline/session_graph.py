@@ -487,6 +487,10 @@ class SessionGraphRunner(CoordinatorSessions):
             audio_ms = graph.pacers[name].delivered_ms(turn)
         return audio_ms
 
+    def stop_pacing(self, graph: SessionGraphRuntime) -> None:
+        for pacer in graph.pacers.values():
+            pacer.end_input()
+
     async def control_graph(
         self,
         graph: SessionGraphRuntime,
@@ -930,8 +934,7 @@ class SessionGraphRunner(CoordinatorSessions):
                 )
             else:
                 pass
-            for pacer in graph.pacers.values():
-                pacer.end_input()
+            self.stop_pacing(graph)
         else:
             pass
         graph.modality_end_ms[chunk.modality] = chunk.t_start_ms + chunk.duration_ms
