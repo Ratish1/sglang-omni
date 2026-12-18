@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Session-local decisions that hold or fence replies during automatic speech."""
 
-import asyncio
 from dataclasses import dataclass, field
 from typing import Literal
 
-from sglang_omni.proto.session import TentativeBargeInSources, TimedChunk
 from sglang_omni.proto.streams import INTERRUPT, RESUME_OUTPUT, YIELD_OUTPUT
 
 OutputControlKind = Literal["interrupt", "resume_output", "yield_output"]
@@ -206,18 +204,3 @@ class TentativeBargeInPolicy:
     @staticmethod
     def reply_is_older(group_id: int, reply_origin_group: int | None) -> bool:
         return reply_origin_group is None or group_id > reply_origin_group
-
-
-@dataclass(kw_only=True)
-class BargeInRecovery:
-    """The recovery of one Session: its policy, its sources, and the queue and task that send accepted controls to the reply admission target."""
-
-    reply_admission_queue: asyncio.Queue[TimedChunk] | None = None
-    reply_admission_task: asyncio.Task[None] | None = None
-    tentative_barge_in_policy: TentativeBargeInPolicy
-    tentative_barge_in_sources: TentativeBargeInSources
-
-    @property
-    def reply_admission_target(self) -> str | None:
-        sources = self.tentative_barge_in_sources
-        return sources.reply_admission_target if sources is not None else None
