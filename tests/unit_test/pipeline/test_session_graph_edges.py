@@ -561,6 +561,29 @@ async def test_a_producer_held_on_a_full_edge_drops_a_turn_interrupted_meanwhile
         await outputs.aclose()
 
 
+@pytest.mark.asyncio
+async def test_an_output_of_a_graph_of_one_node_names_the_input_that_produced_it(
+    tmp_path,
+):
+    """An output of a graph of one node carries the client input the stage answered, not the latest one."""
+    graph = SessionGraph(
+        {"reply": SessionNode(("reply",), ("input",))}, {"reply": (TEXT_DELTA,)}
+    )
+    answer = [TimedChunk("text", 0, 0, 0, {"text": "first"}, TEXT_DELTA)]
+    async with open_graph(
+        tmp_path, graph, ("reply",), params=script_params({"reply": [answer]})
+    ) as (coordinator, identity, gates, log):
+        outputs = coordinator.session_outputs(identity)
+        gates.hold("reply")
+        await append(coordinator, identity, text_chunk("go", 0))
+        await wait_until(lambda: len(log.of("append", "reply")) == 1)
+        await append(coordinator, identity, text_chunk("next", 1))
+        gates.release("reply")
+        output = await next_data(outputs)
+        assert (output.payload, output.input_seq) == ({"text": "first"}, 0)
+        await outputs.aclose()
+
+
 def stamped_motion(t_start_ms: float, turn: int | None) -> TimedChunk:
     """An 800 ms block of a motion stream its node stamps on the input timeline, with the reply turn it shows or none while it listens."""
     return TimedChunk(

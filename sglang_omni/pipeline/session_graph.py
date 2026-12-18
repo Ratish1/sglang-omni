@@ -985,6 +985,14 @@ class SessionGraphRunner(CoordinatorSessions):
                         ),
                     )
                 continue
+            elif len(graph.graph.nodes) == 1:
+                # note (ratish): A graph of one node is a route, so its output keeps the client input that produced it.
+                output = replace(
+                    output,
+                    input_seq=graph.client_sequences[name].get(
+                        output.input_seq, max(graph.next_input - 1, 0)
+                    ),
+                )
             else:
                 pass
             chunk = output_chunk(output)
@@ -1210,7 +1218,11 @@ class SessionGraphRunner(CoordinatorSessions):
             output,
             session_identity=graph.session_identity,
             seq=graph.next_output if graph.graph.reply_owner is None else output.seq,
-            input_seq=max(graph.next_input - 1, 0),
+            input_seq=(
+                output.input_seq
+                if len(graph.graph.nodes) == 1
+                else max(graph.next_input - 1, 0)
+            ),
         )
         if graph.graph.reply_owner is None:
             graph.next_output += 1
