@@ -21,10 +21,6 @@ from sglang_omni.pipeline.sessions import (
     check_timing,
     output_chunk,
 )
-from sglang_omni.pipeline.tentative_barge_in import (
-    OutputControlDecision,
-    TentativeBargeInPolicy,
-)
 from sglang_omni.pipeline.types import SessionOutputBudgetError
 from sglang_omni.proto import OmniRequest
 from sglang_omni.proto.session import (
@@ -75,6 +71,7 @@ from sglang_omni.proto.streams import (
     is_interrupted_reply,
     is_presentation_chunk,
 )
+from sglang_omni.sglive.recovery import OutputControlDecision, TentativeBargeInPolicy
 
 logger = logging.getLogger(__name__)
 

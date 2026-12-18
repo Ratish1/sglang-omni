@@ -17,7 +17,6 @@ import msgpack
 from sglang_omni.admission import QueueFullError
 from sglang_omni.pipeline.replicas import assign_replica_bindings
 from sglang_omni.pipeline.session_delivery import DeliveryPacer
-from sglang_omni.pipeline.tentative_barge_in import TentativeBargeInPolicy
 from sglang_omni.pipeline.types import SessionIdleTimeoutError, SessionOutputBudgetError
 from sglang_omni.profiler.duplex_events import (
     emit_session_output_event,
@@ -56,6 +55,7 @@ from sglang_omni.proto.streams import (
     YIELD_OUTPUT,
     control_type,
 )
+from sglang_omni.sglive.recovery import TentativeBargeInPolicy
 
 logger = logging.getLogger(__name__)
 

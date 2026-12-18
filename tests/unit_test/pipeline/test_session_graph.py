@@ -36,7 +36,6 @@ from sglang_omni.pipeline.sessions import (
     SessionGraphRuntime,
     output_chunk,
 )
-from sglang_omni.pipeline.tentative_barge_in import TentativeBargeInPolicy
 from sglang_omni.pipeline.types import SessionOutputBudgetError
 from sglang_omni.proto import OmniRequest, StagePayload
 from sglang_omni.proto.messages import CompleteMessage, SubmitMessage
@@ -95,6 +94,7 @@ from sglang_omni.scheduling.session import (
     SessionHooks,
     SessionScheduler,
 )
+from sglang_omni.sglive.recovery import TentativeBargeInPolicy
 from tests.unit_test.fixtures.cascade_fakes import build, drain
 from tests.unit_test.fixtures.pipeline_fakes import RecordingCoordinatorControlPlane
 from tests.unit_test.fixtures.session_outputs import control_chunk
