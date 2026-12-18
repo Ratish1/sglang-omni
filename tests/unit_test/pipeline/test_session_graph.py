@@ -3141,15 +3141,11 @@ async def test_a_paced_speakers_readers_hear_its_audio_is_whole_before_its_held_
 
 
 @pytest.mark.asyncio
-async def test_a_client_reading_at_once_gets_held_reply_audio_in_slices_of_at_least_min_slice_ms(
-    monkeypatch: pytest.MonkeyPatch,
-):
+async def test_a_client_reading_at_once_gets_held_reply_audio_in_slices_of_at_least_min_slice_ms():
     """A client that read at once had the held tail of a reply cut again at every read, at a horizon that had moved by a few samples, so a long chunk reached it as tens of thousands of slices."""
     runner = NodeOutputsRunner([])
     graph = paced_speaker_runtime(runner)
     pacer = graph.playback.pacers["speaker"]
-    horizons_ms = iter(range(250, 100_000))
-    monkeypatch.setattr(pacer, "horizon_ms", lambda now: next(horizons_ms))
     pacer.offer(replace(speaker_audio(1, 0), duration_ms=2000, payload=bytes(64000)), 0)
     outputs = runner.graph_outputs(graph)
     handed: list[OutputChunk] = []
@@ -3157,6 +3153,8 @@ async def test_a_client_reading_at_once_gets_held_reply_audio_in_slices_of_at_le
     async def read() -> None:
         async for output in outputs:
             handed.append(output)
+            # note (ratish): A real client spends a little time on each output, so the horizon moves between its reads.
+            await asyncio.sleep(0.001)
 
     reading = asyncio.create_task(read())
     await asyncio.sleep(0.05)
