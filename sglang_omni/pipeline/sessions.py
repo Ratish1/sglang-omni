@@ -19,6 +19,7 @@ from sglang_omni.pipeline.replicas import assign_replica_bindings
 from sglang_omni.pipeline.session_delivery import DeliveryPacer
 from sglang_omni.pipeline.tentative_barge_in import TentativeBargeInPolicy
 from sglang_omni.pipeline.types import SessionIdleTimeoutError, SessionOutputBudgetError
+from sglang_omni.profiler import nvtx_marks as marks
 from sglang_omni.profiler.duplex_events import (
     emit_session_output_event,
     emit_session_unit_event,
@@ -508,6 +509,7 @@ class CoordinatorSessions:
         else:
             return bindings, owners
 
+    @marks.traced("coord.append")
     async def append_session(
         self,
         session_identity: SessionIdentity,
@@ -549,6 +551,7 @@ class CoordinatorSessions:
         else:
             pass
         request_id = f"session-{uuid.uuid4()}"
+        marks.begin("coord.inbox_wait", request_id)
         session.pending.append(
             PendingSessionChunk(
                 chunk=chunk,
@@ -644,6 +647,7 @@ class CoordinatorSessions:
                 self.owned_session_task(self.close_session_state(session))
             )
 
+    @marks.traced("coord.emit_output")
     def emit_session_output(
         self,
         session: Session,
@@ -655,6 +659,10 @@ class CoordinatorSessions:
     ) -> None:
         if session.is_closing:
             return
+        else:
+            pass
+        if kind == "data" and chunk.payload:
+            marks.begin("out.transit", id(chunk.payload))
         else:
             pass
         output = OutputChunk(
@@ -761,6 +769,8 @@ class CoordinatorSessions:
                 pending_chunk = session.pending.popleft()
                 chunk = pending_chunk.chunk
                 session.in_flight_append = "accepted"
+                marks.end("coord.inbox_wait", pending_chunk.request_id)
+                pump_span = marks.start("coord.pump.append")
                 try:
                     operation = "fragment" if pending_chunk.continues else "append"
                     request_id = await self.submit_session_operation(
@@ -785,6 +795,7 @@ class CoordinatorSessions:
                         kind="input_done",
                     )
                 finally:
+                    marks.stop(pump_span)
                     session.in_flight_append = None
                     session.pending_count -= 1
                     session.pending_bytes -= pending_chunk.encoded_bytes

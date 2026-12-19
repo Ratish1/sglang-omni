@@ -12,6 +12,7 @@ import numpy as np
 
 from sglang_omni.admission import ContextExhaustedError, SessionCapacityExhaustedError
 from sglang_omni.client.client import Client
+from sglang_omni.profiler import nvtx_marks as marks
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import (
     OutputChunk,
@@ -300,7 +301,11 @@ class SessionBridge(InteractionAdapter):
 
     async def append_chunk(self, chunk: TimedChunk) -> None:
         assert self.session_identity is not None
-        await self.client.append_session(self.session_identity, chunk)
+        append_span = marks.start("unit.append")
+        try:
+            await self.client.append_session(self.session_identity, chunk)
+        finally:
+            marks.stop(append_span)
         self.next_input_sequence += 1
 
     async def process(self, unit: Unit) -> int:
@@ -408,6 +413,7 @@ class SessionBridge(InteractionAdapter):
         assert self.session_identity is not None and self.output_sink is not None
         try:
             async for output in self.client.session_outputs(self.session_identity):
+                marks.end("out.transit", id(output.payload))
                 if output.kind == "input_done":
                     self.finish_input(output.input_seq)
                 else:
@@ -446,6 +452,7 @@ class SessionBridge(InteractionAdapter):
         else:
             pass
 
+    @marks.traced("adapter.project")
     def project(self, output: OutputChunk) -> list[OutputEvent]:
         projection = self.projections.get((output.modality, output.format))
         if projection is None:

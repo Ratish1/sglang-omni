@@ -10,6 +10,7 @@ from typing import Protocol
 
 from sglang_omni.admission import ContextExhaustedError, SessionCapacityExhaustedError
 from sglang_omni.client.client import Client
+from sglang_omni.profiler import nvtx_marks as marks
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import (
     DEFAULT_IDLE_TIMEOUT_S,
@@ -143,6 +144,7 @@ class CoordinatorAdapter(InteractionAdapter):
         self.deferred_outputs.clear()
         self.deferred_output_bytes = 0
 
+    @marks.traced("adapter.project")
     def queue_output_events(self, output: OutputChunk) -> int:
         audio_prefix_count = 0
         for event in self.output_converter(output):
@@ -168,6 +170,7 @@ class CoordinatorAdapter(InteractionAdapter):
         assert self.session_identity is not None and self.output_sink is not None
         try:
             async for output in self.client.session_outputs(self.session_identity):
+                marks.end("out.transit", id(output.payload))
                 if (
                     output.kind == "data"
                     and (output.modality, output.format) in self.plugin_outputs
@@ -267,6 +270,7 @@ class CoordinatorAdapter(InteractionAdapter):
         )
         try:
             ready_observation = unit.ready_observation
+            append_span = marks.start("unit.append")
             await self.client.append_session(
                 self.session_identity,
                 timed_chunk,
@@ -279,6 +283,7 @@ class CoordinatorAdapter(InteractionAdapter):
                     ready_observation.run_id if ready_observation is not None else None
                 ),
             )
+            marks.stop(append_span)
             return await self.unit_completion
         finally:
             self.active_unit = None

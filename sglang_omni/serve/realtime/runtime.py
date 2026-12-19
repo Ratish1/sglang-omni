@@ -17,6 +17,7 @@ from sglang_omni.admission import (
     QueueFullError,
     SessionCapacityExhaustedError,
 )
+from sglang_omni.profiler import nvtx_marks as marks
 from sglang_omni.profiler.duplex_events import (
     SessionUnitReadyObservation,
     capture_session_unit_ready,
@@ -208,6 +209,7 @@ class SessionRuntime:
                 await self.output_buffer.output_ready.wait()
 
     async def emit(self, event: OutputEvent, unit: Unit | None = None) -> None:
+        marks.begin("out.wire", id(event))
         if self.state != "OPEN":
             return
         elif isinstance(event, TurnFailure):
@@ -221,7 +223,8 @@ class SessionRuntime:
                     "output_modalities", self.capabilities.output_modalities
                 )
             )
-            self.output_buffer.emit(event, producing_unit, modalities)
+            with marks.span("runtime.emit"):
+                self.output_buffer.emit(event, producing_unit, modalities)
             self.mark_activity()
 
     def enqueue_playback_control(self, event: PlaybackControl) -> None:
@@ -776,6 +779,7 @@ class SessionRuntime:
                 else:
                     pass
                 self.processing_unit.set(unit)
+                unit_span = marks.start("unit.process")
                 try:
                     consumption = (
                         0
@@ -784,6 +788,7 @@ class SessionRuntime:
                     )
                 finally:
                     self.is_unit_in_flight = False
+                    marks.stop(unit_span)
                 self.mark_activity()
                 if isinstance(consumption, tuple):
                     consumed_samples, discarded_samples = consumption

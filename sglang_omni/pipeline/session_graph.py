@@ -26,6 +26,7 @@ from sglang_omni.pipeline.tentative_barge_in import (
     TentativeBargeInPolicy,
 )
 from sglang_omni.pipeline.types import SessionOutputBudgetError
+from sglang_omni.profiler import nvtx_marks as marks
 from sglang_omni.proto import OmniRequest
 from sglang_omni.proto.session import (
     GRAPH_INPUT,
@@ -890,6 +891,7 @@ class SessionGraphRunner(CoordinatorSessions):
         for name in reading_nodes:
             inbox = graph.inboxes[name]
             inbox.queued.append((GRAPH_INPUT, chunk, chunk.seq))
+            marks.begin("graph.inbox_wait", id(chunk))
             inbox.counts[GRAPH_INPUT] += 1
             inbox.wake.set()
         if chunk.eos:
@@ -964,6 +966,7 @@ class SessionGraphRunner(CoordinatorSessions):
         else:
             pass
         inbox.queued.append((source, chunk, None))
+        marks.begin("graph.inbox_wait", id(chunk))
         inbox.counts[source] += 1
         inbox.wake.set()
         graph.eos_wake.set()
@@ -1015,6 +1018,7 @@ class SessionGraphRunner(CoordinatorSessions):
                 and wire_size(replace(chunk, seq=seq).to_dict()) > max_chunk_bytes
             ):
                 inbox.queued.popleft()
+                marks.end("graph.inbox_wait", id(chunk))
                 inbox.counts[source] -= 1
                 inbox.wake.set()
                 seq = await self.append_fragments(graph, name, chunk, seq)
@@ -1030,6 +1034,7 @@ class SessionGraphRunner(CoordinatorSessions):
             else:
                 # Note (Junnan Li): The append completes without yielding, so the head is still the chunk it took.
                 inbox.queued.popleft()
+                marks.end("graph.inbox_wait", id(chunk))
                 inbox.counts[source] -= 1
                 inbox.wake.set()
                 if client_seq is not None:
