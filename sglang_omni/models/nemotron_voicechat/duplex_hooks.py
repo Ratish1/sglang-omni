@@ -252,7 +252,7 @@ class CodecHooks(SessionHooks):
         }
         # note (ratish): The reply keeps the turn its input names, as on a graph that numbers the replies, and is the session's one reply otherwise.
         turn = SESSION_REPLY_TURN if chunk.turn is None else chunk.turn
-        if not state.is_turn_open and (pcm or payload.data["text"]):
+        if not state.is_turn_open:
             state.is_turn_open = True
             context.emit(
                 TimedChunk(
