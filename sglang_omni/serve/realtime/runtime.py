@@ -791,11 +791,11 @@ class SessionRuntime:
                     unit = replace(unit, eos=False)
                 else:
                     pass
+                # note (ratish): A natural finish gives the adapter no empty last unit; its tail follows the drain.
+                is_processed = not (is_natural_finish and not unit.real_samples)
                 try:
                     consumption = (
-                        0
-                        if is_natural_finish and not unit.real_samples
-                        else await self.adapter.process(unit)
+                        await self.adapter.process(unit) if is_processed else 0
                     )
                 finally:
                     self.is_unit_in_flight = False
@@ -861,13 +861,16 @@ class SessionRuntime:
                     pass
                 if self.close_task is not None:
                     pass
-                elif self.read_unit_count:
-                    self.read_unit_count = max(0, self.read_unit_count - 1)
-                    for unit_receipt_envelope in receipts:
-                        self.output_buffer.enqueue(unit_receipt_envelope)
-                else:
+                elif is_processed and not self.read_unit_count:
                     # note (ratish): The unit's receipt follows the output its reader has not reached yet.
                     self.unread_unit_receipts.append(receipts)
+                elif self.unread_unit_receipts:
+                    # note (ratish): A unit the adapter was not given has no output to follow, so its receipt goes behind the last one waiting.
+                    self.unread_unit_receipts[-1].extend(receipts)
+                else:
+                    self.read_unit_count -= int(is_processed)
+                    for unit_receipt_envelope in receipts:
+                        self.output_buffer.enqueue(unit_receipt_envelope)
                 if not is_input_terminal:
                     self.input_ready.set()
                 elif self.close_task is not None:
