@@ -18,7 +18,7 @@ from sglang_omni.models.tools.runner import ToolRunner
 from sglang_omni.models.tools.session import ToolHooks
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import TOOL, TOOL_CALL, TOOL_RESPONSE
+from sglang_omni.proto.streams import TOOL, TOOL_CALL, TOOL_RESPONSE, VOICE_UNIT
 from sglang_omni.scheduling.session import SessionContext
 
 
@@ -279,8 +279,8 @@ def test_codec_preserves_reply_turn_separately_from_call_ids(reply_turn) -> None
     assert [chunk.turn for chunk in emitted] == [reply_turn] * 4
     assert tool_chunks[1].payload["calls"][0]["id"] == "call_2_0"
     assert [chunk.format for chunk in emitted if chunk.format != TOOL_CALL] == [
-        "voicechat",
-        "voicechat",
+        VOICE_UNIT,
+        VOICE_UNIT,
     ]
 
     assert [chunk.t_start_ms for chunk in emitted] == [8000, 8000, 8080, 8080]

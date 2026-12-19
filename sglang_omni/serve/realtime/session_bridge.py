@@ -479,7 +479,10 @@ class SessionBridge(InteractionAdapter):
                             await self.output_sink(event, unit)
                     else:
                         pass
-                    await self.output_sink(UnitRead())
+                    if self.reads_at_send_pace:
+                        await self.output_sink(UnitRead())
+                    else:
+                        pass
                 else:
                     pass
             if not self.is_closing:
