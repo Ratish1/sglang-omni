@@ -13,11 +13,11 @@ from sglang_omni.client.client import Client
 from sglang_omni.pipeline.session_delivery import split_audio
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import OutputChunk, SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import PCM16, PCM16_STEREO
-from sglang_omni.serve.realtime.adapters import CoordinatorAdapter
+from sglang_omni.proto.streams import PCM16, PCM16_STEREO, AudioPort, SessionPorts
 from sglang_omni.serve.realtime.control import Drained
 from sglang_omni.serve.realtime.negotiation import SessionNegotiation
 from sglang_omni.serve.realtime.runtime import SessionRuntime
+from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import (
     Capabilities,
     Envelope,
@@ -49,7 +49,7 @@ class RecordingCoordinator(FakeSessionClient):
         ready_run_id: str | None = None,
         done: asyncio.Future[None] | None = None,
     ) -> int:
-        return await super().append_session(session_identity, chunk)
+        return await super().append_session(session_identity, chunk, done)
 
 
 def negotiation(capabilities: Capabilities) -> SessionNegotiation:
@@ -203,15 +203,17 @@ async def test_a_stereo_append_must_hold_whole_frames():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("channels", "chunk_format"), [(1, PCM16), (2, PCM16_STEREO)])
-async def test_the_coordinator_adapter_names_the_negotiated_layout(
-    channels: int, chunk_format: str
-):
+async def test_the_bridge_names_the_negotiated_layout(channels: int, chunk_format: str):
     coordinator = RecordingCoordinator()
-    adapter = CoordinatorAdapter(
+    adapter = SessionBridge(
         Client(coordinator),
+        SessionPorts(
+            input=(AudioPort(PCM16, SAMPLE_RATE),),
+            output=None,
+            unit_ms=NATIVE_UNIT_MS,
+            answers_units=True,
+        ),
         request_builder=lambda config: OmniRequest(inputs=None),
-        output_converter=lambda output: [],
-        atomic_consumption=True,
     )
     input_format = STEREO_FORMAT if channels == 2 else MONO_FORMAT
 

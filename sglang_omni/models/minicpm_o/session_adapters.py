@@ -5,6 +5,7 @@ import json
 import logging
 from array import array
 from dataclasses import dataclass, field, replace
+from functools import partial
 from hashlib import sha256
 from itertools import compress
 
@@ -46,10 +47,13 @@ from sglang_omni.proto.session import OutputChunk, SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import (
     CONTROL,
     INTERRUPT,
+    PCM16,
     PCM16_BYTES_PER_SAMPLE,
     SESSION_CONTROL,
     TOOL_RESPONSE,
     TRUNCATE,
+    AudioPort,
+    SessionPorts,
     control_type,
 )
 from sglang_omni.proto.tools import ToolResponse, tool_response_chunk, tool_responses_of
@@ -59,7 +63,6 @@ from sglang_omni.scheduling.sglang_backend.ar_session import (
 )
 from sglang_omni.scheduling.sglang_backend.history_cut import HistoryCut
 from sglang_omni.scheduling.sglang_backend.request_data import EmbeddingSpan
-from sglang_omni.serve.realtime.adapters import CoordinatorAdapter
 from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
@@ -70,6 +73,8 @@ from sglang_omni.serve.realtime.output import (
     ResponseStatus,
     ResponseWriter,
 )
+from sglang_omni.serve.realtime.schema import SessionConfiguration
+from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import (
     Capabilities,
     ProtocolError,
@@ -878,14 +883,60 @@ class OutputConverter:
         return events
 
 
-class RealtimeAdapter(CoordinatorAdapter):
-    """The coordinator adapter with the client stop, the client truncate and the client's answers to the calls of a native duplex reply."""
+PORTS = SessionPorts(
+    input=(AudioPort(PCM16, SAMPLE_RATE),),
+    output=AudioPort(PCM16, OUTPUT_SAMPLE_RATE),
+    unit_ms=UNIT_MS,
+    answers_units=True,
+)
 
-    output_converter: OutputConverter
+
+def build_session_request(
+    config: MiniCPMODuplexPipelineConfig, session: SessionConfiguration
+) -> OmniRequest:
+    extension = session.get("sglang", {})
+    return OmniRequest(
+        None,
+        params={
+            "instructions": session.get("instructions")
+            or "Streaming Omni Conversation.",
+            **config.sampling.model_dump(),
+            **extension.get("sampling", {}),
+            **{
+                field: reference.data
+                for field in ("reference_audio", "tts_reference_audio")
+                if (reference := extension.get(field)) is not None
+            },
+            "max_slice_nums": extension.get(
+                "max_slice_nums", config.vision.max_slice_nums
+            ),
+        },
+    )
+
+
+class RealtimeAdapter(SessionBridge):
+    """The bridge with the client stop, the client truncate and the client's answers to the calls of a native duplex reply, which its converter records unit by unit."""
+
+    # note (ratish): A stop, a truncate and the tail read the converter's record of the reply, so a unit is done here only once its output has been read.
+    reads_at_send_pace = False
+
+    def __init__(self, client: Client, config: MiniCPMODuplexPipelineConfig) -> None:
+        self.output_converter = OutputConverter()
+        super().__init__(
+            client, PORTS, request_builder=partial(build_session_request, config)
+        )
+        self.projections[("voice", None)] = self.output_converter
+
+    async def process(self, unit: Unit) -> int:
+        sequence = self.next_input_sequence
+        consumed_samples = await super().process(unit)
+        while sequence in self.units:
+            self.unit_read.clear()
+            await self.unit_read.wait()
+        return consumed_samples
 
     async def finish_tail(self, last_unit: Unit, max_tail_units: int) -> None:
         """Feed bounded silence so the reply can end without more client audio."""
-        assert self.input_sample_rate_hz is not None
         next_unit_index = last_unit.index + (1 if last_unit.real_samples else 0)
         last_input_unit_index = (
             last_unit.index
@@ -1034,37 +1085,6 @@ def build_realtime_deployment(
     client: Client, config: MiniCPMODuplexPipelineConfig
 ) -> RealtimeDeployment:
 
-    def factory() -> RealtimeAdapter:
-        return RealtimeAdapter(
-            client,
-            request_builder=lambda session: OmniRequest(
-                None,
-                params={
-                    "instructions": session.get("instructions")
-                    or "Streaming Omni Conversation.",
-                    **config.sampling.model_dump(),
-                    **session.get("sglang", {}).get("sampling", {}),
-                    **{
-                        field: reference.data
-                        for field in ("reference_audio", "tts_reference_audio")
-                        if (reference := session.get("sglang", {}).get(field))
-                        is not None
-                    },
-                    "max_slice_nums": session.get("sglang", {}).get(
-                        "max_slice_nums", config.vision.max_slice_nums
-                    ),
-                },
-            ),
-            output_converter=OutputConverter(),
-            deliver_partial_audio=config.speech.deliver_partial_audio,
-            defer_output_conversion=(
-                config.speech.stream_decode_chunks
-                and not config.speech.deliver_partial_audio
-            ),
-            input_sample_rate_hz=SAMPLE_RATE,
-            atomic_consumption=True,
-        )
-
     return RealtimeDeployment(
         Capabilities(
             native_unit_ms=UNIT_MS,
@@ -1088,7 +1108,7 @@ def build_realtime_deployment(
             sampling_parameters=tuple(MiniCPMODuplexSampling.model_fields),
             function_names=(DELEGATE_FUNCTION_NAME,),
         ),
-        factory,
+        partial(RealtimeAdapter, client, config),
         limits=runtime_limits_for_pipeline(config),
         max_connections=config.max_sessions,
     )

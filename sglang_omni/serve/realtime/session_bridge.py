@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 
 import numpy as np
@@ -14,6 +15,8 @@ from sglang_omni.admission import ContextExhaustedError, SessionCapacityExhauste
 from sglang_omni.client.client import Client
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import (
+    DEFAULT_IDLE_TIMEOUT_S,
+    ChunkPayload,
     OutputChunk,
     SessionIdentity,
     SessionLimits,
@@ -56,7 +59,6 @@ from sglang_omni.proto.streams import (
     ImagePort,
     SessionPorts,
 )
-from sglang_omni.serve.realtime.adapters import pipeline_limits_with_idle_backup
 from sglang_omni.serve.realtime.constants import CLOSE_REASON_INTERNAL
 from sglang_omni.serve.realtime.output import (
     InputTranscription,
@@ -92,6 +94,21 @@ from sglang_omni.serve.realtime.types import (
 logger = logging.getLogger(__name__)
 
 PCM16_SCALE = 32768
+RUNTIME_IDLE_TIMEOUT_PERIODS = 2
+
+
+def pipeline_limits_with_idle_backup(
+    pipeline_limits: SessionLimits, runtime_limits: RuntimeLimits
+) -> SessionLimits:
+    # note (Haiyang Luo): Leave time for runtime idle checks and native cleanup.
+    pipeline_idle_timeout_seconds = max(
+        DEFAULT_IDLE_TIMEOUT_S,
+        pipeline_limits.idle_timeout_s,
+        RUNTIME_IDLE_TIMEOUT_PERIODS * runtime_limits.idle_timeout_s
+        + runtime_limits.cleanup_timeout_s
+        + pipeline_limits.operation_timeout_s,
+    )
+    return replace(pipeline_limits, idle_timeout_s=pipeline_idle_timeout_seconds)
 
 
 def pcm_f32_of(pcm16: bytes) -> bytes:
@@ -261,6 +278,7 @@ class SessionBridge(InteractionAdapter):
         self.input_done: asyncio.Future[None] | None = None
         # note (ratish): The units whose input_done the reader has not reached, by the seq of their audio; an image or a control has a seq of its own.
         self.units: dict[int, Unit] = {}
+        self.unit_read = asyncio.Event()
         self.reader_error: Exception | None = None
         self.is_closing = False
         self.user_count = 0
@@ -340,7 +358,13 @@ class SessionBridge(InteractionAdapter):
         self.input_done = asyncio.get_running_loop().create_future()
         try:
             async with self.append_lock:
-                for image in unit.images:
+                # note (ratish): A native unit is one input, so its camera frames ride in its chunk; a graph's nodes read each frame as an input of its own.
+                payload: ChunkPayload = self.encode_input(unit.pcm)
+                if self.ports.answers_units and unit.images:
+                    payload = {"pcm": payload, "images": list(unit.images)}
+                else:
+                    pass
+                for image in () if self.ports.answers_units else unit.images:
                     await self.append_chunk(
                         TimedChunk(
                             IMAGE,
@@ -359,7 +383,7 @@ class SessionBridge(InteractionAdapter):
                         t_ms,
                         duration_ms,
                         self.next_input_sequence,
-                        self.encode_input(unit.pcm),
+                        payload,
                         format=self.input_format,
                         eos=unit.eos,
                     ),
@@ -443,6 +467,7 @@ class SessionBridge(InteractionAdapter):
                     for event in self.project(output):
                         await self.output_sink(event, unit)
                 elif (unit := self.units.pop(output.input_seq, None)) is not None:
+                    self.unit_read.set()
                     if (
                         unit.eos
                         and self.ports.answers_units
