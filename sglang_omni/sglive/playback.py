@@ -27,7 +27,7 @@ class Playback:
     unpaced: deque[tuple[OutputChunk, int, str]] = field(default_factory=deque)
     output_wake: asyncio.Event = field(default_factory=asyncio.Event)
     output_bytes: int = 0
-    # The outputs a route's node handed over since the client's reader last took one; with no reader they reach max_output_chunks.
+    # The outputs a route's node handed over since the client's reader last took one; with no reader they reach limits.max_output_chunks.
     unread_outputs: int = 0
     pacers: dict[str, DeliveryPacer] = field(default_factory=dict)
     active_reply_turn: int | None = None
