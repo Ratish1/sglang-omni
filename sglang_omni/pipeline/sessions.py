@@ -107,22 +107,13 @@ def admit_input(
             f"input chunk is {encoded_bytes} bytes; max_chunk_bytes is "
             f"{limits.max_chunk_bytes}"
         )
-    else:
-        check_modalities(chunk, limits, modality_end_ms)
-        return chunk, encoded_bytes
-
-
-def check_modalities(
-    chunk: TimedChunk, limits: SessionLimits, modality_end_ms: dict[str, float]
-) -> None:
-    """A chunk of a new modality fits within max_modalities."""
-    if (
+    elif (
         chunk.modality not in modality_end_ms
         and len(modality_end_ms) >= limits.max_modalities
     ):
         raise QueueFullError()
     else:
-        pass
+        return chunk, encoded_bytes
 
 
 def output_chunk(output: OutputChunk) -> TimedChunk:
@@ -887,7 +878,13 @@ class CoordinatorSessions:
         else:
             pass
         check_timing(item.chunk, None)
-        check_modalities(item.chunk, session.limits, session.modality_end_ms)
+        if (
+            item.chunk.modality not in session.modality_end_ms
+            and len(session.modality_end_ms) >= session.limits.max_modalities
+        ):
+            raise QueueFullError()
+        else:
+            pass
         session.modality_end_ms[item.chunk.modality] = (
             item.chunk.t_start_ms + item.chunk.duration_ms
         )
