@@ -7,7 +7,7 @@ import io
 import secrets
 import sys
 import wave
-from collections.abc import AsyncIterator
+from collections import deque
 from functools import partial
 
 from sglang_omni.client.client import Client
@@ -34,6 +34,7 @@ from sglang_omni.serve.realtime.types import (
     Capabilities,
     RuntimeLimits,
     Unit,
+    read_outputs,
 )
 
 # Note (Junnan Li): The widest seed HaruSampling accepts.
@@ -93,8 +94,8 @@ class HaruRealtimeAdapter(SessionBridge):
         session_limits: SessionLimits | None = None,
     ) -> None:
         self.publish_first_frame = pipeline_config.sampling.speak_first
-        self.initial_events: list[OutputEvent] = []
-        self.first_unit_appended = asyncio.Event()
+        self.initial_events: deque[OutputEvent] = deque()
+        self.has_first_unit = False
         self.is_cancel_pending = False
         super().__init__(
             client,
@@ -103,46 +104,58 @@ class HaruRealtimeAdapter(SessionBridge):
             request_builder=partial(build_session_request, pipeline_config),
         )
 
-    async def open(self, session_id: str, config: SessionConfiguration) -> None:
+    async def open(
+        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+    ) -> None:
         self.publish_first_frame = (
             config.get("sglang", {})
             .get("sampling", {})
             .get("speak_first", self.publish_first_frame)
         )
-        await super().open(session_id, config)
+        await super().open(session_id, config, wake)
         # Note (wbn): Frame zero comes from prompt prefill, before any caller samples.
         await super().process(Unit(index=0, start_sample=0, pcm=b"", real_samples=0))
-        self.output_stream = super().outputs()
-        async for event, _ in self.output_stream:
-            if isinstance(event, UnitRead):
+        while True:
+            produced = super().take_output()
+            if produced is None:
+                wake.clear()
+                await wake.wait()
+            elif isinstance(produced[0], UnitRead):
                 break
             else:
-                self.initial_events.append(event)
+                self.initial_events.append(produced[0])
 
-    async def outputs(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
-        """Frame zero first, at once when the model speaks first and otherwise with the first caller unit, then the stream open read it from."""
-        if not self.publish_first_frame:
-            await self.first_unit_appended.wait()
+    def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
+        """Frame zero first, at once when the model speaks first and otherwise with the first caller unit, then the session's output."""
+        if self.initial_events:
+            if self.publish_first_frame or self.has_first_unit:
+                return self.initial_events.popleft(), None
+            else:
+                return None
         else:
             pass
-        while self.initial_events:
-            yield self.initial_events.pop(0), None
-        async for event, unit in self.output_stream:
-            if (
-                isinstance(event, UnitRead)
-                and unit is not None
-                and unit.eos
-                and self.response.response_id is not None
-            ):
-                # The model's stream has no end of its own, so the reply open at the input's end ends here.
-                for finished in self.response.finish("completed", "stop"):
-                    yield finished, unit
-            else:
-                pass
-            yield event, unit
+        produced = super().take_output()
+        if (
+            produced is not None
+            and isinstance(produced[0], UnitRead)
+            and produced[1] is not None
+            and produced[1].eos
+            and self.response.response_id is not None
+        ):
+            # The model's stream has no end of its own, so the reply open at the input's end ends here.
+            unit = produced[1]
+            finished = [
+                (event, unit) for event in self.response.finish("completed", "stop")
+            ]
+            self.ready_outputs.extendleft(reversed([*finished, produced]))
+            return self.ready_outputs.popleft()
+        else:
+            return produced
 
     async def process(self, unit: Unit) -> int:
-        self.first_unit_appended.set()
+        self.has_first_unit = True
+        assert self.wake is not None
+        self.wake.set()
         return await super().process(unit)
 
     def project(self, output: OutputChunk) -> list[OutputEvent]:
@@ -164,8 +177,8 @@ async def warm_up(
     """Step every frame batch size up to max_sessions, and prompts beside the frames of open conversations, before admission."""
     max_sessions = pipeline_config.max_sessions
 
-    async def read_output(adapter: HaruRealtimeAdapter) -> None:
-        async for event, _ in adapter.outputs():
+    async def read_output(adapter: HaruRealtimeAdapter, wake: asyncio.Event) -> None:
+        async for event, _ in read_outputs(adapter, wake):
             if isinstance(event, TurnFailure):
                 raise RuntimeError(event.message)
             else:
@@ -218,8 +231,9 @@ async def warm_up(
 
     try:
         for index, adapter in enumerate(adapters):
-            await adapter.open(f"haru-warmup-{index}", session)
-            readers.append(asyncio.create_task(read_output(adapter)))
+            wake = asyncio.Event()
+            await adapter.open(f"haru-warmup-{index}", session, wake)
+            readers.append(asyncio.create_task(read_output(adapter, wake)))
             joined.append(asyncio.create_task(step_until_all_joined(index)))
         await asyncio.gather(*joined)
         for batch_size in range(1, max_sessions + 1):

@@ -11,6 +11,15 @@ class SessionIdleTimeoutError(TimeoutError):
         super().__init__(f"no session input for {idle_timeout_s:g} s")
 
 
+class SessionEndedError(RuntimeError):
+    """A session's output was asked for after the session closed without an error."""
+
+    MESSAGE = "session output stream closed"
+
+    def __init__(self, message: str = MESSAGE) -> None:
+        super().__init__(message)
+
+
 class SessionOutputBudgetError(RuntimeError):
     """The session output queue is at capacity."""
 

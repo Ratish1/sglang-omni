@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections import deque
+from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
 
@@ -83,6 +84,7 @@ from sglang_omni.serve.realtime.types import (
     DEFAULT_SAMPLE_RATE_HZ,
     Capabilities,
     InteractionAdapter,
+    OutputEnded,
     ProtocolError,
     RuntimeLimits,
     Unit,
@@ -274,6 +276,10 @@ class SessionBridge(InteractionAdapter):
         # note (ratish): The units whose input_done the reader has not reached, by the seq of their audio; an image or a control has a seq of its own.
         self.units: dict[int, Unit] = {}
         self.unit_read = asyncio.Event()
+        # The session's next output as the Client hands it over, the events projected from it that the sender has not taken, and the wake the sender waits on.
+        self.take_session_output: Callable[[], OutputChunk | None] | None = None
+        self.ready_outputs: deque[tuple[OutputEvent, Unit | None]] = deque()
+        self.wake: asyncio.Event | None = None
         self.reader_error: Exception | None = None
         self.is_closing = False
         self.user_count = 0
@@ -297,7 +303,9 @@ class SessionBridge(InteractionAdapter):
         self.limits = pipeline_limits_with_idle_backup(self.limits, runtime_limits)
         self.client_output_bytes = runtime_limits.max_output_bytes
 
-    async def open(self, session_id: str, config: SessionConfiguration) -> None:
+    async def open(
+        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+    ) -> None:
         negotiated_rate = config["audio"]["input"]["format"]["rate"]
         if negotiated_rate != self.ports.audio_input.sample_rate_hz:
             raise ValueError(
@@ -323,6 +331,11 @@ class SessionBridge(InteractionAdapter):
                 "priority_output_control", False
             ),
             client_output_bytes=self.client_output_bytes,
+            output_wake=wake,
+        )
+        self.wake = wake
+        self.take_session_output = self.client.session_output_taker(
+            self.session_identity
         )
 
     async def append_chunk(self, chunk: TimedChunk, unit: Unit | None = None) -> None:
@@ -445,47 +458,55 @@ class SessionBridge(InteractionAdapter):
             pass
         self.params = params
 
-    async def outputs(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
-        """The session's output as the events the client reads, each with the unit it answers; the connection's sender takes the next only after it sent the last, so the Session's queue is the one in front of the client."""
-        assert self.session_identity is not None
-        try:
-            async for output in self.client.session_outputs(self.session_identity):
-                if output.kind != "input_done":
+    def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
+        """The session's next output as the event the client reads, with the unit it answers; the connection's sender takes the next only after it sent the last, so the Session's queue is the one in front of the client."""
+        while not self.ready_outputs:
+            assert self.take_session_output is not None
+            if self.reader_error is None:
+                pass
+            elif self.is_closing:
+                raise OutputEnded
+            else:
+                return None
+            try:
+                output = self.take_session_output()
+                if output is None:
+                    return None
+                elif output.kind != "input_done":
                     unit = (
                         self.units.get(output.input_seq)
                         if self.ports.answers_units
                         else None
                     )
-                    for event in self.project(output):
-                        yield event, unit
+                    self.ready_outputs.extend(
+                        (event, unit) for event in self.project(output)
+                    )
                 elif (unit := self.units.pop(output.input_seq, None)) is not None:
                     self.unit_read.set()
-                    yield UnitRead(), unit
+                    self.ready_outputs.append((UnitRead(), unit))
                 else:
                     pass
-            if not self.is_closing:
-                raise RuntimeError("session output stream closed")
-            else:
-                pass
-        except Exception as exc:
-            if ContextExhaustedError.matches(exc):
-                code = ContextExhaustedError.CODE
-            elif SessionCapacityExhaustedError.matches(exc):
-                code = SessionCapacityExhaustedError.CODE
-            else:
-                code = failure_code(exc)
-            if code == CLOSE_REASON_INTERNAL:
-                logger.exception("Session bridge output failed")
-            else:
-                pass
-            self.reader_error = exc
-            self.unit_read.set()
-            if self.input_done is not None and not self.input_done.done():
-                self.input_done.set_exception(exc)
-            elif not self.is_closing:
-                yield TurnFailure("server_error", code, str(exc)), None
-            else:
-                pass
+            except Exception as exc:
+                if self.is_closing:
+                    raise OutputEnded from exc
+                elif ContextExhaustedError.matches(exc):
+                    code = ContextExhaustedError.CODE
+                elif SessionCapacityExhaustedError.matches(exc):
+                    code = SessionCapacityExhaustedError.CODE
+                else:
+                    code = failure_code(exc)
+                if code == CLOSE_REASON_INTERNAL:
+                    logger.exception("Session bridge output failed")
+                else:
+                    pass
+                self.reader_error = exc
+                self.unit_read.set()
+                if self.input_done is not None and not self.input_done.done():
+                    self.input_done.set_exception(exc)
+                    return None
+                else:
+                    return TurnFailure("server_error", code, str(exc)), None
+        return self.ready_outputs.popleft()
 
     def project(self, output: OutputChunk) -> list[OutputEvent]:
         projection = self.projections.get((output.modality, output.format))
@@ -728,7 +749,14 @@ class SessionBridge(InteractionAdapter):
 
     async def close(self) -> None:
         self.is_closing = True
-        if self.session_identity is not None:
-            await self.client.close_session(self.session_identity)
-        else:
-            pass
+        try:
+            if self.session_identity is not None:
+                await self.client.close_session(self.session_identity)
+            else:
+                pass
+        finally:
+            if self.wake is not None:
+                # A reader waiting for output learns of the close.
+                self.wake.set()
+            else:
+                pass

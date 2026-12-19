@@ -139,8 +139,9 @@ class Client:
         tentative_barge_in: bool = False,
         notifies_output_control: bool = False,
         client_output_bytes: int | None = None,
+        output_wake: asyncio.Event | None = None,
     ) -> SessionIdentity:
-        """Open the Session the pipeline declares."""
+        """Open the Session the pipeline declares; output_wake is set whenever an output may leave, for a reader that takes with session_output_taker."""
         return await self.coordinator.open_session(
             request,
             limits=limits,
@@ -148,6 +149,7 @@ class Client:
             tentative_barge_in=tentative_barge_in,
             notifies_output_control=notifies_output_control,
             client_output_bytes=client_output_bytes,
+            output_wake=output_wake,
         )
 
     async def append_session(
@@ -171,6 +173,11 @@ class Client:
         self, session_identity: SessionIdentity
     ) -> AsyncIterator[OutputChunk]:
         return self.coordinator.session_outputs(session_identity)
+
+    def session_output_taker(
+        self, session_identity: SessionIdentity
+    ) -> Callable[[], OutputChunk | None]:
+        return self.coordinator.session_output_taker(session_identity)
 
     async def control_session(
         self,

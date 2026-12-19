@@ -40,6 +40,8 @@ class Playback:
     is_closed: bool = False
     # note (ratish): A pacer cuts held audio at the horizon of its release, so it releases only when its queue changed or its first held output is due, which lets at least MIN_SLICE_MS more leave.
     changed_pacers: set[str] = field(default_factory=set)
+    # The timer that sets output_wake when the first held output of a pacer may leave.
+    timer: asyncio.TimerHandle | None = None
 
     def release_hold(self, turn: int | None) -> bool:
         if turn is not None and self.held_turn == turn:
@@ -166,23 +168,26 @@ class Playback:
                 return output, size, name
             else:
                 pass
-        return None
-
-    async def wait(self) -> None:
-        """Return at the wake, or once the first held output of a pacer may leave."""
-        loop = asyncio.get_running_loop()
-        now = loop.time()
         delays_s = [
             delay_s
             for delay_s in (pacer.delay_s(now) for pacer in self.pacers.values())
             if delay_s is not None
         ]
-        if delays_s and not self.output_wake.is_set():
-            timer = loop.call_later(min(delays_s), self.output_wake.set)
-            await self.output_wake.wait()
-            timer.cancel()
+        if delays_s:
+            if self.timer is not None:
+                self.timer.cancel()
+            else:
+                pass
+            self.timer = asyncio.get_running_loop().call_later(
+                min(delays_s), self.output_wake.set
+            )
         else:
-            await self.output_wake.wait()
+            pass
+        return None
+
+    async def wait(self) -> None:
+        """Return at the wake: an output arrived, or take found a held output that may leave by now."""
+        await self.output_wake.wait()
         self.output_wake.clear()
 
     def close(self) -> None:
@@ -195,6 +200,10 @@ class Playback:
         self.notices.clear()
         self.output_bytes = 0
         self.is_closed = True
+        if self.timer is not None:
+            self.timer.cancel()
+        else:
+            pass
         self.output_wake.set()
 
     def offer(

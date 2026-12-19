@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import asdict, dataclass
 from typing import Protocol, get_args
@@ -311,21 +312,44 @@ class Envelope:
     output_modalities: tuple[str, ...] | None = None
 
 
+class OutputEnded(Exception):
+    """An adapter was asked for output after it closed."""
+
+
 class OutputQueue:
-    """The outputs an adapter makes while it processes a unit, in order, for its outputs() to hand on: called with an event and its unit, and told when a unit's output is complete."""
+    """The outputs an adapter makes while it processes a unit, in order, for its take_output to hand on: called with an event and its unit, and told when a unit's output is complete. wake is the wake its adapter was opened with."""
 
     def __init__(self) -> None:
-        self.queue: asyncio.Queue[tuple[OutputEvent, Unit | None]] = asyncio.Queue()
+        self.items: deque[tuple[OutputEvent, Unit | None]] = deque()
+        self.wake: asyncio.Event | None = None
 
     async def __call__(self, event: OutputEvent, unit: Unit | None = None) -> None:
-        self.queue.put_nowait((event, unit))
+        self.put(event, unit)
+
+    def put(self, event: OutputEvent, unit: Unit | None) -> None:
+        assert self.wake is not None
+        self.items.append((event, unit))
+        self.wake.set()
 
     def finish_unit(self, unit: Unit) -> None:
-        self.queue.put_nowait((UnitRead(), unit))
+        self.put(UnitRead(), unit)
 
-    async def take(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
+    def take(self) -> tuple[OutputEvent, Unit | None] | None:
+        return self.items.popleft() if self.items else None
+
+
+async def read_outputs(
+    adapter: InteractionAdapter, wake: asyncio.Event
+) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
+    """An open adapter's outputs for a reader with no connection, read as the connection's sender reads them, until the adapter closes."""
+    try:
         while True:
-            yield await self.queue.get()
+            while (produced := adapter.take_output()) is not None:
+                yield produced
+            wake.clear()
+            await wake.wait()
+    except OutputEnded:
+        return
 
 
 class InteractionAdapter:
@@ -334,11 +358,14 @@ class InteractionAdapter:
     def set_limits(self, limits: RuntimeLimits) -> None:
         pass
 
-    def outputs(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
-        """The adapter's output for the connection's sender to take, one at a time, each with the unit that produced it."""
+    def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
+        """The adapter's next output with the unit that produced it, if one is ready; the connection's sender takes one at a time and never waits here."""
         raise NotImplementedError
 
-    async def open(self, session_id: str, config: SessionConfiguration) -> None:
+    async def open(
+        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+    ) -> None:
+        """Open the session; the adapter sets wake whenever take_output may have something."""
         raise NotImplementedError
 
     async def process(self, unit: Unit) -> int | tuple[int, int]:

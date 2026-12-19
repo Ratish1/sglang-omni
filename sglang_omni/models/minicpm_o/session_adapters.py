@@ -4,7 +4,6 @@
 import json
 import logging
 from array import array
-from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from functools import partial
 from hashlib import sha256
@@ -783,18 +782,26 @@ class RealtimeAdapter(SessionBridge):
             self.uncommitted_bytes += size_bytes
             return []
 
-    async def outputs(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
+    def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
         """The bridge's output, with a committed unit's output released once the sender has taken the unit's input_done, so a unit that fails first leaves nothing."""
-        async for event, unit in super().outputs():
-            if isinstance(event, UnitRead):
-                committed = self.uncommitted_outputs
-                self.uncommitted_outputs, self.uncommitted_bytes = [], 0
-                for output in committed:
-                    for committed_event in super().project(output):
-                        yield committed_event, unit
-            else:
-                pass
-            yield event, unit
+        produced = super().take_output()
+        if (
+            produced is None
+            or not isinstance(produced[0], UnitRead)
+            or not self.uncommitted_outputs
+        ):
+            return produced
+        else:
+            unit = produced[1]
+            committed = self.uncommitted_outputs
+            self.uncommitted_outputs, self.uncommitted_bytes = [], 0
+            released = [
+                (event, unit)
+                for output in committed
+                for event in super().project(output)
+            ]
+            self.ready_outputs.extendleft(reversed([*released, produced]))
+            return self.ready_outputs.popleft()
 
     def is_stopped(self, output: OutputChunk) -> bool:
         reply = self.reply

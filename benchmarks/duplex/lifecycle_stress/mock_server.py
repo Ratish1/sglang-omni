@@ -147,7 +147,7 @@ class EchoAdapter(InteractionAdapter):
     reply_so_far: str = ""
     cancel_requested: asyncio.Event = field(default_factory=asyncio.Event)
 
-    def outputs(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
+    def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
         return self.output_sink.take()
 
     def end_response(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
@@ -162,7 +162,10 @@ class EchoAdapter(InteractionAdapter):
                 ),
             ]
 
-    async def open(self, session_id: str, config: SessionConfiguration) -> None:
+    async def open(
+        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+    ) -> None:
+        self.output_sink.wake = wake
         # note (Yi Zhao): a model server whose queue is full rejects session.update this way and keeps the socket open.
         if self.slots is not None and self.slots.in_use >= self.slots.limit:
             raise QueueFullError()
@@ -254,10 +257,12 @@ class SpeechTurnAdapter(InteractionAdapter):
     # note (Yi Zhao): None while no reply is in progress; the reply advances with the input, not with the clock, so a test decides exactly where speech meets it.
     deltas_sent: int | None = None
 
-    async def open(self, session_id: str, config: SessionConfiguration) -> None:
-        pass
+    async def open(
+        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+    ) -> None:
+        self.output_sink.wake = wake
 
-    def outputs(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
+    def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
         return self.output_sink.take()
 
     def end_response(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:

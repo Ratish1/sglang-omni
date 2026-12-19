@@ -120,11 +120,6 @@ class SessionRuntime:
         # note (ratish): For an adapter that reads at the pace of the send: the receipts of the units the adapter has processed and its reader has not reached, and the units its reader reached first.
         self.unread_unit_receipts: deque[list[Envelope]] = deque()
         self.read_unit_count = 0
-        # note (ratish): The open adapter's output, which the connection's sender takes.
-        self.output_stream: AsyncIterator[tuple[OutputEvent, Unit | None]] | None = None
-        self.next_output: (
-            asyncio.Future[tuple[OutputEvent, Unit | None] | None] | None
-        ) = None
         self.is_input_ended = False
         self.end_event_id: str | None = None
         self.command_lock = asyncio.Lock()
@@ -201,47 +196,28 @@ class SessionRuntime:
             return False
 
     async def outputs(self) -> AsyncIterator[Envelope]:
-        """What the connection sends, in order: what is queued (replies, receipts, closing events), then the adapter's next output, which is taken only once the queue is sent, so the adapter's Session holds what waits for the client. The read of the adapter's next output is the session's own, so a sender that leaves loses none."""
+        """What the connection sends, in order: what is queued (replies, receipts, closing events), then the adapter's next output, taken only once the queue is sent, so the adapter's Session holds what waits for the client. One wake covers both: the queue sets it and so does the adapter's Session."""
         while True:
             while (envelope := self.output_buffer.dequeue()) is not None:
                 yield envelope
             if self.state == "CLOSED":
                 return
-            elif (
-                self.next_output is None
-                and self.output_stream is not None
-                and self.state == "OPEN"
-            ):
-                self.next_output = asyncio.ensure_future(
-                    anext(self.output_stream, None)
-                )
+            elif self.state == "OPEN" and self.close_task is None:
+                assert self.adapter is not None
+                try:
+                    produced = self.adapter.take_output()
+                    if produced is None:
+                        pass
+                    else:
+                        await self.emit(*produced)
+                        continue
+                except Exception as exc:
+                    self.fail_for(exc, "output")
+                    continue
             else:
                 pass
             self.output_buffer.output_ready.clear()
-            queued = asyncio.ensure_future(self.output_buffer.output_ready.wait())
-            try:
-                await asyncio.wait(
-                    (
-                        {queued}
-                        if self.next_output is None
-                        else {queued, self.next_output}
-                    ),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-            finally:
-                queued.cancel()
-            if self.next_output is not None and self.next_output.done():
-                read, self.next_output = self.next_output, None
-                try:
-                    produced = None if read.cancelled() else read.result()
-                    if produced is None:
-                        self.output_stream = None
-                    else:
-                        await self.emit(*produced)
-                except Exception as exc:
-                    self.fail_for(exc, "output")
-            else:
-                pass
+            await self.output_buffer.output_ready.wait()
 
     async def emit(self, event: OutputEvent, unit: Unit | None = None) -> None:
         if self.state != "OPEN":
@@ -314,7 +290,6 @@ class SessionRuntime:
                     return
                 else:
                     pass
-                self.output_stream = adapter.outputs()
                 self.state = "OPEN"
                 self.mark_activity()
                 self.pump_task = asyncio.create_task(self.pump())
@@ -359,7 +334,9 @@ class SessionRuntime:
         """Open the adapter and clean up if admission fails."""
         try:
             await asyncio.wait_for(
-                adapter.open(self.session_id, candidate),
+                adapter.open(
+                    self.session_id, candidate, self.output_buffer.output_ready
+                ),
                 self.limits.cleanup_timeout_s,
             )
             return True
@@ -992,10 +969,6 @@ class SessionRuntime:
         except Exception as exc:
             cleanup_error = exc
         finally:
-            if self.next_output is not None:
-                self.next_output.cancel()
-            else:
-                pass
             try:
                 await cancel_local_tasks(
                     [self.pump_task, self.watchdog_task], self.limits.cleanup_timeout_s

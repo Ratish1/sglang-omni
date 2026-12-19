@@ -404,6 +404,7 @@ class CoordinatorSessions:
         tentative_barge_in: bool = False,
         notifies_output_control: bool = False,
         client_output_bytes: int | None = None,
+        output_wake: asyncio.Event | None = None,
     ) -> SessionIdentity:
         """Open an explicit route, or else the pipeline's declared Session, before accepting input.
 
@@ -433,6 +434,7 @@ class CoordinatorSessions:
                     tentative_barge_in=tentative_barge_in,
                     notifies_output_control=notifies_output_control,
                     client_output_bytes=client_output_bytes,
+                    output_wake=output_wake,
                 )
             except QueueFullError as rejection:
                 if not session_close_wake.is_set() and not self.has_closing_sessions():
@@ -600,6 +602,12 @@ class CoordinatorSessions:
     ) -> AsyncIterator[OutputChunk]:
         """What the client of a conversation hears, for one consumer; a consumer that leaves closes the conversation."""
         return self.graph_outputs(self.get_graph(session_identity))
+
+    def session_output_taker(
+        self, session_identity: SessionIdentity
+    ) -> Callable[[], OutputChunk | None]:
+        """What the client of a conversation hears, for one reader that takes without waiting; see graph_output_taker."""
+        return self.graph_output_taker(self.get_graph(session_identity))
 
     async def take_node_outputs(self, session: Session) -> AsyncIterator[OutputChunk]:
         """A node's outputs for the one router of its conversation; a router that leaves closes the node."""

@@ -46,6 +46,7 @@ from sglang_omni.serve.realtime.types import (
     ProtocolError,
     RuntimeLimits,
     Unit,
+    read_outputs,
 )
 
 SAMPLING_PARAMETERS = ("temperature", "top_k", "seed", "magenta_rt3")
@@ -167,8 +168,10 @@ async def warm_up(
     """Open max_sessions sessions and step every batch size up to it before admission."""
     max_sessions = pipeline_config.max_sessions
 
-    async def read_output(adapter: MagentaRT3RealtimeAdapter) -> None:
-        async for event, _ in adapter.outputs():
+    async def read_output(
+        adapter: MagentaRT3RealtimeAdapter, wake: asyncio.Event
+    ) -> None:
+        async for event, _ in read_outputs(adapter, wake):
             if isinstance(event, TurnFailure):
                 raise RuntimeError(event.message)
             else:
@@ -204,8 +207,9 @@ async def warm_up(
 
     try:
         for index, adapter in enumerate(adapters):
-            await adapter.open(f"magenta-rt3-warmup-{index}", session)
-            readers.append(asyncio.create_task(read_output(adapter)))
+            wake = asyncio.Event()
+            await adapter.open(f"magenta-rt3-warmup-{index}", session, wake)
+            readers.append(asyncio.create_task(read_output(adapter, wake)))
         for batch_size in range(1, max_sessions + 1):
             for _ in range(WARMUP_UNITS_PER_STREAM):
                 await asyncio.gather(*(step_unit(index) for index in range(batch_size)))
