@@ -511,6 +511,7 @@ async def test_bridge_interrupt_purges_queued_and_late_audio_before_canonical_te
             )
             assert base64.b64decode(audio_send["delta"]) == expected_pcm
             client.notify_output_control(INTERRUPT, turn=5)
+            await asyncio.sleep(0.01)
             assert [
                 envelope.event for envelope in runtime.output_buffer.priority_envelopes
             ] == [PlaybackControl("resp_0", "interrupt")]
