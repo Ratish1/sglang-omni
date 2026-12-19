@@ -261,7 +261,7 @@ async def test_an_owner_slow_to_take_an_interrupt_holds_neither_the_input_acks_n
         ).format != "text":
             pass
         assert output.payload == {"text": "llm(new)"}
-        assert log.of("append", "llm") == ["text:new"]
+        await wait_until(lambda: log.of("append", "llm") == ["text:new"])
         await outputs.aclose()
 
 
