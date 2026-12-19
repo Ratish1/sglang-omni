@@ -23,6 +23,7 @@ from sglang_omni.pipeline.sessions import (
     finish_input_wait,
     output_chunk,
 )
+from sglang_omni.profiler import nvtx_marks as marks
 from sglang_omni.proto import OmniRequest
 from sglang_omni.proto.session import (
     GRAPH_INPUT,
@@ -740,9 +741,12 @@ class SessionGraphRunner(CoordinatorSessions):
             raise ValueError("input seq must be contiguous within an open index")
         else:
             check_timing(chunk, graph.modality_end_ms)
+        admit_span = marks.start("append.admit")
         chunk, encoded_bytes = admit_input(
             chunk, graph.limits, graph.modality_end_ms, graph.ended_modalities
         )
+        marks.stop(admit_span)
+        targets_span = marks.start("append.targets")
         reading_nodes = graph.graph.reading_nodes(GRAPH_INPUT, chunk.format)
         full = [
             name
@@ -768,6 +772,7 @@ class SessionGraphRunner(CoordinatorSessions):
             count == graph.pending_input_done[seq]
             for seq, count in dropped_inputs.items()
         ) + (0 if reading_nodes else 1)
+        marks.stop(targets_span)
         if any(
             graph.graph.nodes[name].bound(GRAPH_INPUT).overflow == "block"
             for name in full
@@ -819,8 +824,10 @@ class SessionGraphRunner(CoordinatorSessions):
                 pass
             graph.playback.stop_pacing()
         else:
+            put_span = marks.start("append.put")
             for name in reading_nodes:
                 self.put_client_input(graph, name, chunk, encoded_bytes)
+            marks.stop(put_span)
             if chunk.eos:
                 # note (ratish): A route's input ends by modality, and its first EOS ends the pacing of what the client has yet to take.
                 graph.playback.stop_pacing()
@@ -1065,6 +1072,8 @@ class SessionGraphRunner(CoordinatorSessions):
             ):
                 continue
             elif is_published and pacer is not None:
+                marks.end("transit.route", id(output.payload))
+                marks.begin("transit.playback", id(output.payload))
                 graph.playback.offer(name, output, pacer, encoded_bytes)
             elif is_published:
                 graph.playback.reserve_graph_output(name, encoded_bytes)
@@ -1072,6 +1081,8 @@ class SessionGraphRunner(CoordinatorSessions):
                 while graph.playback.is_full():
                     graph.playback.output_wake.clear()
                     await graph.playback.output_wake.wait()
+                marks.end("transit.route", id(output.payload))
+                marks.begin("transit.playback", id(output.payload))
                 graph.playback.unpaced.append((published, encoded_bytes, name))
                 graph.playback.output_wake.set()
                 self.return_turn_end(graph.nodes[name], output)
@@ -1312,6 +1323,8 @@ class SessionGraphRunner(CoordinatorSessions):
                     continue
                 else:
                     output, size, name = item
+                marks.end("transit.playback", id(output.payload))
+                marks.begin("transit.client", id(output.payload))
                 # note (ratish): A paced node's input confirmations wait in unpaced, already published.
                 is_paced = name in graph.playback.pacers and output.kind == "data"
                 if is_paced and any(
