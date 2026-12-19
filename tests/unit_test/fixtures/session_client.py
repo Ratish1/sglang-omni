@@ -26,6 +26,17 @@ from sglang_omni.proto.streams import (
     SessionPorts,
 )
 
+
+def start_sender(adapter, sink) -> asyncio.Task[None]:
+    """Take the adapter's output as the connection's sender does, giving each event and its unit to sink."""
+
+    async def send() -> None:
+        async for event, unit in adapter.outputs():
+            await sink(event, unit)
+
+    return asyncio.create_task(send())
+
+
 PORTS = SessionPorts(
     input=(AudioPort(PCM16, 16000),),
     output=AudioPort(PCM_F32, 24000),

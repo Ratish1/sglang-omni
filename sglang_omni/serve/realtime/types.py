@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Awaitable
+from collections.abc import AsyncIterator, Awaitable
 from dataclasses import asdict, dataclass
 from typing import Protocol, get_args
 
@@ -319,12 +319,12 @@ class OutputSink(Protocol):
 class InteractionAdapter:
     """Adapters override what they support; the runtime never probes for methods."""
 
-    # note (ratish): The adapter's reader takes its Session's next output only after the connection sent the last one, so the Session's queue is the one in front of the client; the runtime gives the wait at admission.
-    reads_at_send_pace = False
-    wait_until_sent: Callable[[], Awaitable[None]] | None = None
-
     def set_limits(self, limits: RuntimeLimits) -> None:
         pass
+
+    def outputs(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]] | None:
+        """The adapter's output for the connection's sender to take, one at a time, each with the unit that produced it; None when the adapter gives all its output through emit."""
+        return None
 
     async def open(
         self, session_id: str, config: SessionConfiguration, emit: OutputSink

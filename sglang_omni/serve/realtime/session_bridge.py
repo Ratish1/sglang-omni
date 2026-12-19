@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from functools import partial
 
@@ -78,7 +78,6 @@ from sglang_omni.serve.realtime.output import (
     UnitRead,
 )
 from sglang_omni.serve.realtime.schema import SessionConfiguration
-from sglang_omni.serve.realtime.task_cleanup import cancel_local_tasks
 from sglang_omni.serve.realtime.types import (
     DEFAULT_SAMPLE_RATE_HZ,
     Capabilities,
@@ -202,8 +201,6 @@ def session_params(config: SessionConfiguration) -> dict[str, object]:
 
 
 class SessionBridge(InteractionAdapter):
-    reads_at_send_pace = True
-
     def __init__(
         self,
         client: Client,
@@ -270,7 +267,6 @@ class SessionBridge(InteractionAdapter):
         }
         self.session_identity: SessionIdentity | None = None
         self.output_sink: OutputSink | None = None
-        self.output_reader_task: asyncio.Task[None] | None = None
         self.params: dict[str, object] = {}
         self.append_lock = asyncio.Lock()
         self.next_input_sequence = 0
@@ -332,7 +328,6 @@ class SessionBridge(InteractionAdapter):
             ),
             client_output_bytes=self.client_output_bytes,
         )
-        self.output_reader_task = asyncio.create_task(self.read_session_outputs())
 
     async def append_chunk(self, chunk: TimedChunk, unit: Unit | None = None) -> None:
         """Append the next input; a unit's audio carries the unit's readiness for the profiler and the future the unit's process waits on."""
@@ -454,8 +449,9 @@ class SessionBridge(InteractionAdapter):
             pass
         self.params = params
 
-    async def read_session_outputs(self) -> None:
-        assert self.session_identity is not None and self.output_sink is not None
+    async def outputs(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
+        """The session's output as the events the client reads, each with the unit it answers; the connection's sender takes the next only after it sent the last, so the Session's queue is the one in front of the client."""
+        assert self.session_identity is not None
         try:
             async for output in self.client.session_outputs(self.session_identity):
                 if output.kind != "input_done":
@@ -465,11 +461,7 @@ class SessionBridge(InteractionAdapter):
                         else None
                     )
                     for event in self.project(output):
-                        await self.output_sink(event, unit)
-                    if self.reads_at_send_pace and self.wait_until_sent is not None:
-                        await self.wait_until_sent()
-                    else:
-                        pass
+                        yield event, unit
                 elif (unit := self.units.pop(output.input_seq, None)) is not None:
                     self.unit_read.set()
                     if (
@@ -479,13 +471,10 @@ class SessionBridge(InteractionAdapter):
                     ):
                         # note (ratish): A native reply ends with its input; the client's end of input is what the reason "stop" names in benchmarks/duplex/oracle.py.
                         for event in self.response.finish("completed", "stop"):
-                            await self.output_sink(event, unit)
+                            yield event, unit
                     else:
                         pass
-                    if self.reads_at_send_pace:
-                        await self.output_sink(UnitRead())
-                    else:
-                        pass
+                    yield UnitRead(), None
                 else:
                     pass
             if not self.is_closing:
@@ -500,7 +489,7 @@ class SessionBridge(InteractionAdapter):
             else:
                 code = failure_code(exc)
             if code == CLOSE_REASON_INTERNAL:
-                logger.exception("Session bridge output reader failed")
+                logger.exception("Session bridge output failed")
             else:
                 pass
             self.reader_error = exc
@@ -508,7 +497,7 @@ class SessionBridge(InteractionAdapter):
             if self.input_done is not None and not self.input_done.done():
                 self.input_done.set_exception(exc)
             elif not self.is_closing:
-                await self.output_sink(TurnFailure("server_error", code, str(exc)))
+                yield TurnFailure("server_error", code, str(exc)), None
             else:
                 pass
 
@@ -741,10 +730,7 @@ class SessionBridge(InteractionAdapter):
 
     async def close(self) -> None:
         self.is_closing = True
-        try:
-            if self.session_identity is not None:
-                await self.client.close_session(self.session_identity)
-            else:
-                pass
-        finally:
-            await cancel_local_tasks([self.output_reader_task], self.cleanup_timeout_s)
+        if self.session_identity is not None:
+            await self.client.close_session(self.session_identity)
+        else:
+            pass

@@ -69,7 +69,11 @@ from sglang_omni.serve.realtime.runtime import SessionRuntime
 from sglang_omni.serve.realtime.session_bridge import SessionBridge, capabilities_of
 from sglang_omni.serve.realtime.session_deployment import build_realtime_deployment
 from sglang_omni.serve.realtime.types import ProtocolError, RuntimeLimits, Unit
-from tests.unit_test.fixtures.session_client import PORTS, FakeSessionClient
+from tests.unit_test.fixtures.session_client import (
+    PORTS,
+    FakeSessionClient,
+    start_sender,
+)
 
 BRIDGE_LOGGER_NAME = "sglang_omni.serve.realtime.session_bridge"
 NATIVE_PORTS = SessionPorts(
@@ -98,6 +102,7 @@ class Harness:
 
     async def open(self, config=CONFIG):
         await self.bridge.open("rt", config, self.sink)
+        self.sender = start_sender(self.bridge, self.sink)
 
 
 def unit(index, *, eos=False, samples=UNIT_SAMPLES):

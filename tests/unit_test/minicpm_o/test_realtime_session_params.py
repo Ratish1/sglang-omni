@@ -45,6 +45,7 @@ from sglang_omni.serve.realtime.output import (
     ResponseFinished,
     ResponseStarted,
     TextFinished,
+    UnitRead,
 )
 from sglang_omni.serve.realtime.schema import JsonObject, SessionConfiguration
 from sglang_omni.serve.realtime.types import (
@@ -53,7 +54,7 @@ from sglang_omni.serve.realtime.types import (
     ProtocolError,
     Unit,
 )
-from tests.unit_test.fixtures.session_client import FakeSessionClient
+from tests.unit_test.fixtures.session_client import FakeSessionClient, start_sender
 from tests.unit_test.serve.test_realtime_reference_audio import wav_reference
 
 REFERENCE = {"media_type": "audio/wav", "data": wav_reference()}
@@ -262,13 +263,17 @@ async def open_adapter(
     events: list[OutputEvent] = []
 
     async def record(event: OutputEvent, unit: Unit | None = None) -> None:
-        events.append(event)
+        if isinstance(event, UnitRead):
+            return
+        else:
+            events.append(event)
         if output_received is not None and isinstance(event, AudioDelta):
             output_received.set()
         else:
             pass
 
     await adapter.open("session", SESSION_CONFIG, record)
+    coordinator.sender = start_sender(adapter, record)
     return adapter, events
 
 

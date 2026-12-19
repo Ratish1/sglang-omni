@@ -121,6 +121,8 @@ class SessionRuntime:
         # note (ratish): For an adapter that reads at the pace of the send: the receipts of the units the adapter has processed and its reader has not reached, and the units its reader reached first.
         self.unread_unit_receipts: deque[list[Envelope]] = deque()
         self.read_unit_count = 0
+        # note (ratish): The adapter's output, when the connection's sender takes it; an adapter without one gives its output through emit.
+        self.output_stream: AsyncIterator[tuple[OutputEvent, Unit | None]] | None = None
         self.is_input_ended = False
         self.end_event_id: str | None = None
         self.command_lock = asyncio.Lock()
@@ -200,14 +202,44 @@ class SessionRuntime:
             return False
 
     async def outputs(self) -> AsyncIterator[Envelope]:
-        while True:
-            while (envelope := self.output_buffer.dequeue()) is not None:
-                yield envelope
-            if self.state == "CLOSED":
-                return
-            else:
+        """What the connection sends, in order: what is queued (replies, receipts, closing events), then the adapter's next output, which is taken only once the queue is sent, so the adapter's Session holds what waits for the client."""
+        next_output: asyncio.Future[tuple[OutputEvent, Unit | None] | None] | None = (
+            None
+        )
+        try:
+            while True:
+                while (envelope := self.output_buffer.dequeue()) is not None:
+                    yield envelope
+                if self.state == "CLOSED":
+                    return
+                elif (
+                    next_output is None
+                    and self.output_stream is not None
+                    and self.state == "OPEN"
+                ):
+                    next_output = asyncio.ensure_future(anext(self.output_stream, None))
+                else:
+                    pass
                 self.output_buffer.output_ready.clear()
-                await self.output_buffer.output_ready.wait()
+                queued = asyncio.ensure_future(self.output_buffer.output_ready.wait())
+                await asyncio.wait(
+                    {queued} if next_output is None else {queued, next_output},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                queued.cancel()
+                if next_output is not None and next_output.done():
+                    produced, next_output = next_output.result(), None
+                    if produced is None:
+                        self.output_stream = None
+                    else:
+                        await self.emit(*produced)
+                else:
+                    pass
+        finally:
+            if next_output is not None:
+                next_output.cancel()
+            else:
+                pass
 
     async def emit(self, event: OutputEvent, unit: Unit | None = None) -> None:
         if self.state != "OPEN":
@@ -261,7 +293,6 @@ class SessionRuntime:
                 self.unit_bytes = self.capabilities.native_unit_bytes * input_channels
                 adapter = self.adapter_factory()
                 adapter.set_limits(self.limits)
-                adapter.wait_until_sent = self.output_buffer.wait_until_sent
                 self.is_admitting = True
                 try:
                     is_open = await self.open_adapter(adapter, candidate, event_id)
@@ -282,6 +313,7 @@ class SessionRuntime:
                     return
                 else:
                     pass
+                self.output_stream = adapter.outputs()
                 self.state = "OPEN"
                 self.mark_activity()
                 self.pump_task = asyncio.create_task(self.pump())
@@ -834,7 +866,7 @@ class SessionRuntime:
                     pass
                 if self.close_task is not None:
                     pass
-                elif not self.adapter.reads_at_send_pace or self.read_unit_count:
+                elif self.output_stream is None or self.read_unit_count:
                     self.read_unit_count = max(0, self.read_unit_count - 1)
                     for unit_receipt_envelope in receipts:
                         self.output_buffer.enqueue(unit_receipt_envelope)

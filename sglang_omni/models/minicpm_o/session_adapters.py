@@ -921,9 +921,6 @@ def build_session_request(
 class RealtimeAdapter(SessionBridge):
     """The bridge with the client stop, the client truncate and the client's answers to the calls of a native duplex reply, which its converter records unit by unit."""
 
-    # note (ratish): A stop, a truncate and the tail read the converter's record of the reply, so a unit is done here only once its output has been read.
-    reads_at_send_pace = False
-
     def __init__(self, client: Client, config: MiniCPMODuplexPipelineConfig) -> None:
         self.output_converter = OutputConverter()
         # note (GitWJW): A buffered chunked unit is not committed to the reply until input_done.
@@ -954,6 +951,7 @@ class RealtimeAdapter(SessionBridge):
             return []
 
     async def process(self, unit: Unit) -> int:
+        """A stop, a truncate and the tail read the converter's record of the reply, so a unit is done here only once the sender has taken its output."""
         sequence = self.next_input_sequence
         try:
             consumed_samples = await super().process(unit)
