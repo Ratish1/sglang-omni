@@ -154,12 +154,14 @@ class Client:
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
+        done: asyncio.Future[None] | None = None,
     ) -> int:
         return await self.coordinator.append_session(
             session_identity,
             chunk,
             ready_timestamp_ns=ready_timestamp_ns,
             ready_run_id=ready_run_id,
+            done=done,
         )
 
     def session_outputs(
