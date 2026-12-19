@@ -48,16 +48,9 @@ from sglang_omni.serve.realtime.schema import (
     ToolChoice,
 )
 
-# note (ratish): The names the turn-based connection of an ordinary request and response model sends for its text and audio parts.
-LEGACY_CONTENT_NAMES = {
-    "output_text": "text",
-    "output_audio_transcript": "text",
-    "output_audio": "audio",
-}
-
 
 class ResponseContent(TypedDict, total=False):
-    type: Literal["output_text", "output_audio", "text", "audio"]
+    type: Literal["output_text", "output_audio"]
     text: str
     transcript: str
 
@@ -163,7 +156,6 @@ def project_output(
     event: OutputEvent,
     *,
     output_modalities: tuple[str, ...] | None = None,
-    legacy_names: bool = False,
 ) -> ServerEvent:
     if isinstance(event, ResponseStarted):
         return dict(
@@ -183,15 +175,12 @@ def project_output(
         }[event.command]
         return dict(type=event_type, response_id=event.response_id)
     elif isinstance(event, ResponseFinished):
-        text_type, audio_type = (
-            ("text", "audio") if legacy_names else ("output_text", "output_audio")
-        )
         if output_modalities is not None and "text" not in output_modalities:
             content: list[ResponseContent] = []
         else:
-            content = [dict(type=text_type, text=event.text)]
+            content = [dict(type="output_text", text=event.text)]
         if event.has_audio:
-            content.append(dict(type=audio_type, transcript=event.text))
+            content.append(dict(type="output_audio", transcript=event.text))
         else:
             pass
         return dict(
@@ -222,18 +211,12 @@ def project_output(
             content_name = "output_audio_transcript"
         else:
             content_name = "output_text"
-        if legacy_names:
-            # note (ratish): That connection numbers the audio part after the text part.
-            content_name = LEGACY_CONTENT_NAMES[content_name]
-            content_index = 1 if is_audio else 0
-        else:
-            content_index = 0
         server_event: ServerEvent = dict(
             type=f'response.{content_name}.{"done" if is_done else "delta"}',
             response_id=event.response_id,
             item_id=event.item_id,
             output_index=0,
-            content_index=content_index,
+            content_index=0,
         )
         if isinstance(event, AudioDelta):
             server_event["delta"] = base64.b64encode(event.pcm).decode("ascii")
