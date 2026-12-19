@@ -83,3 +83,26 @@ async def handed_out(stream: AsyncIterator, name: str) -> AsyncIterator:
         else:
             pass
         yield item
+
+
+loop_probes: set = set()
+
+
+def probe_loop() -> None:
+    """Start, once for a running loop, a task that marks how long the loop takes to come back to a ready task."""
+    import asyncio
+
+    loop = asyncio.get_running_loop()
+    if nvtx is None or loop in loop_probes:
+        return
+    else:
+        loop_probes.add(loop)
+
+    async def probe() -> None:
+        while True:
+            turn = nvtx.start_range("loop.turn", domain=DOMAIN)
+            await asyncio.sleep(0)
+            nvtx.end_range(turn)
+            await asyncio.sleep(0.002)
+
+    loop.probe_task = loop.create_task(probe())
