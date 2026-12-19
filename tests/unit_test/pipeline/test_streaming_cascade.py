@@ -316,7 +316,7 @@ def observe_tts_admission(
     graph = coordinator.graphs[session.identity.id]
     target = graph.reply_admission_target
     assert target is not None
-    target_identity = graph.nodes[target]
+    target_identity = graph.nodes[target].session_identity
     output_controls: asyncio.Queue[TimedChunk] = asyncio.Queue()
     graph.playback.send_output_control = output_controls.put_nowait
     admission_acknowledgements: asyncio.Queue[None] = asyncio.Queue()

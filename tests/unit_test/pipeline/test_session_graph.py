@@ -31,7 +31,6 @@ from sglang_omni.pipeline.session_delivery import MIN_SLICE_MS, DeliveryPacer
 from sglang_omni.pipeline.session_graph import SessionGraphRunner
 from sglang_omni.pipeline.sessions import (
     CoordinatorSessions,
-    NodeInbox,
     Session,
     SessionGraphRuntime,
     output_chunk,
@@ -334,7 +333,6 @@ def test_graph_outputs_count_against_max_output_bytes_until_the_client_takes_the
         graph=chain_graph(),
         nodes={},
         limits=SessionLimits(max_output_bytes=size * 2 - 1),
-        inboxes={},
         playback=Playback(limits=SessionLimits(max_output_bytes=size * 2 - 1)),
     )
     sessions = SessionGraphRunner()
@@ -459,7 +457,9 @@ async def test_a_node_that_ends_fails_the_graph_to_its_reader(tmp_path):
         outputs = coordinator.session_outputs(identity)
         await coordinator.append_session(identity, chunk(0))
         await collect(outputs, 2)
-        await coordinator.close_session(coordinator.graphs[identity.id].nodes["right"])
+        await coordinator.close_session(
+            coordinator.graphs[identity.id].nodes["right"].session_identity
+        )
         with pytest.raises(RuntimeError, match="session ended"):
             await asyncio.wait_for(anext(outputs), OUTPUT_TIMEOUT_S)
         await wait_until(lambda: not coordinator.sessions and not coordinator.graphs)
@@ -680,18 +680,33 @@ class NodeOutputsRunner(SessionGraphRunner):
         )
 
 
+def node_sessions(
+    names, open_index: int = 0, limits: SessionLimits | None = None
+) -> dict[str, Session]:
+    """The nodes of a hand-built graph named graph, one stage each."""
+    return {
+        name: Session(
+            session_identity=SessionIdentity(f"graph:{name}", open_index),
+            request=OmniRequest(None),
+            stages=(name,),
+            bindings={},
+            limits=limits or SessionLimits(),
+        )
+        for name in names
+    }
+
+
+def register_nodes(
+    runner: CoordinatorSessions, graph: SessionGraphRuntime, *names: str
+) -> None:
+    """Register the named nodes of a hand-built graph, or all of them, as open sessions of the runner."""
+    for name in names or tuple(graph.nodes):
+        runner.sessions[graph.nodes[name].session_identity.id] = graph.nodes[name]
+
+
 def reply_runtime(sessions: SessionGraphRunner) -> SessionGraphRuntime:
     """A graph of one reply node interrupted by the client, with its node session registered."""
-    node = SessionIdentity("graph:reply")
-    sessions.sessions[node.id] = Session(
-        session_identity=node,
-        request=OmniRequest(None),
-        stages=("reply",),
-        bindings={},
-        limits=SessionLimits(),
-        is_node=True,
-    )
-    return SessionGraphRuntime(
+    runtime = SessionGraphRuntime(
         session_identity=SessionIdentity("graph"),
         graph=SessionGraph(
             nodes={
@@ -703,12 +718,13 @@ def reply_runtime(sessions: SessionGraphRunner) -> SessionGraphRuntime:
             },
             publish={"reply": ("text_delta", "session")},
         ),
-        nodes={"reply": node},
+        nodes=node_sessions(("reply",)),
         limits=SessionLimits(),
-        inboxes={"reply": NodeInbox()},
         playback=Playback(limits=SessionLimits()),
         client_sequences={"reply": {}},
     )
+    register_nodes(sessions, runtime)
+    return runtime
 
 
 def reply_output(output_format: str, payload: dict, turn: int) -> OutputChunk:
@@ -764,25 +780,16 @@ def bounded_reader_runtime(sessions: SessionGraphRunner) -> SessionGraphRuntime:
             ("observer",), (DataEdge("reply:text_delta", capacity=2),)
         ),
     }
-    identities = {name: SessionIdentity(f"graph:{name}") for name in nodes}
-    for name, identity in identities.items():
-        sessions.sessions[identity.id] = Session(
-            session_identity=identity,
-            request=OmniRequest(None),
-            stages=(name,),
-            bindings={},
-            limits=SessionLimits(),
-            is_node=True,
-        )
-    return SessionGraphRuntime(
+    runtime = SessionGraphRuntime(
         session_identity=SessionIdentity("graph"),
         graph=SessionGraph(nodes=nodes, publish={"reply": ("text_delta", "session")}),
-        nodes=identities,
+        nodes=node_sessions(nodes),
         limits=SessionLimits(max_pending_chunks=0),
-        inboxes={name: NodeInbox() for name in nodes},
         playback=Playback(limits=SessionLimits()),
         client_sequences={name: {} for name in nodes},
     )
+    register_nodes(sessions, runtime)
+    return runtime
 
 
 @pytest.mark.asyncio
@@ -812,7 +819,7 @@ async def test_a_producer_held_on_a_full_edge_drops_a_turn_interrupted_meanwhile
     ]
     assert [
         (item.chunk.payload, item.chunk.turn)
-        for item in graph.inboxes["observer"].queued
+        for item in graph.nodes["observer"].inbox.queued
     ] == [({"text": "first"}, 1), ({"text": "next"}, 2)]
 
 
@@ -854,13 +861,12 @@ async def test_an_edge_within_its_chunk_bound_but_over_the_node_byte_bound_holds
     graph = SessionGraphRuntime(
         session_identity=SessionIdentity("graph"),
         graph=SessionGraph(nodes=nodes, publish={}),
-        nodes={name: SessionIdentity(f"graph:{name}") for name in nodes},
+        nodes=node_sessions(nodes),
         limits=SessionLimits(max_pending_bytes=1000),
-        inboxes={name: NodeInbox() for name in nodes},
         playback=Playback(limits=SessionLimits()),
         client_sequences={name: {} for name in nodes},
     )
-    inbox = graph.inboxes["reader"]
+    inbox = graph.nodes["reader"].inbox
     first = TimedChunk("text", 0, 0, 0, {"text": "first"}, "text", turn=1)
     second = TimedChunk("text", 0, 0, 0, {"text": "second"}, "text", turn=1)
     await runner.put_graph_inbox(graph, "reader", "writer", first, 600)
@@ -1019,27 +1025,18 @@ def report_runtime(sessions: SessionGraphRunner) -> SessionGraphRuntime:
             controls=(ControlEdge("aligner", "reply.progress"),),
         ),
     }
-    identities = {name: SessionIdentity(f"graph:{name}") for name in nodes}
-    for name, identity in identities.items():
-        sessions.sessions[identity.id] = Session(
-            session_identity=identity,
-            request=OmniRequest(None),
-            stages=(name,),
-            bindings={},
-            limits=SessionLimits(),
-            is_node=True,
-        )
-    return SessionGraphRuntime(
+    runtime = SessionGraphRuntime(
         session_identity=SessionIdentity("graph"),
         graph=SessionGraph(
             nodes=nodes, publish={"tts": ("session",), "aligner": ("session",)}
         ),
-        nodes=identities,
+        nodes=node_sessions(nodes),
         limits=SessionLimits(),
-        inboxes={name: NodeInbox() for name in nodes},
         playback=Playback(limits=SessionLimits()),
         client_sequences={name: {} for name in nodes},
     )
+    register_nodes(sessions, runtime)
+    return runtime
 
 
 @pytest.mark.asyncio
@@ -1057,7 +1054,7 @@ async def test_a_report_reaches_the_client_only_from_a_node_no_node_reads():
         "type": "turn.started"
     }
     assert graph.playback.take(asyncio.get_running_loop().time()) is None
-    assert [item.chunk.payload for item in graph.inboxes["aligner"].queued] == [
+    assert [item.chunk.payload for item in graph.nodes["aligner"].inbox.queued] == [
         progress,
         {"type": "turn.started"},
     ]
@@ -1091,7 +1088,7 @@ async def test_what_the_synthesizer_tells_other_nodes_reaches_its_readers_but_ne
         "type": "turn.started"
     }
     assert graph.playback.take(asyncio.get_running_loop().time()) is None
-    assert [item.chunk.payload for item in graph.inboxes["aligner"].queued] == [
+    assert [item.chunk.payload for item in graph.nodes["aligner"].inbox.queued] == [
         control,
         {"type": "turn.started"},
     ]
@@ -1104,9 +1101,8 @@ def input_runtime(
     return SessionGraphRuntime(
         session_identity=SessionIdentity("graph"),
         graph=SessionGraph(nodes=nodes, publish={}),
-        nodes={name: SessionIdentity(f"graph:{name}") for name in nodes},
+        nodes=node_sessions(nodes),
         limits=limits,
-        inboxes={name: NodeInbox() for name in nodes},
         playback=Playback(limits=limits),
         client_sequences={name: {} for name in nodes},
     )
@@ -1123,7 +1119,7 @@ def test_a_graph_append_keeps_the_input_contract():
     payload = {"text": "first"}
     sessions.append_graph(graph, TimedChunk("text", 0, 0, 0, payload, "text_delta"))
     payload["text"] = "edited"
-    assert graph.inboxes["reply"].queued[0].chunk.payload == {"text": "first"}
+    assert graph.nodes["reply"].inbox.queued[0].chunk.payload == {"text": "first"}
     sessions.append_graph(graph, TimedChunk("audio", 0, 20, 1, b"pcm", eos=True))
     with pytest.raises(ValueError, match="after EOS"):
         sessions.append_graph(graph, TimedChunk("audio", 20, 20, 2, b"pcm"))
@@ -1158,7 +1154,7 @@ def test_the_client_eos_enters_a_node_behind_the_feedback_its_inbox_holds():
     )
     graph.open_turns.add(1)
     sessions.append_graph(graph, chunk(0, eos=True))
-    inbox = graph.inboxes["voicechat"]
+    inbox = graph.nodes["voicechat"].inbox
     assert not inbox.queued and graph.eos_waiting.keys() == {"voicechat"}
     inbox.put("tool", chunk(7), None, 0)
     graph.open_turns.discard(1)
@@ -1181,7 +1177,8 @@ def test_a_drop_oldest_append_that_cannot_confirm_the_dropped_input_changes_noth
     assert graph.next_input == 1
     assert graph.pending_input_done == {0: 2}
     assert [
-        [item.client_sequence for item in graph.inboxes[name].queued] for name in NODES
+        [item.client_sequence for item in graph.nodes[name].inbox.queued]
+        for name in NODES
     ] == [
         [0],
         [0],
@@ -1261,9 +1258,8 @@ async def test_an_interrupt_drops_released_audio_still_waiting_for_the_client():
             nodes={"speaker": SessionNode(stages=("speaker",), inputs=("input",))},
             publish={"speaker": ("pcm16",)},
         ),
-        nodes={"speaker": SessionIdentity("graph:speaker", 1)},
+        nodes=node_sessions(("speaker",), 1),
         limits=SessionLimits(max_output_chunks=1),
-        inboxes={},
         playback=Playback(limits=SessionLimits(max_output_chunks=1)),
     )
     pacer = DeliveryPacer(250, graph.playback.output_wake)
@@ -1317,12 +1313,8 @@ async def test_an_interrupt_tells_the_paced_node_readers_the_audio_it_delivered(
             },
             publish={"speaker": ("pcm16",)},
         ),
-        nodes={
-            "speaker": SessionIdentity("graph:speaker", 1),
-            "listener": SessionIdentity("graph:listener", 1),
-        },
+        nodes=node_sessions(("speaker", "listener"), 1),
         limits=SessionLimits(),
-        inboxes={"speaker": NodeInbox(), "listener": NodeInbox()},
         playback=Playback(limits=SessionLimits()),
     )
     pacer = DeliveryPacer(250, asyncio.Event())
@@ -1349,7 +1341,7 @@ async def test_an_interrupt_tells_the_paced_node_readers_the_audio_it_delivered(
     assert (pacer.delivered_ms(1), pacer.delivered_ms(2)) == (0, 200)
     await runner.report_delivered(graph, "speaker", 2)
     await runner.report_delivered(graph, "speaker", None)
-    [item] = graph.inboxes["listener"].queued
+    [item] = graph.nodes["listener"].inbox.queued
     source, delivered = item.source, item.chunk
     assert source == "speaker" and delivered.turn == 2
     assert delivered.payload == {"type": REPLY_DELIVERED, "audio_ms": 200}
@@ -1370,28 +1362,18 @@ async def test_an_interrupt_naming_a_turn_keeps_the_reply_delivered_its_target_h
             controls=(ControlEdge("input", INTERRUPT),),
         ),
     }
-    identities = {name: SessionIdentity(f"graph:{name}", 1) for name in nodes}
-    for name, identity in identities.items():
-        runner.sessions[identity.id] = Session(
-            session_identity=identity,
-            request=OmniRequest(None),
-            stages=(name,),
-            bindings={},
-            limits=SessionLimits(),
-            is_node=True,
-        )
     graph = SessionGraphRuntime(
         session_identity=SessionIdentity("graph", 1),
         graph=SessionGraph(nodes=nodes, publish={"speaker": ("pcm16", "session")}),
-        nodes=identities,
+        nodes=node_sessions(nodes, 1),
         limits=SessionLimits(),
-        inboxes={name: NodeInbox() for name in nodes},
         playback=Playback(
             pacers={"speaker": DeliveryPacer(250, asyncio.Event())},
             limits=SessionLimits(),
         ),
         client_sequences={name: {} for name in nodes},
     )
+    register_nodes(runner, graph)
     interrupt = control_chunk(INTERRUPT, turn=1)
     turn_done = control_chunk("turn.done", turn=1)
     await runner.put_graph_inbox(
@@ -1401,7 +1383,7 @@ async def test_an_interrupt_naming_a_turn_keeps_the_reply_delivered_its_target_h
     await runner.control_edge(graph, "speaker", edge, interrupt)
     await runner.control_graph(graph, interrupt, None, False)
     assert [
-        (item.source, item.chunk.payload) for item in graph.inboxes["dialog"].queued
+        (item.source, item.chunk.payload) for item in graph.nodes["dialog"].inbox.queued
     ] == [("speaker", {"type": REPLY_DELIVERED, "audio_ms": 0.0})]
 
 
@@ -1431,17 +1413,8 @@ def paced_speaker_runtime(
     }
     if include_listener:
         nodes["listener"] = SessionNode(("listener",), ("speaker:session",))
-    identities = {name: SessionIdentity(f"graph:{name}", open_index) for name in nodes}
-    runner.sessions[identities["speaker"].id] = Session(
-        session_identity=identities["speaker"],
-        request=OmniRequest(None),
-        stages=("speaker",),
-        bindings={},
-        limits=SessionLimits(),
-        is_node=True,
-    )
     output_wake = asyncio.Event()
-    return SessionGraphRuntime(
+    graph = SessionGraphRuntime(
         session_identity=SessionIdentity("graph", open_index),
         graph=SessionGraph(
             nodes=nodes,
@@ -1450,9 +1423,8 @@ def paced_speaker_runtime(
                 "dialog": ("text_delta", "session"),
             },
         ),
-        nodes=identities,
+        nodes=node_sessions(nodes, open_index),
         limits=SessionLimits(),
-        inboxes={name: NodeInbox() for name in nodes},
         playback=Playback(
             output_wake=output_wake,
             pacers={"speaker": DeliveryPacer(250, output_wake)},
@@ -1460,6 +1432,8 @@ def paced_speaker_runtime(
         ),
         client_sequences={name: {} for name in nodes},
     )
+    register_nodes(runner, graph, "speaker")
+    return graph
 
 
 def output_control_runtime(
@@ -1486,20 +1460,8 @@ def output_control_runtime(
     graph.graph = replace(graph.graph, nodes=nodes, reply_owner="dialog")
     graph.playback.limits = SessionLimits(max_output_chunks=max_output_chunks)
     runner.graphs[graph.session_identity.id] = graph
-    dialog_identity = graph.nodes["dialog"]
-    dialog = Session(
-        session_identity=dialog_identity,
-        request=OmniRequest(None),
-        stages=("dialog",),
-        bindings={},
-        limits=SessionLimits(),
-        is_node=True,
-    )
-    runner.sessions[dialog_identity.id] = dialog
-    runner.graph_node_associations[dialog_identity] = (
-        graph.session_identity,
-        "dialog",
-    )
+    dialog = graph.nodes["dialog"]
+    register_nodes(runner, graph, "dialog")
     return graph, dialog
 
 
@@ -1523,10 +1485,9 @@ def attach_tentative_barge_in_sources(
             stages=(name,),
             bindings={},
             limits=SessionLimits(),
-            is_node=True,
         )
+        session.conversation, session.name = graph, name
         runner.sessions[identity.id] = session
-        runner.graph_node_associations[identity] = (graph.session_identity, name)
         sources.append(session)
     return sources[0], sources[1]
 
@@ -1714,16 +1675,18 @@ async def test_session_open_resolves_opt_in_and_rejects_unsupported_modes(
 
     async def open_nodes(request, graph, limits, session_id):
         opened_requests[session_id] = request
-        nodes = {name: SessionIdentity(f"{session_id}:{name}") for name in graph.nodes}
-        for name, identity in nodes.items():
-            runner.sessions[identity.id] = Session(
-                session_identity=identity,
+        nodes = {
+            name: Session(
+                session_identity=SessionIdentity(f"{session_id}:{name}"),
                 request=request,
                 stages=(name,),
                 bindings={},
                 limits=limits,
-                is_node=True,
             )
+            for name in graph.nodes
+        }
+        for node in nodes.values():
+            runner.sessions[node.session_identity.id] = node
         return nodes
 
     monkeypatch.setattr(runner, "open_graph_nodes", open_nodes)
@@ -1921,7 +1884,7 @@ async def test_reply_admission_sender_deadline_and_shutdown_cleanup(
     )
     graph.reply_admission_queue = asyncio.Queue()
     graph.reply_admission_queue.put_nowait(control_chunk(YIELD_OUTPUT, turn=1))
-    session = coordinator.sessions[graph.nodes["speaker"].id]
+    session = graph.nodes["speaker"]
     if scenario == "stalled_submission":
         session.limits = SessionLimits(operation_timeout_s=0.01)
     else:
@@ -1980,7 +1943,6 @@ def test_transcript_input_confirmation_does_not_read_its_empty_payload():
         stages=(),
         bindings={},
         limits=SessionLimits(),
-        is_node=True,
     )
 
     runner.emit_session_output(
@@ -2166,10 +2128,8 @@ async def test_automatic_speech_recovery_metadata_is_isolated_by_owner():
             "asr": ("transcript",),
         },
     )
-    graph.nodes["vad"] = boundary.session_identity
-    graph.nodes["asr"] = transcript.session_identity
-    graph.inboxes["vad"] = NodeInbox()
-    graph.inboxes["asr"] = NodeInbox()
+    graph.nodes["vad"] = boundary
+    graph.nodes["asr"] = transcript
 
     bind_reply(runner, dialog, 7)
     runner.node_outputs = [dialog.outputs[-1][0]]
@@ -2192,12 +2152,12 @@ async def test_automatic_speech_recovery_metadata_is_isolated_by_owner():
     assert boundary_output.payload == expected_internal
     runner.node_outputs = [boundary_output]
     await runner.route_graph_outputs(graph, "vad")
-    assert graph.inboxes["asr"].queued[-1].chunk.payload == expected_internal
-    assert graph.inboxes["dialog"].queued[-1].chunk.payload == expected_internal
+    assert graph.nodes["asr"].inbox.queued[-1].chunk.payload == expected_internal
+    assert graph.nodes["dialog"].inbox.queued[-1].chunk.payload == expected_internal
 
     public_boundary, _, _ = graph.playback.take(asyncio.get_running_loop().time())
     assert public_boundary.payload == expected_public
-    assert graph.inboxes["listener"].queued[-1].chunk.payload == expected_public
+    assert graph.nodes["listener"].inbox.queued[-1].chunk.payload == expected_public
 
     image = b"\xff\xd8 recovery frame"
     final = automatic_final([1], "What is the weather", "English", image=image)
@@ -2205,7 +2165,7 @@ async def test_automatic_speech_recovery_metadata_is_isolated_by_owner():
     transcript_output = transcript.outputs[-1][0]
     runner.node_outputs = [transcript_output]
     await runner.route_graph_outputs(graph, "asr")
-    dialog_final = graph.inboxes["dialog"].queued[-1].chunk
+    dialog_final = graph.nodes["dialog"].inbox.queued[-1].chunk
     assert dialog_final.payload == {
         "text": "What is the weather",
         "is_final": True,
@@ -2226,7 +2186,8 @@ async def test_automatic_speech_recovery_metadata_is_isolated_by_owner():
     }
     assert public_transcript.payload == public_transcript_payload
     assert (
-        graph.inboxes["listener"].queued[-1].chunk.payload == public_transcript_payload
+        graph.nodes["listener"].inbox.queued[-1].chunk.payload
+        == public_transcript_payload
     )
 
     automatic_dialog = build({"kind": "dialog"})
@@ -2234,7 +2195,7 @@ async def test_automatic_speech_recovery_metadata_is_isolated_by_owner():
     outputs = await drain(
         automatic_dialog,
         [
-            graph.inboxes["dialog"].queued[0].chunk,
+            graph.nodes["dialog"].inbox.queued[0].chunk,
             dialog_final,
         ],
     )
@@ -2267,7 +2228,7 @@ async def test_automatic_speech_recovery_metadata_is_isolated_by_owner():
 
     [target, delivered, *_] = runner.control_calls[0]
     assert len(runner.control_calls) == 1
-    assert target == graph.nodes["listener"]
+    assert target == graph.nodes["listener"].session_identity
     assert delivered.turn == started.turn
     assert delivered.payload == {"type": TURN_STARTED}
 
@@ -2275,7 +2236,7 @@ async def test_automatic_speech_recovery_metadata_is_isolated_by_owner():
     expected_prompt.pop(TENTATIVE_BARGE_IN_ORIGIN_GROUP_ID)
     image_url = "data:image/jpeg;base64," + base64.b64encode(image).decode("ascii")
     assert expected_prompt["messages"][-1]["image_url"] == image_url
-    assert graph.inboxes["speaker"].queued[-1].chunk.payload == expected_prompt
+    assert graph.nodes["speaker"].inbox.queued[-1].chunk.payload == expected_prompt
     assert graph.playback.active_reply_origin_group_id == 1
     assert graph.playback.take(asyncio.get_running_loop().time()) is None
 
@@ -2588,7 +2549,7 @@ async def test_turn_detection_cannot_change_after_tentative_barge_in_admission()
         )
 
     assert graph.next_input == 0
-    assert all(not inbox.queued for inbox in graph.inboxes.values())
+    assert all(not node.inbox.queued for node in graph.nodes.values())
 
 
 @pytest.mark.asyncio
@@ -2699,8 +2660,8 @@ async def test_accepted_eos_releases_a_held_reply_and_drains_it_before_input_don
         # This fixture isolates the graph boundary, so it takes the EOS from each node itself, given to the node or still waiting for it.
         for name in ("speaker", "dialog"):
             graph.eos_waiting.pop(name, None)
-            graph.inboxes[name].queued.clear()
-            graph.inboxes[name].counts.clear()
+            graph.nodes[name].inbox.queued.clear()
+            graph.nodes[name].inbox.counts.clear()
             runner.confirm_graph_input(graph, name, eos)
 
         handed = await collect(outputs, 2)
@@ -2846,14 +2807,16 @@ async def test_an_interrupt_preserves_scope_without_purging_dialog_appends(
     semantic_chunk = TimedChunk(
         "text", 0, 0, 0, {"text": "pending"}, TEXT_DELTA, turn=1
     )
-    inbox = graph.inboxes["dialog"]
+    inbox = graph.nodes["dialog"].inbox
     inbox.put("speaker", semantic_chunk, None, 20)
 
     event = control_chunk(INTERRUPT, turn=turn)
     await runner.control_graph(graph, event, None, True)
 
     assert runner.controls == [event]
-    assert runner.control_calls == [(graph.nodes["dialog"], event, False, True, ())]
+    assert runner.control_calls == [
+        (graph.nodes["dialog"].session_identity, event, False, True, ())
+    ]
     assert [item.chunk for item in inbox.queued] == [semantic_chunk]
     assert inbox.counts["speaker"] == 1 and inbox.held_bytes == 20
     if turn is None:
@@ -2869,7 +2832,7 @@ async def test_interrupt_selects_submitted_reply_request_ids(
 ) -> None:
     runner = NodeOutputsRunner([])
     graph, _ = output_control_runtime(runner)
-    speaker = runner.sessions[graph.nodes["speaker"].id]
+    speaker = graph.nodes["speaker"]
     submitted = TimedChunk(
         "audio" if client_input else "text",
         0,
@@ -2885,7 +2848,7 @@ async def test_interrupt_selects_submitted_reply_request_ids(
     if client_input:
         graph.client_sequences["speaker"][submitted.seq] = 0
     queued_chunk = TimedChunk("text", 0, 0, 2, {"text": "next"}, TEXT_DELTA, turn=2)
-    inbox = graph.inboxes["speaker"]
+    inbox = graph.nodes["speaker"].inbox
     unrelated_bytes = wire_size(queued_chunk.to_dict())
     inbox.put("dialog", queued_chunk, None, unrelated_bytes)
 
@@ -2895,7 +2858,7 @@ async def test_interrupt_selects_submitted_reply_request_ids(
 
     request_ids = () if client_input else ("active-request",)
     assert runner.control_calls == [
-        (graph.nodes["speaker"], event, True, False, request_ids)
+        (graph.nodes["speaker"].session_identity, event, True, False, request_ids)
     ]
     assert [item.chunk for item in inbox.queued] == [queued_chunk]
     assert (inbox.counts["dialog"], inbox.held_bytes) == (1, unrelated_bytes)
@@ -3034,7 +2997,9 @@ async def test_close_releases_a_held_terminal_and_rejects_old_identity_commands(
     assert not any(control_type(event) == TURN_DONE for event in runner.controls)
     assert graph.playback.output_bytes == 0
     assert old_identity.id not in runner.graphs
-    assert all(identity.id not in runner.sessions for identity in graph.nodes.values())
+    assert all(
+        node.session_identity.id not in runner.sessions for node in graph.nodes.values()
+    )
 
     reopened, reopened_dialog = output_control_runtime(runner, open_index=2)
     bind_reply(runner, reopened_dialog, 1)
@@ -3108,13 +3073,13 @@ async def test_canonical_interrupt_fences_at_ingress_and_uses_the_original_contr
     await runner.put_graph_inbox(
         graph, "dialog", "input", semantic_data, wire_size(semantic_data.to_dict())
     )
-    assert graph.inboxes["dialog"].queued[-1].chunk == semantic_data
+    assert graph.nodes["dialog"].inbox.queued[-1].chunk == semantic_data
     assert [(control_type(event), event.turn) for event in notifications] == [
         (INTERRUPT, 1)
     ]
     assert graph.playback.active_reply_turn is None and graph.playback.held_turn is None
     assert graph.playback.interrupted_output[1]["speaker"] == 2300
-    assert graph.inboxes["dialog"].queued[-1].chunk == semantic_data
+    assert graph.nodes["dialog"].inbox.queued[-1].chunk == semantic_data
     assert len(graph.playback.unpaced) + len(pacer.unsent) == 4
     assert graph.playback.output_bytes == 52
 
@@ -3124,7 +3089,7 @@ async def test_canonical_interrupt_fences_at_ingress_and_uses_the_original_contr
     assert len(graph.playback.unpaced) + len(pacer.unsent) == 4
     assert [
         item.chunk.payload
-        for item in graph.inboxes["listener"].queued
+        for item in graph.nodes["listener"].inbox.queued
         if item.source == "speaker"
         and item.chunk.turn == 1
         and item.chunk.format == PCM16
@@ -3139,12 +3104,12 @@ async def test_canonical_interrupt_fences_at_ingress_and_uses_the_original_contr
     await runner.route_graph_outputs(graph, "dialog")
     assert graph.playback.interrupted_output[1] == {"speaker": 2300}
     assert graph.interrupted_turns["speaker"] == {1}
-    assert graph.inboxes["dialog"].queued[-1].chunk == semantic_data
+    assert graph.nodes["dialog"].inbox.queued[-1].chunk == semantic_data
 
-    reader_outputs = len(graph.inboxes["listener"].queued)
+    reader_outputs = len(graph.nodes["listener"].inbox.queued)
     runner.node_outputs = [speaker_audio(1, 200)]
     await runner.route_graph_outputs(graph, "speaker")
-    assert len(graph.inboxes["listener"].queued) == reader_outputs
+    assert len(graph.nodes["listener"].inbox.queued) == reader_outputs
     await wait_until(lambda: len(runner.controls) == 2)
     assert [control_type(event) for event in runner.controls] == [
         TURN_DONE,
@@ -3152,7 +3117,8 @@ async def test_canonical_interrupt_fences_at_ingress_and_uses_the_original_contr
     ]
     assert runner.controls[-1].turn == 1
     assert [
-        (item.source, item.chunk.payload) for item in graph.inboxes["listener"].queued
+        (item.source, item.chunk.payload)
+        for item in graph.nodes["listener"].inbox.queued
     ] == [
         ("speaker", {"type": TURN_DONE}),
         ("speaker", presented_audio.payload),
@@ -3168,7 +3134,7 @@ async def test_canonical_interrupt_fences_at_ingress_and_uses_the_original_contr
     ]
     assert graph.playback.output_bytes == 0
 
-    delivered = graph.inboxes["listener"].queued[-1].chunk
+    delivered = graph.nodes["listener"].inbox.queued[-1].chunk
     next_outputs = await drain(
         dialog_component,
         [
@@ -3194,7 +3160,7 @@ async def test_canonical_interrupt_fences_at_ingress_and_uses_the_original_contr
     graph.playback.pacers["speaker"].sent(speaker_audio(2, 0))
     assert graph.playback.pacers["speaker"].delivered_ms(2) == 100
     await runner.report_delivered(graph, "speaker", 1)
-    assert graph.inboxes["listener"].queued[-1].chunk.payload == {
+    assert graph.nodes["listener"].inbox.queued[-1].chunk.payload == {
         "type": REPLY_DELIVERED,
         "audio_ms": 2300.0,
     }
@@ -3238,7 +3204,8 @@ async def test_an_interrupt_drops_the_turn_output_the_client_has_not_taken():
         )
     ]
     assert [
-        (item.source, item.chunk.payload) for item in graph.inboxes["listener"].queued
+        (item.source, item.chunk.payload)
+        for item in graph.nodes["listener"].inbox.queued
     ] == [
         ("speaker", {"type": REPLY_DELIVERED, "audio_ms": 100}),
     ]
@@ -3260,7 +3227,7 @@ async def test_a_paced_speakers_readers_hear_its_audio_is_whole_before_its_held_
     await runner.route_graph_outputs(graph, "speaker")
     assert [
         control_type(item.chunk) or item.chunk.format
-        for item in graph.inboxes["listener"].queued
+        for item in graph.nodes["listener"].inbox.queued
     ] == ["pcm16", "reply.synthesized"]
     pacer = graph.playback.pacers["speaker"]
     assert [
@@ -3497,16 +3464,14 @@ def fragment_runtime(
     sessions: SessionGraphRunner, limits: SessionLimits
 ) -> tuple[SessionGraphRuntime, Session]:
     """A graph whose reader node takes writer units, with the reader's node session registered as the graph's node and not pumped."""
-    node = SessionIdentity("graph:reader")
     session = Session(
-        session_identity=node,
+        session_identity=SessionIdentity("graph:reader"),
         request=OmniRequest(None),
         stages=("first", "last"),
         bindings={},
         limits=limits,
-        is_node=True,
     )
-    sessions.sessions[node.id] = session
+    sessions.sessions[session.session_identity.id] = session
     graph = SessionGraphRuntime(
         session_identity=SessionIdentity("graph"),
         graph=SessionGraph(
@@ -3516,14 +3481,12 @@ def fragment_runtime(
             },
             publish={},
         ),
-        nodes={"writer": SessionIdentity("graph:writer"), "reader": node},
+        nodes={**node_sessions(("writer",)), "reader": session},
         limits=limits,
-        inboxes={"writer": NodeInbox(), "reader": session.inbox},
         playback=Playback(limits=limits),
         client_sequences={"writer": {}, "reader": {}},
     )
     sessions.graphs[graph.session_identity.id] = graph
-    sessions.graph_node_associations[node] = (graph.session_identity, "reader")
     return graph, session
 
 
@@ -3595,7 +3558,7 @@ async def test_an_interrupt_drops_the_turns_unsent_fragments(monkeypatch):
         reader.inbox.held_bytes,
         list(reader.inbox.queued),
     ) == (0, 0, [])
-    assert controlled == [graph.nodes["reader"]]
+    assert controlled == [graph.nodes["reader"].session_identity]
 
 
 @pytest.mark.parametrize(

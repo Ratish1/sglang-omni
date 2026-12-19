@@ -272,7 +272,7 @@ async def open_adapter(
         else:
             pass
 
-    await adapter.open("session", SESSION_CONFIG, record)
+    await adapter.open("session", SESSION_CONFIG)
     coordinator.sender = start_sender(adapter, record)
     return adapter, events
 
@@ -949,7 +949,7 @@ async def open_session_params(
         {}, "CREATED", {"instructions": "be brief", "sglang": sglang}
     )
     adapter = deployment.adapter_factory()
-    await adapter.open("session", session, AsyncMock())
+    await adapter.open("session", session)
     try:
         client.open_session.assert_awaited_once()
         return client.open_session.call_args.args[0].params

@@ -13,7 +13,7 @@ from sglang_omni.serve.realtime.schema import CLIENT_EVENT, JsonObject
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import Capabilities, Unit
 from tests.unit_test.fixtures.realtime_fakes import ScriptedAdapter
-from tests.unit_test.fixtures.session_client import FakeSessionClient
+from tests.unit_test.fixtures.session_client import FakeSessionClient, start_sender
 from tests.unit_test.serve.test_realtime_duplex_negotiation import FRAMES_BY_SLICES
 from tests.unit_test.serve.test_realtime_duplex_session import (
     UNIT_BYTES,
@@ -162,10 +162,11 @@ async def test_a_native_unit_goes_as_one_chunk_with_its_frames() -> None:
     await bridge.open(
         "session",
         {"audio": {"input": {"format": {"type": "audio/pcm", "rate": 16000}}}},
-        discard,
     )
+    sender = start_sender(bridge, discard)
     unit = Unit(0, 0, b"\1\0" * 320, 320, True, ("text",), images=(JPEG,))
     assert await bridge.process(unit) == unit.real_samples
+    sender.cancel()
     await bridge.close()
     chunk = client.appended[0]
     assert chunk.payload == {"pcm": unit.pcm, "images": [JPEG]}

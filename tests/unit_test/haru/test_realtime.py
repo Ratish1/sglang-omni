@@ -9,12 +9,11 @@ import pytest
 from sglang_omni.client.client import Client
 from sglang_omni.models.haru.config import INPUT_FRAME_SAMPLES, HaruPipelineConfig
 from sglang_omni.models.haru.realtime import (
-    QUIET_FRAME_RMS,
-    TURN_END_QUIET_FRAMES,
     HaruRealtimeAdapter,
     build_session_request,
     create_realtime_deployment,
 )
+from sglang_omni.models.haru.runner import QUIET_FRAME_RMS, TURN_END_QUIET_FRAMES
 from sglang_omni.proto.session import OutputChunk, SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import VOICE_UNIT
 from sglang_omni.serve.realtime.control import Accepted, Drained, Updated

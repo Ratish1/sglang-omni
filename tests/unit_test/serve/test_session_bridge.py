@@ -101,7 +101,7 @@ class Harness:
         return [event for event, _ in self.events if not isinstance(event, UnitRead)]
 
     async def open(self, config=CONFIG):
-        await self.bridge.open("rt", config, self.sink)
+        await self.bridge.open("rt", config)
         self.sender = start_sender(self.bridge, self.sink)
 
 

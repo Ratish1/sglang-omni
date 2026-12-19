@@ -166,7 +166,7 @@ async def test_interrupt_drops_queued_stale_output_but_not_the_next_turn(
         await wait_until(lambda: len(log.of("append", "llm")) == 3)
         await settle()
         assert log.of("append", "tts") == ["text:llm(old0)"]
-        tts_node = coordinator.sessions[coordinator.graphs[identity.id].nodes["tts"].id]
+        tts_node = coordinator.graphs[identity.id].nodes["tts"]
         await wait_until(lambda: len(tts_node.inbox.queued) == queued_appends)
         await append(coordinator, identity, speech_chunk(3, turn=1))
         await wait_until(lambda: log.names("control") == ["llm", "tts"])
@@ -403,7 +403,7 @@ async def test_blocking_edge_holds_producer_until_consumer_drains(tmp_path):
         ]
         await settle()
         assert receipts == [0, 1]
-        assert coordinator.graphs[identity.id].inboxes["sink"].counts["src"] == 2
+        assert coordinator.graphs[identity.id].nodes["sink"].inbox.counts["src"] == 2
         gates.release("sink")
         await wait_until(lambda: len(log.of("append", "sink")) == 3)
         assert log.of("append", "sink") == ["text:src(0)", "text:src(1)", "text:src(2)"]

@@ -11,7 +11,13 @@ import pytest
 
 import sglang_omni.profiler.event_recorder as event_recorder_module
 from sglang_omni.admission import QueueFullError
-from sglang_omni.pipeline.sessions import CoordinatorSessions, Session
+from sglang_omni.pipeline.session_graph import SessionGraphRunner
+from sglang_omni.pipeline.sessions import (
+    ROUTE,
+    Session,
+    SessionGraphRuntime,
+    route_graph,
+)
 from sglang_omni.profiler.duplex_events import (
     capture_session_stage_start,
     capture_session_unit_ready,
@@ -29,6 +35,7 @@ from sglang_omni.proto.session import (
     SessionLimits,
     TimedChunk,
 )
+from sglang_omni.sglive.playback import Playback
 from sglang_omni.utils.json import JsonValue
 
 
@@ -100,15 +107,25 @@ def read_events(path: str) -> list[dict[str, JsonValue]]:
 
 def build_admission_coordinator(
     *, max_pending_chunks: int = 8
-) -> tuple[CoordinatorSessions, SessionIdentity]:
-    coordinator = CoordinatorSessions()
+) -> tuple[SessionGraphRunner, SessionIdentity]:
+    coordinator = SessionGraphRunner()
     identity = SessionIdentity("session-lifecycle", 1)
-    coordinator.sessions[identity.id] = Session(
+    limits = SessionLimits(max_pending_chunks=max_pending_chunks)
+    node = Session(
         session_identity=identity,
         request=OmniRequest(None),
         stages=("source",),
         bindings={},
-        limits=SessionLimits(max_pending_chunks=max_pending_chunks),
+        limits=limits,
+    )
+    coordinator.sessions[identity.id] = node
+    coordinator.graphs[identity.id] = SessionGraphRuntime(
+        session_identity=identity,
+        graph=route_graph(["source"]),
+        nodes={ROUTE: node},
+        limits=limits,
+        playback=Playback(limits=limits),
+        client_sequences={ROUTE: {}},
     )
     return coordinator, identity
 
