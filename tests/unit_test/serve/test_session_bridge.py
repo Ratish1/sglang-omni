@@ -39,6 +39,7 @@ from sglang_omni.proto.streams import (
     TRUNCATE,
     TURN_DONE,
     TURN_EMPTY,
+    TURN_END_REASON,
     TURN_INTERRUPTED,
     TURN_QUEUED,
     TURN_STARTED,
@@ -213,13 +214,23 @@ async def test_a_native_reply_is_one_response_that_ends_with_the_input():
     first, last = unit(0), unit(1, eos=True)
     processing = asyncio.create_task(h.bridge.process(first))
     await settle()
-    h.client.emit(AUDIO, VOICE_UNIT, {"text": "", "pcm": b"\x01\x00"}, input_seq=0)
-    h.client.emit(AUDIO, VOICE_UNIT, {"text": "", "pcm": b""}, input_seq=0)
+    h.client.control(TURN_STARTED, turn=1)
+    h.client.emit(
+        AUDIO, VOICE_UNIT, {"text": "", "pcm": b"\x01\x00"}, input_seq=0, turn=1
+    )
+    h.client.emit(AUDIO, VOICE_UNIT, {"text": "", "pcm": b""}, input_seq=0, turn=1)
     h.client.done(0)
     await processing
     processing = asyncio.create_task(h.bridge.process(last))
     await settle()
-    h.client.emit(AUDIO, VOICE_UNIT, {"text": "hi", "pcm": b""}, input_seq=1)
+    h.client.emit(AUDIO, VOICE_UNIT, {"text": "hi", "pcm": b""}, input_seq=1, turn=1)
+    h.client.emit(
+        CONTROL,
+        SESSION_CONTROL,
+        {"type": TURN_DONE, TURN_END_REASON: "stop"},
+        input_seq=1,
+        turn=1,
+    )
     h.client.done(1)
     await processing
     await settle()

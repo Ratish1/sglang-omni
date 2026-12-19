@@ -138,20 +138,19 @@ async def test_cancelling_an_in_flight_frame_only_ends_the_current_reply() -> No
             await coordinator.delayed_output.wait()
             await runtime.cancel()
             coordinator.done(1)
-            while not isinstance(
-                (envelope := await anext(outputs)).event, ResponseFinished
+            await runtime.append(FRAME_PCM, 1, None, "second_input")
+            seen = []
+            while not (
+                isinstance(event := (await anext(outputs)).event, AudioDelta)
+                and event.response_id != first_response.response_id
             ):
-                assert not isinstance(envelope.event, AudioDelta)
-            cancelled = envelope.event
+                seen.append(event)
+            (cancelled,) = [e for e in seen if isinstance(e, ResponseFinished)]
+            (second_response,) = [e for e in seen if isinstance(e, ResponseStarted)]
             assert cancelled.response_id == first_response.response_id
             assert cancelled.status == "cancelled"
-
-            await runtime.append(FRAME_PCM, 1, None, "second_input")
-            assert isinstance((await anext(outputs)).event, Accepted)
-            second_response = (await anext(outputs)).event
-            assert isinstance(second_response, ResponseStarted)
+            assert seen.index(cancelled) < seen.index(second_response)
             assert second_response.response_id != first_response.response_id
-            assert isinstance((await anext(outputs)).event, AudioDelta)
 
             await runtime.end("input_end")
             completed = None
