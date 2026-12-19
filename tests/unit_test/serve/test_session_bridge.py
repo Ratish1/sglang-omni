@@ -712,7 +712,7 @@ async def test_a_rejected_configure_is_sent_again_when_the_update_is_retried():
     await h.open()
     append_session = h.client.append_session
 
-    async def reject_once(session_identity, chunk):
+    async def reject_once(session_identity, chunk, done=None):
         h.client.append_session = append_session
         raise QueueFullError()
 

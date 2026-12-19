@@ -47,6 +47,7 @@ class RecordingCoordinator(FakeSessionClient):
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
+        done: asyncio.Future[None] | None = None,
     ) -> int:
         return await super().append_session(session_identity, chunk)
 

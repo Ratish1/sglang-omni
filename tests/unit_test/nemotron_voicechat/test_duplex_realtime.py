@@ -58,6 +58,7 @@ class RecordingSessionClient:
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
+        done: asyncio.Future[None] | None = None,
     ) -> None:
         assert identity == self.identity
         self.chunks.append(chunk)

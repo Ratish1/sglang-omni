@@ -46,6 +46,7 @@ class HaruSessionClient(FakeSessionClient):
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
+        done: asyncio.Future[None] | None = None,
     ) -> int:
         assert chunk.seq == len(self.appended)
         sequence = await super().append_session(session_identity, chunk)
