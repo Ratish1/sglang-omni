@@ -114,6 +114,11 @@ async def settle():
     await asyncio.sleep(0.01)
 
 
+async def send_all(runtime):
+    async for _ in runtime.outputs():
+        pass
+
+
 @pytest.mark.asyncio
 async def test_runtime_limits_raise_pipeline_idle_backup_before_open() -> None:
     """A long runtime idle window must not expire at the shorter pipeline timeout."""
@@ -591,6 +596,7 @@ async def test_runtime_updates_cancel_and_truncate_reach_the_session_client():
     runtime = SessionRuntime(
         "m", capabilities_of(ports), lambda: h.bridge, RuntimeLimits()
     )
+    sender = asyncio.create_task(send_all(runtime))
     try:
         initial = {**CONFIG, "instructions": "Be brief."}
         await runtime.update(initial, "open")
@@ -641,6 +647,7 @@ async def test_runtime_updates_cancel_and_truncate_reach_the_session_client():
         )
         assert await h.bridge.clear() == 0
     finally:
+        sender.cancel()
         await runtime.close("client_closed")
     assert h.client.closed.is_set()
 
