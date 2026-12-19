@@ -347,13 +347,14 @@ class SessionGraphRunner(CoordinatorSessions):
         event: TimedChunk,
         stages: list[str] | None,
         should_preempt: bool,
+        is_ordered: bool = True,
     ) -> None:
         targets = graph.graph.control_targets(GRAPH_INPUT, control_type(event))
         if graph.is_closing:
             raise RuntimeError("session is closing")
-        elif stages is not None and len(graph.graph.nodes) > 1:
+        elif stages is not None and not graph.graph.is_route:
             raise ValueError("a graph delivers a control along its control edges")
-        elif not targets and len(graph.graph.nodes) > 1:
+        elif not targets and not graph.graph.is_route:
             raise ValueError(
                 f"no node takes the control {control_type(event)!r} from {GRAPH_INPUT!r}"
             )
@@ -367,35 +368,19 @@ class SessionGraphRunner(CoordinatorSessions):
             self.apply_output_control(graph.session_identity, event)
         else:
             pass
-        if len(graph.graph.nodes) == 1:
-            # note (ratish): A graph of one node is a route, so a client control follows the input accepted before it, which may still wait in the inbox.
-            (inbox,) = (node.inbox for node in graph.nodes.values())
-            next_input = graph.next_input
-            while any(
-                item.client_sequence is not None and item.client_sequence < next_input
-                for item in inbox.queued
-            ):
-                if graph.is_closing:
-                    raise RuntimeError("session is closing")
-                else:
-                    inbox.wake.clear()
-                    await inbox.wake.wait()
-        else:
-            pass
-        if len(graph.graph.nodes) == 1:
-            # note (ratish): A graph of one node is a route, so a client control reaches the stages of its node, all of them or the named ones, and an interrupt drops what the playback still holds of its turn.
+        if graph.graph.is_route:
+            # note (ratish): A route's client control reaches the stages of its node, all of them or the named ones, in its place among the node's inputs, and an interrupt drops what the playback still holds of its turn.
             ((name, node),) = graph.nodes.items()
             if control_type(event) == INTERRUPT:
                 graph.playback.clear_turn(name, event)
-                graph.drain_wake.set()
             else:
                 pass
-            await self.control_session(
-                node.session_identity,
+            await self.control_node(
+                node,
                 event,
                 stages=stages,
                 should_preempt=should_preempt,
-                is_ordered=True,
+                is_ordered=is_ordered,
             )
         else:
             for target, edge in targets:
@@ -404,8 +389,8 @@ class SessionGraphRunner(CoordinatorSessions):
                     and target == graph.graph.reply_owner
                     and edge.source == GRAPH_INPUT
                 ):
-                    await self.control_session(
-                        graph.nodes[target].session_identity,
+                    await self.control_node(
+                        graph.nodes[target],
                         event,
                         should_preempt=False,
                         is_ordered=True,
@@ -492,8 +477,8 @@ class SessionGraphRunner(CoordinatorSessions):
             )
         else:
             preempted_request_ids = ()
-        await self.control_session(
-            graph.nodes[target].session_identity,
+        await self.control_node(
+            graph.nodes[target],
             event,
             should_preempt=should_preempt,
             is_ordered=edge.source == GRAPH_INPUT,
@@ -588,7 +573,11 @@ class SessionGraphRunner(CoordinatorSessions):
         nodes = await self.open_graph_nodes(node_request, graph, limits, session_id)
         output_wake = asyncio.Event()
         runtime = SessionGraphRuntime(
-            session_identity=SessionIdentity(session_id, self.next_open_index),
+            session_identity=(
+                next(iter(nodes.values())).session_identity
+                if graph.is_route
+                else SessionIdentity(session_id, self.next_open_index)
+            ),
             graph=graph,
             nodes=nodes,
             limits=limits,
@@ -645,16 +634,14 @@ class SessionGraphRunner(CoordinatorSessions):
                         if name in input_nodes
                         else replace(limits, idle_timeout_s=math.inf)
                     ),
-                    # note (ratish): The node of a route keeps the conversation's id, so its stages see the session the client opened.
-                    session_id=(
-                        session_id if len(graph.nodes) == 1 else f"{session_id}:{name}"
-                    ),
-                    begins_at_entry_stage=len(graph.nodes) == 1,
+                    # note (ratish): The node of a route is the session the client opened, so its stages see that id.
+                    session_id=session_id if graph.is_route else f"{session_id}:{name}",
+                    begins_at_entry_stage=graph.is_route,
                 )
                 nodes[name] = self.sessions[identity.id]
         except BaseException:
             for node in reversed(list(nodes.values())):
-                await self.close_session(node.session_identity)
+                await self.close_node(node)
             raise
         return nodes
 
@@ -796,7 +783,7 @@ class SessionGraphRunner(CoordinatorSessions):
             pass
         if reading_nodes:
             graph.pending_input_done[chunk.seq] = len(reading_nodes)
-            if len(graph.graph.nodes) == 1:
+            if graph.graph.is_route:
                 graph.unit_readiness[chunk.seq] = (ready_timestamp_ns, ready_run_id)
             else:
                 pass
@@ -809,7 +796,7 @@ class SessionGraphRunner(CoordinatorSessions):
                 graph.nodes[name].inbox.drop(dropped)
                 graph.drain_wake.set()
                 self.confirm_graph_input(graph, name, dropped.chunk)
-        if chunk.eos:
+        if chunk.eos and not graph.graph.is_route:
             graph.end_input = chunk
             graph.eos_waiting = dict.fromkeys(reading_nodes, encoded_bytes)
             self.release_client_eos(graph)
@@ -834,6 +821,11 @@ class SessionGraphRunner(CoordinatorSessions):
         else:
             for name in reading_nodes:
                 self.put_client_input(graph, name, chunk, encoded_bytes)
+            if chunk.eos:
+                # note (ratish): A route's input ends by modality, and its first EOS ends the pacing of what the client has yet to take.
+                graph.playback.stop_pacing()
+            else:
+                pass
         graph.modality_end_ms[chunk.modality] = chunk.t_start_ms + chunk.duration_ms
         if chunk.eos:
             graph.ended_modalities.add(chunk.modality)
@@ -873,7 +865,7 @@ class SessionGraphRunner(CoordinatorSessions):
         """Give a client input to a node's inbox. A route's node numbers its input as the client does, so the unit is admitted here; a node of a larger graph admits it at its own seq when its pump takes it."""
         node = graph.nodes[name]
         item = node.inbox.put(GRAPH_INPUT, chunk, chunk.seq, encoded_bytes)
-        if len(graph.nodes) == 1:
+        if graph.graph.is_route:
             self.emit_input_events(
                 node,
                 item.request_id,
@@ -886,14 +878,14 @@ class SessionGraphRunner(CoordinatorSessions):
     def edge_capacity(
         self, graph: SessionGraphRuntime, target: str, source: str
     ) -> int:
-        """The chunks an edge holds that the target's pump has not taken: the edge's bound plus max_pending_chunks, and max_pending_chunks alone for a route, which has no edge in front of its session."""
+        """The chunks an edge holds that the target's pump has not taken: the edge's bound plus max_pending_chunks. An edge with no declared bound holds max_pending_chunks more, and none more into the one node of a route, which has no edge in front of its session."""
         capacity = graph.graph.nodes[target].bound(source).capacity
-        if len(graph.nodes) == 1:
-            return graph.limits.max_pending_chunks
-        elif capacity is None:
-            return 2 * graph.limits.max_pending_chunks
-        else:
+        if capacity is not None:
             return capacity + graph.limits.max_pending_chunks
+        elif graph.graph.is_route:
+            return graph.limits.max_pending_chunks
+        else:
+            return 2 * graph.limits.max_pending_chunks
 
     def is_interrupted(
         self, graph: SessionGraphRuntime, target: str, chunk: TimedChunk
@@ -963,7 +955,7 @@ class SessionGraphRunner(CoordinatorSessions):
         the outputs only the client hears go on, and every other output waits.
         """
         delivery: asyncio.Task[None] | None = None
-        async for output in self.session_outputs(graph.nodes[name].session_identity):
+        async for output in self.take_node_outputs(graph.nodes[name]):
             graph.drain_wake.set()
             if output.kind == "input_done":
                 client_seq = graph.client_sequences[name].pop(output.input_seq, None)
@@ -984,8 +976,8 @@ class SessionGraphRunner(CoordinatorSessions):
                         ),
                     )
                 continue
-            elif len(graph.graph.nodes) == 1:
-                # note (ratish): A graph of one node is a route, so its output keeps the client input that produced it.
+            elif graph.graph.is_route:
+                # note (ratish): A route's output keeps the client input that produced it.
                 output = replace(
                     output,
                     input_seq=graph.client_sequences[name].get(
@@ -1082,7 +1074,7 @@ class SessionGraphRunner(CoordinatorSessions):
                     await graph.playback.output_wake.wait()
                 graph.playback.unpaced.append((published, encoded_bytes, name))
                 graph.playback.output_wake.set()
-                self.return_turn_end(graph.nodes[name].session_identity, output)
+                self.return_turn_end(graph.nodes[name], output)
             else:
                 pass
         if delivery is None:
@@ -1171,7 +1163,7 @@ class SessionGraphRunner(CoordinatorSessions):
             session_identity=graph.session_identity,
             input_seq=(
                 output.input_seq
-                if len(graph.graph.nodes) == 1
+                if graph.graph.is_route
                 else max(graph.next_input - 1, 0)
             ),
         )
@@ -1237,7 +1229,7 @@ class SessionGraphRunner(CoordinatorSessions):
         if graph.pending_input_done[chunk.seq] == 0:
             del graph.pending_input_done[chunk.seq]
             graph.drain_wake.set()
-            if chunk.eos:
+            if chunk.eos and not graph.graph.is_route:
                 graph.drain_task = asyncio.create_task(
                     self.drain_graph(graph, name, chunk)
                 )
@@ -1297,8 +1289,8 @@ class SessionGraphRunner(CoordinatorSessions):
             kind="input_done",
         )
         pacer = graph.playback.pacers.get(name)
-        if len(graph.graph.nodes) == 1 and pacer is not None:
-            # note (ratish): A graph of one node is a route, so a confirmation keeps its place among the node's outputs.
+        if graph.graph.is_route and pacer is not None:
+            # note (ratish): A route's confirmation keeps its place among the node's outputs.
             graph.playback.offer(name, output, pacer, wire_size(output.to_dict()))
         else:
             graph.playback.put_input_done(name, chunk, output)
@@ -1376,10 +1368,13 @@ class SessionGraphRunner(CoordinatorSessions):
         encoded_bytes = wire_size(chunk.to_dict())
         for reader in graph.graph.reading_nodes(name, output.format):
             await self.put_graph_inbox(graph, reader, name, chunk, encoded_bytes)
-        self.return_turn_end(graph.nodes[name].session_identity, output)
+        self.return_turn_end(graph.nodes[name], output)
 
     def begin_graph_close(self, graph: SessionGraphRuntime) -> None:
+        """Stop the conversation's input and output at once and close it in the background."""
         if graph.close_task is None:
+            graph.is_closing = True
+            graph.playback.output_wake.set()
             graph.close_task = self.owned_session_task(self.finish_graph_close(graph))
         else:
             pass
@@ -1406,12 +1401,7 @@ class SessionGraphRunner(CoordinatorSessions):
                 pass
 
     async def finish_graph_close(self, graph: SessionGraphRuntime) -> None:
-        """Stop input, close the nodes downstream first (nodes holds them upstream first), then stop routing."""
-        graph.is_closing = True
-        graph.playback.output_wake.set()
-        # note (ratish): A client control waiting for its earlier input wakes to the close.
-        for inbox in (node.inbox for node in graph.nodes.values()):
-            inbox.wake.set()
+        """Close the nodes downstream first (nodes holds them upstream first), then stop routing."""
         reply_admission_task = graph.reply_admission_task
         if reply_admission_task is not None:
             await self.stop_graph_tasks(graph, [reply_admission_task])
@@ -1428,7 +1418,7 @@ class SessionGraphRunner(CoordinatorSessions):
         unclosed: dict[str, Exception] = {}
         for name, node in reversed(list(graph.nodes.items())):
             try:
-                await self.close_session(node.session_identity)
+                await self.close_node(node)
             except Exception as exc:
                 unclosed[name] = exc
             graph.error = graph.error or node.error

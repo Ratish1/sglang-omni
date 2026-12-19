@@ -307,6 +307,11 @@ class SessionGraph:
     reply_owner: str | None = None
     tentative_barge_in_sources: TentativeBargeInSources | None = None
 
+    @property
+    def is_route(self) -> bool:
+        """Whether the graph is one stage route the client talks to directly, which publishes everything it emits: the client's input, controls, seq and id are the node's own."""
+        return list(self.publish.values()) == [None]
+
     def __post_init__(self) -> None:
         if not self.nodes or GRAPH_INPUT in self.nodes:
             raise ValueError(

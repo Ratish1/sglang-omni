@@ -392,14 +392,6 @@ class CoordinatorSessions:
         else:
             return graph
 
-    def get_session(self, session_identity: SessionIdentity) -> Session:
-        session = self.sessions.get(session_identity.id)
-        if session is None or session.session_identity != session_identity:
-            raise ValueError("unknown or stale session reference")
-        else:
-            pass
-        return session
-
     async def open_session(
         self,
         request: OmniRequest,
@@ -601,18 +593,14 @@ class CoordinatorSessions:
             input_chunk=chunk,
         )
 
-    async def session_outputs(
+    def session_outputs(
         self, session_identity: SessionIdentity
     ) -> AsyncIterator[OutputChunk]:
-        """One output consumer: the client of a conversation, or the router of a node; a consumer that leaves closes what it read."""
-        graph = self.graphs.get(session_identity.id)
-        if graph is not None and graph.session_identity == session_identity:
-            async for output in self.graph_outputs(graph):
-                yield output
-            return
-        else:
-            pass
-        session = self.get_session(session_identity)
+        """What the client of a conversation hears, for one consumer; a consumer that leaves closes the conversation."""
+        return self.graph_outputs(self.get_graph(session_identity))
+
+    async def take_node_outputs(self, session: Session) -> AsyncIterator[OutputChunk]:
+        """A node's outputs for the one router of its conversation; a router that leaves closes the node."""
         if session.has_output_consumer:
             raise RuntimeError("session already has an output consumer")
         else:
@@ -834,7 +822,7 @@ class CoordinatorSessions:
                 graph.client_sequences[name][seq] = item.client_sequence
             else:
                 pass
-            if item.client_sequence is None or len(graph.nodes) > 1:
+            if item.client_sequence is None or not graph.graph.is_route:
                 self.emit_input_events(session, item.request_id, chunk, None, None)
             else:
                 # note (ratish): A route's unit was admitted when the conversation took it.
@@ -878,12 +866,11 @@ class CoordinatorSessions:
         stages: list[str] | None = None,
         should_preempt: bool = False,
         is_ordered: bool = True,
-        preempted_request_ids: tuple[str, ...] = (),
     ) -> None:
-        """Deliver a control event to the named logical stages, or to every stage of the route.
+        """Deliver a client control event: to the stages of a route, all of them or the named logical stages, and along the control edges of a larger graph.
 
         An ordered control keeps its arrival order among the appends and
-        controls of the session; with should_preempt it goes out once the
+        controls of a node; with should_preempt it goes out once the
         earlier appends have reached their owners, which cancel the ones
         still in flight. A control that is not ordered goes out at once and
         only holds the appends after it. A graph orders the client's
@@ -892,14 +879,25 @@ class CoordinatorSessions:
         if control_type(event) in (YIELD_OUTPUT, RESUME_OUTPUT):
             raise ValueError("yield and resume are internal output controls")
         else:
-            pass
-        graph = self.graphs.get(session_identity.id)
-        if graph is not None and graph.session_identity == session_identity:
-            await self.control_graph(graph, event, stages, should_preempt)
-            return
-        else:
-            pass
-        session = self.get_session(session_identity)
+            await self.control_graph(
+                self.get_graph(session_identity),
+                event,
+                stages,
+                should_preempt,
+                is_ordered,
+            )
+
+    async def control_node(
+        self,
+        session: Session,
+        event: TimedChunk,
+        *,
+        stages: list[str] | None = None,
+        should_preempt: bool = False,
+        is_ordered: bool = True,
+        preempted_request_ids: tuple[str, ...] = (),
+    ) -> None:
+        """Deliver a control event to a node's owners, all of them or the named logical stages, as control_session says."""
         if session.is_closing or session.is_closed:
             raise RuntimeError("session is closing")
         else:
@@ -1134,15 +1132,16 @@ class CoordinatorSessions:
                 return
         else:
             pass
+        # note (ratish): A route whose owners did not confirm their release keeps its id and their capacity after its conversation closed, so closing it again says so.
         session = self.sessions.get(session_identity.id)
         if session is None:
             return
-        else:
-            pass
-        if session.session_identity != session_identity:
+        elif session.session_identity != session_identity:
             raise ValueError("stale session reference")
         else:
-            pass
+            await self.close_node(session)
+
+    async def close_node(self, session: Session) -> None:
         await asyncio.shield(self.owned_session_task(self.close_session_state(session)))
         if session.cleanup_error is not None:
             raise RuntimeError(
@@ -1158,6 +1157,21 @@ class CoordinatorSessions:
         session.output_bytes = 0
         session.inbox.wake.set()
         session.output_wake.set()
+        graph = session.conversation
+        if graph is not None and not graph.is_closing:
+            # note (ratish): A node does not close alone: its conversation takes no more input from here on and ends with the node's error; a graph of several nodes ends as failed when one of them just ends.
+            graph.error = (
+                graph.error
+                or session.error
+                or (
+                    None
+                    if graph.graph.is_route
+                    else RuntimeError(f"graph node {session.name!r} session ended")
+                )
+            )
+            self.begin_graph_close(graph)
+        else:
+            pass
 
     def close_session_state(self, session: Session) -> Coroutine[None, None, None]:
         self.begin_session_close(session)
@@ -1254,15 +1268,11 @@ class CoordinatorSessions:
             graph.error = RuntimeError(message)
         await self.stop_sessions()
 
-    def return_turn_end(
-        self, session_identity: SessionIdentity, output: OutputChunk
-    ) -> None:
+    def return_turn_end(self, session: Session, output: OutputChunk) -> None:
         """A published turn.done returns to the node that published it as a control once delivered, through its pacer when it has one: the reply has reached the client."""
         if control_type(output) == TURN_DONE:
             self.owned_session_task(
-                self.control_session(
-                    session_identity, output_chunk(output), is_ordered=False
-                )
+                self.control_node(session, output_chunk(output), is_ordered=False)
             )
         else:
             pass
