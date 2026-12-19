@@ -504,6 +504,7 @@ class SessionBridge(InteractionAdapter):
             else:
                 pass
             self.reader_error = exc
+            self.unit_read.set()
             if self.input_done is not None and not self.input_done.done():
                 self.input_done.set_exception(exc)
             elif not self.is_closing:

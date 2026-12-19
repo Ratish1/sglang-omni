@@ -934,8 +934,11 @@ class RealtimeAdapter(SessionBridge):
         sequence = self.next_input_sequence
         consumed_samples = await super().process(unit)
         while sequence in self.units:
-            self.unit_read.clear()
-            await self.unit_read.wait()
+            if self.reader_error is not None:
+                raise self.reader_error
+            else:
+                self.unit_read.clear()
+                await self.unit_read.wait()
         return consumed_samples
 
     async def finish_tail(self, last_unit: Unit, max_tail_units: int) -> None:
@@ -966,7 +969,7 @@ class RealtimeAdapter(SessionBridge):
                 break
             else:
                 pass
-            await super().process(
+            await self.process(
                 Unit(
                     index=next_unit_index,
                     start_sample=start_sample,
@@ -989,7 +992,7 @@ class RealtimeAdapter(SessionBridge):
             or reply.completed_input_unit_index < last_input_unit_index
         )
         try:
-            await super().process(
+            await self.process(
                 Unit(
                     index=next_unit_index,
                     start_sample=start_sample,
