@@ -258,11 +258,13 @@ def test_reply_heard_projects_to_a_response_event():
 
 
 class PlainAdapter(InteractionAdapter):
-    async def open(self, session_id: str, config: SessionConfiguration) -> None:
-        pass
-
-    def outputs(self):
+    async def open(
+        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+    ) -> None:
         self.output_sink = OutputQueue()
+        self.output_sink.wake = wake
+
+    def take_output(self):
         return self.output_sink.take()
 
     async def process(self, unit: Unit) -> int:
@@ -372,7 +374,10 @@ class VADAdapter(PlainAdapter):
             emit=self.boundaries.append,
         )
 
-    async def open(self, session_id: str, config: SessionConfiguration) -> None:
+    async def open(
+        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+    ) -> None:
+        await super().open(session_id, config, wake)
         self.hooks.open(self.identity, OmniRequest(None))
 
     async def process(self, unit: Unit) -> int:

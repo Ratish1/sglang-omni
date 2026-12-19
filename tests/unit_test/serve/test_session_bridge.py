@@ -102,8 +102,9 @@ class Harness:
         return [event for event, _ in self.events if not isinstance(event, UnitRead)]
 
     async def open(self, config=CONFIG):
-        await self.bridge.open("rt", config)
-        self.sender = start_sender(self.bridge, self.sink)
+        wake = asyncio.Event()
+        await self.bridge.open("rt", config, wake)
+        self.sender = start_sender(self.bridge, self.sink, wake)
 
 
 def unit(index, *, eos=False, samples=UNIT_SAMPLES):

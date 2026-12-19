@@ -42,6 +42,7 @@ from sglang_omni.proto.streams import VOICE_UNIT
 from sglang_omni.serve.openai_api import create_app
 from sglang_omni.utils.hf import try_resolve_arch_from_miburi_layout
 from sglang_omni.utils.imports import import_string
+from tests.unit_test.fixtures.session_client import WakingQueue, queue_taker
 
 SPEECH_STAGES = ("preprocessing", "mimi_encode", "lm", "code2wav")
 CALL = SessionIdentity("call")
@@ -231,7 +232,7 @@ def test_the_realtime_voices_are_the_speech_checkpoints(tmp_path, voices):
 
 class ScriptedPipeline:
     def __init__(self) -> None:
-        self.outputs: asyncio.Queue[OutputChunk | None] = asyncio.Queue()
+        self.outputs: asyncio.Queue[OutputChunk | None] = WakingQueue()
 
     def health(self) -> dict[str, bool]:
         return {"running": True}
@@ -245,7 +246,9 @@ class ScriptedPipeline:
         tentative_barge_in: bool = False,
         notifies_output_control: bool = False,
         client_output_bytes: int | None = None,
+        output_wake: asyncio.Event | None = None,
     ) -> SessionIdentity:
+        self.outputs.wake = output_wake
         return SessionIdentity(session_id or "call")
 
     def put(
@@ -295,6 +298,9 @@ class ScriptedPipeline:
         else:
             pass
         return chunk.seq
+
+    def session_output_taker(self, session_identity: SessionIdentity):
+        return queue_taker(self.outputs)
 
     async def session_outputs(
         self, session_identity: SessionIdentity

@@ -32,13 +32,14 @@ from sglang_omni.proto.streams import (
 from sglang_omni.serve.openai_api import create_app
 from sglang_omni.serve.realtime.manager import RealtimeDeployment
 from sglang_omni.serve.realtime.schema import JsonObject, JsonValue
+from tests.unit_test.fixtures.session_client import WakingQueue, queue_taker
 
 
 class RecordingSessionClient:
     def __init__(self) -> None:
         self.chunks: list[TimedChunk] = []
         self.closed_sessions = 0
-        self.output_queue: asyncio.Queue[OutputChunk | None] = asyncio.Queue()
+        self.output_queue: asyncio.Queue[OutputChunk | None] = WakingQueue()
         self.identity: SessionIdentity | None = None
 
     def health(self) -> dict[str, bool]:
@@ -54,11 +55,16 @@ class RecordingSessionClient:
         session_id: str,
         notifies_output_control: bool = False,
         client_output_bytes: int | None = None,
+        output_wake: asyncio.Event | None = None,
     ) -> SessionIdentity:
         assert stages is None and graph is None
         self.identity = SessionIdentity(session_id)
-        self.output_queue = asyncio.Queue()
+        self.output_queue = WakingQueue()
+        self.output_queue.wake = output_wake
         return self.identity
+
+    def session_output_taker(self, identity: SessionIdentity):
+        return queue_taker(self.output_queue)
 
     async def append_session(
         self,

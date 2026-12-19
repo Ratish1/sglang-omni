@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 from asyncio import sleep as real_sleep
-from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
 from sglang_omni.serve.realtime.output import (
@@ -84,7 +83,10 @@ class ScriptedAdapter(InteractionAdapter):
     output_sink: OutputQueue = field(default_factory=OutputQueue)
     is_closed: bool = False
 
-    async def open(self, session_id: str, config: SessionConfiguration) -> None:
+    async def open(
+        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+    ) -> None:
+        self.output_sink.wake = wake
         if self.open_error is not None:
             raise self.open_error
         elif self.is_holding_open:
@@ -92,7 +94,7 @@ class ScriptedAdapter(InteractionAdapter):
         else:
             self.is_closed = False
 
-    def outputs(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
+    def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
         return self.output_sink.take()
 
     async def process(self, unit: Unit) -> int | tuple[int, int]:

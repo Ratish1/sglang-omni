@@ -8,6 +8,7 @@ import threading
 from collections.abc import AsyncIterator
 
 from sglang_omni.pipeline.sessions import end_input_waits
+from sglang_omni.pipeline.types import SessionEndedError
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import (
     ChunkPayload,
@@ -25,16 +26,55 @@ from sglang_omni.proto.streams import (
     AudioPort,
     SessionPorts,
 )
+from sglang_omni.serve.realtime.types import read_outputs
 
 
-def start_sender(adapter, sink) -> asyncio.Task[None]:
-    """Take the adapter's output as the connection's sender does, giving each event and its unit to sink."""
+def start_sender(adapter, sink, wake: asyncio.Event) -> asyncio.Task[None]:
+    """Take the adapter's output as the connection's sender does, giving each event and its unit to sink; wake is the wake the adapter was opened with."""
 
     async def send() -> None:
-        async for event, unit in adapter.outputs():
+        async for event, unit in read_outputs(adapter, wake):
             await sink(event, unit)
 
     return asyncio.create_task(send())
+
+
+class WakingQueue(asyncio.Queue):
+    """A fake session's output: a put also sets the wake its reader opened the session with, as a Session does when an output may leave."""
+
+    wake: asyncio.Event | None = None
+
+    def put_nowait(self, item) -> None:
+        super().put_nowait(item)
+        if self.wake is not None:
+            self.wake.set()
+        else:
+            pass
+
+
+def queue_taker(queue: asyncio.Queue):
+    """Take from a fake session's output as the coordinator's taker does: None when nothing waits, a queued error raised, and SessionEndedError from the None that ends the stream on."""
+    is_ended = False
+
+    def take():
+        nonlocal is_ended
+        if is_ended:
+            raise SessionEndedError()
+        else:
+            pass
+        try:
+            output = queue.get_nowait()
+        except asyncio.QueueEmpty:
+            return None
+        if output is None:
+            is_ended = True
+            raise SessionEndedError()
+        elif isinstance(output, Exception):
+            raise output
+        else:
+            return output
+
+    return take
 
 
 PORTS = SessionPorts(
@@ -56,7 +96,7 @@ class FakeSessionClient:
         self.opened: list[tuple[OmniRequest, SessionLimits | None, str | None]] = []
         self.appended: list[TimedChunk] = []
         self.controlled: list[tuple[TimedChunk, list[str] | None, bool]] = []
-        self.outputs: asyncio.Queue[OutputChunk | Exception | None] = asyncio.Queue()
+        self.outputs: asyncio.Queue[OutputChunk | Exception | None] = WakingQueue()
         self.waiters: dict[int, asyncio.Future[None]] = {}
         self.notifies_output_control = False
         self.client_output_bytes: int | None = None
@@ -72,7 +112,9 @@ class FakeSessionClient:
         tentative_barge_in: bool = False,
         notifies_output_control: bool = False,
         client_output_bytes: int | None = None,
+        output_wake: asyncio.Event | None = None,
     ) -> SessionIdentity:
+        self.outputs.wake = output_wake
         self.notifies_output_control = notifies_output_control
         self.client_output_bytes = client_output_bytes
         self.loop = asyncio.get_running_loop()
@@ -122,6 +164,10 @@ class FakeSessionClient:
             self.control(command, turn=turn)
         else:
             pass
+
+    def session_output_taker(self, session_identity: SessionIdentity):
+        assert session_identity == self.identity
+        return queue_taker(self.outputs)
 
     async def session_outputs(
         self, session_identity: SessionIdentity

@@ -40,6 +40,7 @@ from sglang_omni.proto.streams import (
 from sglang_omni.serve.openai_api import create_app
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.utils.imports import import_string
+from tests.unit_test.fixtures.session_client import WakingQueue, queue_taker
 
 CALL = SessionIdentity("call")
 UNIT_BYTES = SAMPLES_PER_FRAME * 2
@@ -119,7 +120,7 @@ class ScriptedPipeline:
     def __init__(self) -> None:
         self.opened: list[OmniRequest] = []
         self.appended: list[TimedChunk] = []
-        self.outputs: asyncio.Queue[OutputChunk | None] = asyncio.Queue()
+        self.outputs: asyncio.Queue[OutputChunk | None] = WakingQueue()
         self.is_turn_open = False
 
     def health(self) -> dict[str, bool]:
@@ -134,7 +135,9 @@ class ScriptedPipeline:
         tentative_barge_in: bool = False,
         notifies_output_control: bool = False,
         client_output_bytes: int | None = None,
+        output_wake: asyncio.Event | None = None,
     ) -> SessionIdentity:
+        self.outputs.wake = output_wake
         self.opened.append(request)
         return SessionIdentity(session_id or "call")
 
@@ -196,6 +199,9 @@ class ScriptedPipeline:
         else:
             pass
         return chunk.seq
+
+    def session_output_taker(self, session_identity: SessionIdentity):
+        return queue_taker(self.outputs)
 
     async def session_outputs(
         self, session_identity: SessionIdentity

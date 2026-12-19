@@ -220,8 +220,9 @@ async def test_the_bridge_names_the_negotiated_layout(channels: int, chunk_forma
     async def discard(event, unit=None) -> None:
         pass
 
-    await adapter.open("s", {"audio": {"input": {"format": input_format}}})
-    sender = start_sender(adapter, discard)
+    wake = asyncio.Event()
+    await adapter.open("s", {"audio": {"input": {"format": input_format}}}, wake)
+    sender = start_sender(adapter, discard, wake)
     try:
         pcm = bytes(UNIT_SAMPLES * 2 * channels)
         await asyncio.wait_for(
