@@ -250,6 +250,8 @@ class CodecHooks(SessionHooks):
             "text_token": model_output.get("text_token"),
             "function_token": model_output.get("function_token"),
         }
+        # note (ratish): The reply keeps the turn its input names, as on a graph that numbers the replies, and is the session's one reply otherwise.
+        turn = SESSION_REPLY_TURN if chunk.turn is None else chunk.turn
         if not state.is_turn_open and (pcm or payload.data["text"]):
             state.is_turn_open = True
             context.emit(
@@ -260,7 +262,7 @@ class CodecHooks(SessionHooks):
                     chunk.seq,
                     {"type": TURN_STARTED},
                     format=SESSION_CONTROL,
-                    turn=SESSION_REPLY_TURN,
+                    turn=turn,
                 )
             )
         else:
@@ -274,7 +276,7 @@ class CodecHooks(SessionHooks):
                 payload.data,
                 format=VOICE_UNIT,
                 eos=eos,
-                turn=SESSION_REPLY_TURN if state.is_turn_open else None,
+                turn=turn if state.is_turn_open else chunk.turn,
             )
         )
         tool_calls = model_output.get(TOOL_CALLS)
@@ -308,7 +310,7 @@ class CodecHooks(SessionHooks):
                     chunk.seq,
                     {"type": TURN_DONE},
                     format=SESSION_CONTROL,
-                    turn=SESSION_REPLY_TURN,
+                    turn=turn,
                 )
             )
         else:
