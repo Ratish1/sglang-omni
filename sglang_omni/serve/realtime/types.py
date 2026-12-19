@@ -306,6 +306,9 @@ class OutputSink(Protocol):
 class InteractionAdapter:
     """Adapters override what they support; the runtime never probes for methods."""
 
+    # note (ratish): The adapter gives the runtime an output only after the connection sent the last one, so its Session's queue is the one in front of the client.
+    reads_at_send_pace = False
+
     def set_limits(self, limits: RuntimeLimits) -> None:
         pass
 

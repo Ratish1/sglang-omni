@@ -534,8 +534,15 @@ class SessionGraphRunner(CoordinatorSessions):
         session_id: str | None,
         tentative_barge_in: bool = False,
         notifies_output_control: bool = False,
+        client_output_bytes: int | None = None,
     ) -> SessionIdentity:
-        """Open one node session per node, then route between them; with notifies_output_control the client's output carries the pause, resume and stop of its replies as controls."""
+        """Open one node session per node, then route between them.
+
+        With notifies_output_control the client's output carries the pause,
+        resume and stop of its replies as controls. client_output_bytes is
+        the output that may wait for a client that takes it only as fast as
+        its connection sends, in place of the graph's own output limits.
+        """
         limits = limits or SessionLimits()
         session_id = session_id or str(uuid.uuid4())
         if session_id in self.sessions or session_id in self.graphs:
@@ -595,7 +602,15 @@ class SessionGraphRunner(CoordinatorSessions):
                     for name in graph.order()
                     if AUDIO_FORMATS & set(graph.publish.get(name, ()))
                 },
-                limits=limits,
+                limits=(
+                    limits
+                    if client_output_bytes is None
+                    else replace(
+                        limits,
+                        max_output_chunks=0,
+                        max_output_bytes=client_output_bytes,
+                    )
+                ),
                 notifies_output_control=notifies_output_control,
             ),
             client_sequences={name: {} for name in nodes},

@@ -481,6 +481,33 @@ async def test_bridge_controls_pause_resume_fifo_after_inflight_audio_without_lo
 
 
 @pytest.mark.asyncio
+async def test_a_bridge_reads_its_next_output_only_after_the_connection_sent_the_last() -> (
+    None
+):
+    client = FakeSessionClient()
+    bridge = SessionBridge(client, PORTS)
+    runtime = SessionRuntime(
+        MODEL_NAME, capabilities_of(PORTS), lambda: bridge, RuntimeLimits()
+    )
+    async with running_runtime(runtime):
+        await runtime.update({"output_modalities": ["audio"]}, "open")
+        client.control(TURN_STARTED, turn=1)
+        for sample in (0.25, 0.5, 0.75):
+            client.emit(AUDIO, PCM_F32, struct.pack("<f", sample), turn=1)
+        async with sending_session(runtime, {"response.output_audio.delta"}) as (
+            transport,
+            _sender,
+        ):
+            for unread in (2, 1, 0):
+                await asyncio.wait_for(
+                    transport.send_started.get(), TEST_WAIT_TIMEOUT_SECONDS
+                )
+                await asyncio.sleep(0.01)
+                assert client.outputs.qsize() == unread
+                transport.send_releases.put_nowait(None)
+
+
+@pytest.mark.asyncio
 async def test_bridge_interrupt_purges_queued_and_late_audio_before_canonical_terminal() -> (
     None
 ):

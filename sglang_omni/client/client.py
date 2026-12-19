@@ -138,6 +138,7 @@ class Client:
         session_id: str | None = None,
         tentative_barge_in: bool = False,
         notifies_output_control: bool = False,
+        client_output_bytes: int | None = None,
     ) -> SessionIdentity:
         """Open the Session the pipeline declares."""
         return await self.coordinator.open_session(
@@ -146,6 +147,7 @@ class Client:
             session_id=session_id,
             tentative_barge_in=tentative_barge_in,
             notifies_output_control=notifies_output_control,
+            client_output_bytes=client_output_bytes,
         )
 
     async def append_session(

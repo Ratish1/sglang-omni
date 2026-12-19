@@ -225,6 +225,10 @@ class SessionRuntime:
             )
             self.output_buffer.emit(event, producing_unit, modalities)
             self.mark_activity()
+            if self.adapter is not None and self.adapter.reads_at_send_pace:
+                await self.output_buffer.wait_until_sent()
+            else:
+                pass
 
     def enqueue_playback_control(self, event: PlaybackControl) -> None:
         if self.state != "OPEN" or self.close_task is not None:

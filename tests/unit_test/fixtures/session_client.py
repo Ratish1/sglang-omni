@@ -47,6 +47,7 @@ class FakeSessionClient:
         self.outputs: asyncio.Queue[OutputChunk | Exception | None] = asyncio.Queue()
         self.waiters: dict[int, asyncio.Future[None]] = {}
         self.notifies_output_control = False
+        self.client_output_bytes: int | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.closed = threading.Event()
 
@@ -58,8 +59,10 @@ class FakeSessionClient:
         session_id: str | None = None,
         tentative_barge_in: bool = False,
         notifies_output_control: bool = False,
+        client_output_bytes: int | None = None,
     ) -> SessionIdentity:
         self.notifies_output_control = notifies_output_control
+        self.client_output_bytes = client_output_bytes
         self.loop = asyncio.get_running_loop()
         self.opened.append((request, limits, session_id))
         return self.identity

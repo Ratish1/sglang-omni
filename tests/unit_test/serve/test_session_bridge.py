@@ -276,6 +276,26 @@ async def test_opted_in_playback_notices_reach_the_priority_lane_through_the_run
 
 
 @pytest.mark.asyncio
+async def test_the_bridge_opens_its_session_with_the_connection_s_output_budget() -> (
+    None
+):
+    client = FakeSessionClient()
+    bridge = SessionBridge(client, PORTS)
+    runtime = SessionRuntime(
+        "budget-test",
+        capabilities_of(PORTS),
+        lambda: bridge,
+        RuntimeLimits(max_output_bytes=123456),
+    )
+    runtime.start()
+    try:
+        await runtime.update({}, "open")
+        assert client.client_output_bytes == 123456
+    finally:
+        await runtime.close("client_closed")
+
+
+@pytest.mark.asyncio
 async def test_non_opted_session_gets_no_playback_notices() -> None:
     client = FakeSessionClient()
     bridge = SessionBridge(client, PORTS)

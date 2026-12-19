@@ -83,6 +83,9 @@ class OutputBuffer:
         self.priority_envelopes: deque[Envelope] = deque()
         self.held_response_id: str | None = None
         self.output_ready = asyncio.Event()
+        # note (ratish): The envelope the connection is sending, and the wake of a producer that waits until its output is sent.
+        self.sending: Envelope | None = None
+        self.output_sent = asyncio.Event()
         self.next_chunk_index = 0
         self.responses: dict[str, ResponseState] = {}
         self.completed_response: tuple[str, ResponseState] | None = None
@@ -172,6 +175,22 @@ class OutputBuffer:
             )
         )
         self.queued_bytes = sum(size_bytes for _, size_bytes in self.queued_envelopes)
+        self.output_sent.set()
+
+    def is_model_output(self, envelope: Envelope | None) -> bool:
+        return (
+            envelope is not None
+            and not envelope.is_control
+            and not isinstance(envelope.event, ControlEvent)
+        )
+
+    async def wait_until_sent(self) -> None:
+        """Return once the connection sent every output its producers gave; replies to commands and closing events do not count."""
+        while self.is_model_output(self.sending) or any(
+            self.is_model_output(envelope) for envelope, _ in self.queued_envelopes
+        ):
+            self.output_sent.clear()
+            await self.output_sent.wait()
 
     def enqueue(self, envelope: Envelope) -> None:
         size_bytes = envelope_size_bytes(envelope)
@@ -232,6 +251,7 @@ class OutputBuffer:
     def clear(self) -> None:
         self.queued_envelopes.clear()
         self.queued_bytes = 0
+        self.output_sent.set()
         self.clear_priority_controls()
 
     def emit(
@@ -406,6 +426,7 @@ class OutputBuffer:
 
     def before_send(self, envelope: Envelope) -> None:
         """Close must observe lifecycle visibility before the socket send yields."""
+        self.sending = envelope
         event = envelope.event
         if isinstance(event, ResponseStarted):
             self.responses[event.response_id].is_visible = True
@@ -421,6 +442,8 @@ class OutputBuffer:
             pass
 
     def sent(self, envelope: Envelope) -> None:
+        self.sending = None
+        self.output_sent.set()
         event = envelope.event
         if isinstance(event, ResponseFinished):
             self.responses.pop(event.response_id)
@@ -444,5 +467,6 @@ class OutputBuffer:
             )
         )
         self.queued_bytes = sum(size_bytes for _, size_bytes in self.queued_envelopes)
+        self.output_sent.set()
         envelope = Envelope(event=event, is_control=True)
         self.append_unbounded(envelope, envelope_size_bytes(envelope))

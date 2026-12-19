@@ -180,6 +180,8 @@ def session_params(config: SessionConfiguration) -> dict[str, object]:
 
 
 class SessionBridge(InteractionAdapter):
+    reads_at_send_pace = True
+
     def __init__(
         self,
         client: Client,
@@ -202,6 +204,7 @@ class SessionBridge(InteractionAdapter):
         self.ports = ports
         self.limits = limits or SessionLimits()
         self.cleanup_timeout_s = self.limits.operation_timeout_s
+        self.client_output_bytes: int | None = None
         self.encode_input = INPUT_ENCODERS[ports.audio_input.format]
         self.projections: dict[
             tuple[str, str | None], Callable[[OutputChunk], list[OutputEvent]]
@@ -260,6 +263,7 @@ class SessionBridge(InteractionAdapter):
     def set_limits(self, runtime_limits: RuntimeLimits) -> None:
         self.cleanup_timeout_s = runtime_limits.cleanup_timeout_s
         self.limits = pipeline_limits_with_idle_backup(self.limits, runtime_limits)
+        self.client_output_bytes = runtime_limits.max_output_bytes
 
     async def open(
         self, session_id: str, config: SessionConfiguration, emit: OutputSink
@@ -281,6 +285,7 @@ class SessionBridge(InteractionAdapter):
             notifies_output_control=config.get("sglang", {}).get(
                 "priority_output_control", False
             ),
+            client_output_bytes=self.client_output_bytes,
         )
         self.output_reader_task = asyncio.create_task(self.read_session_outputs())
 

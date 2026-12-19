@@ -347,6 +347,27 @@ def test_graph_outputs_count_against_max_output_bytes_until_the_client_takes_the
 
 
 @pytest.mark.asyncio
+async def test_a_client_at_its_connection_s_pace_brings_the_budget_of_its_queue(
+    tmp_path,
+):
+    graph = SessionGraph(
+        nodes={name: SessionNode(stages=(name,), inputs=("input",)) for name in NODES},
+        publish={name: ("text",) for name in NODES},
+    )
+    async with pipeline(tmp_path, names=NODES) as (coordinator, _, _):
+        coordinator.session_graph = graph
+        identity = await coordinator.open_session(
+            OmniRequest(None), client_output_bytes=1 << 25
+        )
+        runtime = coordinator.graphs[identity.id]
+        assert runtime.playback.limits == replace(
+            SessionLimits(), max_output_chunks=0, max_output_bytes=1 << 25
+        )
+        assert runtime.limits == SessionLimits()
+        await coordinator.close_session(identity)
+
+
+@pytest.mark.asyncio
 async def test_input_fans_out_to_every_reader_and_input_done_waits_for_all(tmp_path):
     graph = SessionGraph(
         nodes={name: SessionNode(stages=(name,), inputs=("input",)) for name in NODES},

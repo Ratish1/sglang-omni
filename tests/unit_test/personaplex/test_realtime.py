@@ -179,6 +179,7 @@ class ScriptedPipeline:
         session_id: str | None,
         tentative_barge_in: bool = False,
         notifies_output_control: bool = False,
+        client_output_bytes: int | None = None,
     ) -> SessionIdentity:
         self.opened.append(request)
         return SessionIdentity(session_id or "call")
