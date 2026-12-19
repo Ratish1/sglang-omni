@@ -10,7 +10,6 @@ import time
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator
-from contextvars import ContextVar
 from dataclasses import replace
 
 from sglang_omni.admission import (
@@ -123,6 +122,9 @@ class SessionRuntime:
         self.read_unit_count = 0
         # note (ratish): The open adapter's output, which the connection's sender takes.
         self.output_stream: AsyncIterator[tuple[OutputEvent, Unit | None]] | None = None
+        self.next_output: (
+            asyncio.Future[tuple[OutputEvent, Unit | None] | None] | None
+        ) = None
         self.is_input_ended = False
         self.end_event_id: str | None = None
         self.command_lock = asyncio.Lock()
@@ -137,9 +139,6 @@ class SessionRuntime:
         self.close_task: asyncio.Task[None] | None = None
         self.closed_event: asyncio.Event = asyncio.Event()
         self.close_reason: str | None = None
-        self.processing_unit: ContextVar[Unit | None] = ContextVar(
-            "realtime_unit", default=None
-        )
 
     @property
     def pending_samples(self) -> int:
@@ -202,42 +201,45 @@ class SessionRuntime:
             return False
 
     async def outputs(self) -> AsyncIterator[Envelope]:
-        """What the connection sends, in order: what is queued (replies, receipts, closing events), then the adapter's next output, which is taken only once the queue is sent, so the adapter's Session holds what waits for the client."""
-        next_output: asyncio.Future[tuple[OutputEvent, Unit | None] | None] | None = (
-            None
-        )
-        try:
-            while True:
-                while (envelope := self.output_buffer.dequeue()) is not None:
-                    yield envelope
-                if self.state == "CLOSED":
-                    return
-                elif (
-                    next_output is None
-                    and self.output_stream is not None
-                    and self.state == "OPEN"
-                ):
-                    next_output = asyncio.ensure_future(anext(self.output_stream, None))
-                else:
-                    pass
-                self.output_buffer.output_ready.clear()
-                queued = asyncio.ensure_future(self.output_buffer.output_ready.wait())
+        """What the connection sends, in order: what is queued (replies, receipts, closing events), then the adapter's next output, which is taken only once the queue is sent, so the adapter's Session holds what waits for the client. The read of the adapter's next output is the session's own, so a sender that leaves loses none."""
+        while True:
+            while (envelope := self.output_buffer.dequeue()) is not None:
+                yield envelope
+            if self.state == "CLOSED":
+                return
+            elif (
+                self.next_output is None
+                and self.output_stream is not None
+                and self.state == "OPEN"
+            ):
+                self.next_output = asyncio.ensure_future(
+                    anext(self.output_stream, None)
+                )
+            else:
+                pass
+            self.output_buffer.output_ready.clear()
+            queued = asyncio.ensure_future(self.output_buffer.output_ready.wait())
+            try:
                 await asyncio.wait(
-                    {queued} if next_output is None else {queued, next_output},
+                    (
+                        {queued}
+                        if self.next_output is None
+                        else {queued, self.next_output}
+                    ),
                     return_when=asyncio.FIRST_COMPLETED,
                 )
+            finally:
                 queued.cancel()
-                if next_output is not None and next_output.done():
-                    produced, next_output = next_output.result(), None
+            if self.next_output is not None and self.next_output.done():
+                read, self.next_output = self.next_output, None
+                try:
+                    produced = None if read.cancelled() else read.result()
                     if produced is None:
                         self.output_stream = None
                     else:
                         await self.emit(*produced)
-                else:
-                    pass
-        finally:
-            if next_output is not None:
-                next_output.cancel()
+                except Exception as exc:
+                    self.fail_for(exc, "output")
             else:
                 pass
 
@@ -253,15 +255,14 @@ class SessionRuntime:
             else:
                 self.read_unit_count += 1
         else:
-            producing_unit = unit or self.processing_unit.get()
             modalities = (
-                producing_unit.output_modalities if producing_unit is not None else None
+                unit.output_modalities if unit is not None else None
             ) or tuple(
                 self.granted.get(
                     "output_modalities", self.capabilities.output_modalities
                 )
             )
-            self.output_buffer.emit(event, producing_unit, modalities)
+            self.output_buffer.emit(event, unit, modalities)
             self.mark_activity()
 
     def require_open(self) -> None:
@@ -790,7 +791,6 @@ class SessionRuntime:
                     unit = replace(unit, eos=False)
                 else:
                     pass
-                self.processing_unit.set(unit)
                 try:
                     consumption = (
                         0
@@ -895,20 +895,8 @@ class SessionRuntime:
             else:
                 pass
             raise
-        except ProtocolError as exc:
-            self.fail(str(exc), exc.code)
         except Exception as exc:
-            if ContextExhaustedError.matches(exc):
-                code = ContextExhaustedError.CODE
-            elif SessionCapacityExhaustedError.matches(exc):
-                code = SessionCapacityExhaustedError.CODE
-            else:
-                code = failure_code(exc)
-            logger.error(
-                f"Realtime session {self.session_id} input pump failed: {exc}",
-                exc_info=code == CLOSE_REASON_INTERNAL,
-            )
-            self.fail(str(exc), code)
+            self.fail_for(exc, "input pump")
 
     async def watch_activity(self) -> None:
         # note (Haiyang Luo): OPEN has no wake-up event; cap waits at the idle timeout.
@@ -940,6 +928,23 @@ class SessionRuntime:
                     CLOSE_REASON_IDLE_TIMEOUT,
                 )
                 return
+
+    def fail_for(self, exc: Exception, source: str) -> None:
+        """Close the session for an error of its input pump or of its output, under the error's own code."""
+        if isinstance(exc, ProtocolError):
+            self.fail(str(exc), exc.code)
+        else:
+            if ContextExhaustedError.matches(exc):
+                code = ContextExhaustedError.CODE
+            elif SessionCapacityExhaustedError.matches(exc):
+                code = SessionCapacityExhaustedError.CODE
+            else:
+                code = failure_code(exc)
+            logger.error(
+                f"Realtime session {self.session_id} {source} failed: {exc}",
+                exc_info=code == CLOSE_REASON_INTERNAL,
+            )
+            self.fail(str(exc), code)
 
     def fail(
         self,
@@ -984,6 +989,10 @@ class SessionRuntime:
         except Exception as exc:
             cleanup_error = exc
         finally:
+            if self.next_output is not None:
+                self.next_output.cancel()
+            else:
+                pass
             try:
                 await cancel_local_tasks(
                     [self.pump_task, self.watchdog_task], self.limits.cleanup_timeout_s
