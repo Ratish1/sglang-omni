@@ -398,6 +398,7 @@ def test_speech_hooks_emit_voice_chunks_for_the_correct_session(
     payloads = hooks.append_batch(appends)
 
     assert payloads == [append.payload for append in appends]
+    listening_chunks = voice_of(listening_chunks)
     assert [chunk.payload["pcm"] for chunk in listening_chunks] == [b""]
     assert not listening_chunks[0].payload["is_partial"]
     assert [
