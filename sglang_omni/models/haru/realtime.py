@@ -7,7 +7,6 @@ import io
 import secrets
 import sys
 import wave
-from dataclasses import replace
 from functools import partial
 
 import numpy as np
@@ -22,7 +21,7 @@ from sglang_omni.models.haru.config import (
 )
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import OutputChunk, SessionLimits
-from sglang_omni.serve.realtime.adapters import CoordinatorAdapter
+from sglang_omni.proto.streams import PCM16, AudioPort, SessionPorts
 from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
@@ -30,10 +29,11 @@ from sglang_omni.serve.realtime.manager import (
 from sglang_omni.serve.realtime.output import (
     OutputEvent,
     ResponseStatus,
-    ResponseWriter,
     TurnFailure,
+    UnitRead,
 )
 from sglang_omni.serve.realtime.schema import AudioReference, SessionConfiguration
+from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import (
     MAX_BUFFERED_INPUT_S,
     PCM16_BYTES_PER_SAMPLE,
@@ -85,70 +85,17 @@ def build_session_request(
     return OmniRequest(inputs=None, params=params)
 
 
-class HaruOutput:
-    def __init__(self) -> None:
-        self.response = ResponseWriter()
-        self.response_number = 0
-        self.has_spoken = False
-        self.quiet_frames = 0
-
-    def __call__(self, output: OutputChunk) -> list[OutputEvent]:
-        payload = output.payload
-        if not isinstance(payload, dict):
-            raise ValueError("Haru output must contain PCM16 and text")
-        else:
-            pcm, text = payload.get("pcm"), payload.get("text")
-        if not isinstance(pcm, bytes) or not isinstance(text, str):
-            raise ValueError("Haru output must contain PCM16 and text")
-        elif not pcm and not text:
-            return []
-        else:
-            pass
-        events: list[OutputEvent] = []
-        if self.response.response_id is None:
-            identity = output.session_identity
-            response_id = (
-                f"{identity.id}-o{identity.open_index}-r{self.response_number}"
-            )
-            events.append(self.response.start(response_id, response_id + "-message"))
-        else:
-            pass
-        if pcm:
-            events.append(self.response.write_audio(pcm))
-            samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
-            is_quiet = float(np.sqrt(np.mean(np.square(samples)))) < QUIET_FRAME_RMS
-        else:
-            is_quiet = True
-        if text:
-            events.append(self.response.write_text(text))
-            self.has_spoken = True
-            self.quiet_frames = 0
-        elif not is_quiet:
-            self.quiet_frames = 0
-        elif self.has_spoken:
-            self.quiet_frames += 1
-        else:
-            pass
-        if self.quiet_frames == TURN_END_QUIET_FRAMES:
-            # note (Haoling Pu): The audio stream goes on in the next response, so the pause reason tells a client to keep playing what it has buffered.
-            events.extend(self.finish("completed", "pause"))
-        else:
-            pass
-        return events
-
-    def finish(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
-        if self.response.response_id is None:
-            return []
-        else:
-            pass
-        events = self.response.finish(status, reason)
-        self.response_number += 1
-        self.has_spoken = False
-        self.quiet_frames = 0
-        return events
+PORTS = SessionPorts(
+    input=(AudioPort(PCM16, SAMPLE_RATE_HZ),),
+    output=AudioPort(PCM16, SAMPLE_RATE_HZ),
+    unit_ms=NATIVE_UNIT_MILLISECONDS,
+    answers_units=True,
+)
 
 
-class HaruRealtimeAdapter(CoordinatorAdapter):
+class HaruRealtimeAdapter(SessionBridge):
+    """Haru speaks its first frame from the prompt, before any caller audio; its stream never stops, so a reply ends at a pause, and a cancel ends the reply here, the model having no stop."""
+
     def __init__(
         self,
         client: Client,
@@ -156,26 +103,30 @@ class HaruRealtimeAdapter(CoordinatorAdapter):
         *,
         session_limits: SessionLimits | None = None,
     ) -> None:
-        self.haru_output = HaruOutput()
         self.publish_first_frame = pipeline_config.sampling.speak_first
         self.initial_events: list[OutputEvent] = []
         self.response_lock = asyncio.Lock()
+        self.has_spoken = False
+        self.quiet_frames = 0
         super().__init__(
             client,
-            request_builder=partial(build_session_request, pipeline_config),
-            output_converter=self.haru_output,
-            input_sample_rate_hz=SAMPLE_RATE_HZ,
-            atomic_consumption=True,
+            PORTS,
             limits=session_limits,
+            request_builder=partial(build_session_request, pipeline_config),
         )
 
     async def open(
         self, session_id: str, config: SessionConfiguration, emit: OutputSink
     ) -> None:
+        is_first_frame_read = asyncio.Event()
+
         async def collect_initial_output(
             event: OutputEvent, unit: Unit | None = None
         ) -> None:
-            self.initial_events.append(event)
+            if isinstance(event, UnitRead):
+                is_first_frame_read.set()
+            else:
+                self.initial_events.append(event)
 
         self.publish_first_frame = (
             config.get("sglang", {})
@@ -185,6 +136,7 @@ class HaruRealtimeAdapter(CoordinatorAdapter):
         await super().open(session_id, config, collect_initial_output)
         # Note (wbn): Frame zero comes from prompt prefill, before any caller samples.
         await super().process(Unit(index=0, start_sample=0, pcm=b"", real_samples=0))
+        await is_first_frame_read.wait()
         self.output_sink = emit
 
     def startup_output(self) -> tuple[OutputEvent, ...]:
@@ -201,15 +153,46 @@ class HaruRealtimeAdapter(CoordinatorAdapter):
             for event in self.initial_events:
                 await self.output_sink(event, unit)
             self.initial_events.clear()
-            consumed_samples = await super().process(
-                replace(unit, input_sequence=unit.pipeline_sequence + 1)
+            return await super().process(unit)
+
+    def on_voice_unit(self, output: OutputChunk) -> list[OutputEvent]:
+        events = super().on_voice_unit(output)
+        pcm = output.payload["pcm"]
+        if not events:
+            return events
+        elif output.payload["text"]:
+            self.has_spoken = True
+            self.quiet_frames = 0
+        elif (
+            pcm
+            and float(
+                np.sqrt(
+                    np.mean(
+                        np.square(np.frombuffer(pcm, dtype="<i2").astype(np.float32))
+                    )
+                )
             )
-            if unit.eos:
-                for event in self.haru_output.finish("completed", "stop"):
-                    await self.output_sink(event, unit)
-            else:
-                pass
-            return consumed_samples
+            >= QUIET_FRAME_RMS
+        ):
+            self.quiet_frames = 0
+        elif self.has_spoken:
+            self.quiet_frames += 1
+        else:
+            pass
+        if self.quiet_frames == TURN_END_QUIET_FRAMES:
+            # note (Haoling Pu): The audio stream goes on in the next response, so the pause reason tells a client to keep playing what it has buffered.
+            events.extend(self.finish_reply("completed", "pause"))
+        else:
+            pass
+        return events
+
+    def finish_reply(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
+        self.has_spoken = False
+        self.quiet_frames = 0
+        if self.response.response_id is None:
+            return []
+        else:
+            return self.response.finish(status, reason)
 
     async def cancel(self) -> None:
         assert self.output_sink is not None
@@ -217,7 +200,7 @@ class HaruRealtimeAdapter(CoordinatorAdapter):
             if self.initial_events:
                 return
             else:
-                for event in self.haru_output.finish("cancelled", "cancelled"):
+                for event in self.finish_reply("cancelled", "cancelled"):
                     await self.output_sink(event)
 
 

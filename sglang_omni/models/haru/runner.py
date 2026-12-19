@@ -33,6 +33,7 @@ from sglang_omni.models.haru.config import HaruSampling
 from sglang_omni.models.haru.sglang_model import HaruSGLangModel
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
+from sglang_omni.proto.streams import VOICE_UNIT
 from sglang_omni.scheduling.sglang_backend.ar_session import ARSessionAdapter
 from sglang_omni.scheduling.sglang_backend.request_data import SGLangARRequestData
 from sglang_omni.scheduling.types import SchedulerOutput, SchedulerRequest
@@ -268,6 +269,7 @@ class HaruModelRunner(ModelRunner):
                     "text": state.detokenizer.push(token_id),
                     "pcm": pcm.tobytes(),
                 },
+                format=VOICE_UNIT,
             )
             state.frame_index += 1
         result.next_token_ids = torch.cat(tokens)
