@@ -158,7 +158,11 @@ def test_output_answers_every_input_frame_once_the_end_flushes_the_encoder(hooks
         pairs = stereo_unit.reshape(-1, 2).astype(np.int32)
         assert np.array_equal(mono_unit, np.floor_divide(pairs.sum(axis=1), 2))
     for session in (mono_session, stereo_session):
-        starts = [chunk.t_start_ms for chunk in session.emitted]
+        starts = [
+            chunk.t_start_ms
+            for chunk in session.emitted
+            if chunk.format != SESSION_CONTROL
+        ]
         assert starts == [0.0, 0.0, 40.0, 80.0, 120.0]
 
 

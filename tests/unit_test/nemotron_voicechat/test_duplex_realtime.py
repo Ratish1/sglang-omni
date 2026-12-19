@@ -21,7 +21,14 @@ from sglang_omni.proto.session import (
     SessionLimits,
     TimedChunk,
 )
-from sglang_omni.proto.streams import VOICE_UNIT
+from sglang_omni.proto.streams import (
+    CONTROL,
+    SESSION_CONTROL,
+    SESSION_REPLY_TURN,
+    TURN_DONE,
+    TURN_STARTED,
+    VOICE_UNIT,
+)
 from sglang_omni.serve.openai_api import create_app
 from sglang_omni.serve.realtime.manager import RealtimeDeployment
 from sglang_omni.serve.realtime.schema import JsonObject, JsonValue
@@ -78,8 +85,20 @@ class RecordingSessionClient:
             },
             VOICE_UNIT,
             chunk.eos,
+            turn=SESSION_REPLY_TURN,
         )
+        control = replace(output, modality=CONTROL, format=SESSION_CONTROL, eos=False)
+        if len(self.chunks) == 1:
+            await self.output_queue.put(
+                replace(control, payload={"type": TURN_STARTED})
+            )
+        else:
+            pass
         await self.output_queue.put(output)
+        if chunk.eos:
+            await self.output_queue.put(replace(control, payload={"type": TURN_DONE}))
+        else:
+            pass
         await self.output_queue.put(replace(output, payload=None, kind="input_done"))
         if done is not None:
             asyncio.get_running_loop().call_soon(done.set_result, None)

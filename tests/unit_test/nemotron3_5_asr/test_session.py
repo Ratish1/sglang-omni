@@ -27,6 +27,7 @@ from sglang_omni.proto.session import (
     SessionOperation,
     TimedChunk,
 )
+from sglang_omni.proto.streams import TURN_DONE, TURN_STARTED
 from sglang_omni.scheduling.message import IncomingMessage
 from tests.unit_test.nemotron3_5_asr.test_streaming import FakeRunner
 
@@ -159,7 +160,7 @@ def test_real_scheduler_forms_one_eight_session_runner_call() -> None:
         assert all(scheduler.outbox.get(timeout=5).type == "result" for _ in identities)
         for identity in identities:
             submit(scheduler, payload_for(identity, "append"))
-        messages = [scheduler.outbox.get(timeout=5) for _ in range(16)]
+        messages = [scheduler.outbox.get(timeout=5) for _ in range(24)]
         assert [len(batch) for batch in runner.batches] == [8]
         assert len({id(state) for state in runner.batches[0]}) == 8
         for identity in identities:
@@ -167,7 +168,7 @@ def test_real_scheduler_forms_one_eight_session_runner_call() -> None:
                 message.type
                 for message in messages
                 if message.request_id.startswith(identity.id + ":")
-            ] == ["stream", "result"]
+            ] == ["stream", "stream", "result"]
     assert runner.is_closed
 
 
@@ -186,6 +187,8 @@ def test_short_inputs_long_append_and_empty_eos(
             assert scheduler.outbox.get(timeout=5).type == "result"
         assert not runner.batches
         submit(scheduler, payload_for(identity, "append", 12, 20000))
+        turn_started = scheduler.outbox.get(timeout=5)
+        assert turn_started.data["payload"] == {"type": TURN_STARTED}
         partial = scheduler.outbox.get(timeout=5)
         assert partial.type == "stream"
         assert scheduler.outbox.get(timeout=5).type == "result"
@@ -196,8 +199,10 @@ def test_short_inputs_long_append_and_empty_eos(
         )
         submit(scheduler, payload_for(identity, "append", 13, 0, eos=True))
         final_chunk = scheduler.outbox.get(timeout=5)
+        turn_done = scheduler.outbox.get(timeout=5)
         final = scheduler.outbox.get(timeout=5)
         assert final_chunk.data["eos"]
+        assert turn_done.data["payload"] == {"type": TURN_DONE}
         assert final.data.data["duration_s"] == pytest.approx(23840 / 16000)
         assert final.data.data["text"] == final_chunk.data["payload"]["full_text"]
 

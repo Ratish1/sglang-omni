@@ -19,7 +19,7 @@ from sglang_omni.models.magenta_rt3.offline import (
 from sglang_omni.models.magenta_rt3.session_hooks import IngestHooks, MagentaRT3Hooks
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import PCM16_STEREO
+from sglang_omni.proto.streams import PCM16_STEREO, SESSION_CONTROL
 from sglang_omni.scheduling.session import SessionAppend, SessionContext
 from tests.unit_test.magenta_rt3.conftest import (
     FakeMusicCoCa,
@@ -183,6 +183,9 @@ def test_a_live_session_returns_exactly_the_offline_stream_output():
         generate.append_batch(
             [SessionAppend(chunk=chunk, payload=payload, context=context)]
         )
-    live = np.frombuffer(b"".join(chunk.payload for chunk in emitted), "<i2")
+    live = np.frombuffer(
+        b"".join(chunk.payload for chunk in emitted if chunk.format != SESSION_CONTROL),
+        "<i2",
+    )
     offline = (offline_frames(stream).reshape(-1) * 32768).astype(np.int16)
     np.testing.assert_array_equal(live, offline)

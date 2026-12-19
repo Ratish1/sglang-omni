@@ -20,7 +20,7 @@ from sglang_omni.models.personaplex.session_hooks import (
 )
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import VOICE_UNIT
+from sglang_omni.proto.streams import SESSION_CONTROL, VOICE_UNIT
 from sglang_omni.scheduling.session import SessionAppend, SessionContext
 
 CALL = SessionIdentity("call")
@@ -153,7 +153,7 @@ def test_code2wav_decodes_sessions_together_and_emits_each_unit_once(random_code
         hooks.close(session)
 
     for session in sessions:
-        chunks = emitted[session]
+        chunks = [chunk for chunk in emitted[session] if chunk.format == VOICE_UNIT]
         whole = random_codec.decode(codes[session].T[None])[0, 0]
         streamed = np.frombuffer(
             b"".join(chunk.payload["pcm"] for chunk in chunks), dtype="<i2"
@@ -189,7 +189,7 @@ def test_relayed_agent_frames_carry_each_frames_tokens_and_audio_energy(random_c
         )
 
     relayed = [chunk for chunk in emitted if chunk.format == AGENT_FRAMES]
-    assert [chunk.format for chunk in emitted] == [
+    assert [chunk.format for chunk in emitted if chunk.format != SESSION_CONTROL] == [
         VOICE_UNIT,
         AGENT_FRAMES,
     ] * 2
