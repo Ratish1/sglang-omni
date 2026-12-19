@@ -27,7 +27,6 @@ from sglang_omni.serve.realtime.constants import (
     CLOSE_REASON_DISCONNECT,
     CLOSE_REASON_IDLE_TIMEOUT,
     CLOSE_REASON_INTERNAL,
-    CLOSE_REASON_OUTPUT_BUDGET_EXHAUSTED,
     CLOSE_REASON_SESSION_UPDATE_TIMEOUT,
 )
 from sglang_omni.serve.realtime.control import (
@@ -44,12 +43,7 @@ from sglang_omni.serve.realtime.control import (
     Updated,
 )
 from sglang_omni.serve.realtime.negotiation import SessionNegotiation
-from sglang_omni.serve.realtime.output import (
-    OutputEvent,
-    PlaybackControl,
-    ResponseStatus,
-    TurnFailure,
-)
+from sglang_omni.serve.realtime.output import OutputEvent, ResponseStatus, TurnFailure
 from sglang_omni.serve.realtime.output_buffer import OutputBuffer
 from sglang_omni.serve.realtime.schema import (
     DEFAULT_MAX_TAIL_UNITS,
@@ -64,7 +58,6 @@ from sglang_omni.serve.realtime.types import (
     Capabilities,
     Envelope,
     InteractionAdapter,
-    OutputBudgetError,
     ProtocolError,
     RuntimeLimits,
     SessionOpenTimeoutError,
@@ -212,8 +205,6 @@ class SessionRuntime:
             return
         elif isinstance(event, TurnFailure):
             self.fail(event.message, event.code)
-        elif isinstance(event, PlaybackControl):
-            self.enqueue_playback_control(event)
         else:
             producing_unit = unit or self.processing_unit.get()
             modalities = (
@@ -229,23 +220,6 @@ class SessionRuntime:
                 await self.output_buffer.wait_until_sent()
             else:
                 pass
-
-    def enqueue_playback_control(self, event: PlaybackControl) -> None:
-        if self.state != "OPEN" or self.close_task is not None:
-            return
-        else:
-            pass
-        try:
-            enqueued = self.output_buffer.enqueue_playback_control(event)
-        except OutputBudgetError as exc:
-            self.fail(str(exc), CLOSE_REASON_OUTPUT_BUDGET_EXHAUSTED)
-            return
-        else:
-            pass
-        if enqueued:
-            self.mark_activity()
-        else:
-            pass
 
     def require_open(self) -> None:
         if self.state != "OPEN":

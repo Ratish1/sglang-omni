@@ -259,6 +259,8 @@ class SessionBridge(InteractionAdapter):
         # Note (Junnan Li): Each turn's response id, and the turns whose reply was cancelled, for plugin media that trails its reply's audio past the reply's end.
         self.turn_responses: dict[int | None, str] = {}
         self.cancelled_turns: set[int | None] = set()
+        # note (ratish): The turns whose reply the Session stopped for the client; their progress and screen reports are not sent.
+        self.stopped_turns: set[int | None] = set()
 
     def set_limits(self, runtime_limits: RuntimeLimits) -> None:
         self.cleanup_timeout_s = runtime_limits.cleanup_timeout_s
@@ -444,8 +446,11 @@ class SessionBridge(InteractionAdapter):
         response_id = self.turn_responses.get(output.turn)
         if response_id is None:
             return []
+        elif command == "interrupt":
+            self.stopped_turns.add(output.turn)
         else:
-            return [PlaybackControl(response_id, command)]
+            pass
+        return [PlaybackControl(response_id, command)]
 
     def on_plugin_chunk(self, output: OutputChunk) -> list[OutputEvent]:
         """A chunk of a format the protocol does not interpret goes out as it is, with the response id of its turn's reply, or none; a cancelled reply's chunks are dropped."""
@@ -506,7 +511,7 @@ class SessionBridge(InteractionAdapter):
     def report_target(
         self, turn: int | None, *, allow_completed: bool
     ) -> tuple[str, str] | None:
-        if turn != self.response_turn:
+        if turn != self.response_turn or turn in self.stopped_turns:
             return None
         elif self.response.response_id is not None:
             return self.response.response_id, self.response.item_id
