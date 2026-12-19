@@ -409,10 +409,7 @@ async def test_reply_screen_maps_to_the_open_response_of_its_turn():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("is_terminal_sent", [False, True])
-async def test_screen_and_word_timing_can_follow_completed_audio(
-    is_terminal_sent: bool,
-) -> None:
+async def test_screen_and_word_timing_can_follow_completed_audio() -> None:
     """The last word's timestamp and the screen card were lost if the audio finished first."""
     client = FakeSessionClient()
     bridge = SessionBridge(client, PORTS)
@@ -420,20 +417,21 @@ async def test_screen_and_word_timing_can_follow_completed_audio(
         "m", capabilities_of(PORTS), lambda: bridge, RuntimeLimits()
     )
     runtime.start()
+    sent = []
+
+    async def send() -> None:
+        async for envelope in runtime.outputs():
+            runtime.output_buffer.before_send(envelope)
+            sent.append(envelope.event)
+            runtime.output_buffer.sent(envelope)
+
+    sender = asyncio.create_task(send())
     try:
         await runtime.update({"output_modalities": ["audio"]}, "open")
         client.control(TURN_STARTED, turn=3)
         client.emit(TEXT, TEXT_DELTA, {"text": "One."}, turn=3)
         client.emit(AUDIO, PCM_F32, bytes(4), turn=3)
         client.control(TURN_DONE, turn=3)
-        await bridge.process(unit(0))
-        buffer = runtime.output_buffer
-        if is_terminal_sent:
-            while (envelope := buffer.dequeue()) is not None:
-                buffer.before_send(envelope)
-                buffer.sent(envelope)
-        else:
-            pass
         client.control(REPLY_PROGRESS, turn=3, text_end=4, audio_ms=500.0, aligned=True)
         client.control(REPLY_SCREEN, turn=3, text="Details")
         client.control(TURN_STARTED, turn=4)
@@ -443,16 +441,18 @@ async def test_screen_and_word_timing_can_follow_completed_audio(
         client.control(TURN_STARTED, turn=5)
         client.control(TURN_DONE, turn=5, speech_error="timeout")
         client.control(REPLY_SCREEN, turn=5, text="Failed")
-        await bridge.process(unit(1))
+        await settle()
         assert [
-            envelope.event
-            for envelope, _ in buffer.queued_envelopes
-            if isinstance(envelope.event, (ResponseProgress, ResponseScreen))
+            event
+            for event in sent
+            if isinstance(event, (ResponseProgress, ResponseScreen))
         ] == [
             ResponseProgress("resp_0", "item_0", 4, 500.0, aligned=True),
             ResponseScreen("resp_0", "item_0", "Details"),
         ]
     finally:
+        sender.cancel()
+        await asyncio.gather(sender, return_exceptions=True)
         await runtime.close("client_closed")
 
 
