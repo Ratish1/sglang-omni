@@ -212,6 +212,7 @@ class ScriptedPipeline:
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
+        done: asyncio.Future[None] | None = None,
     ) -> int:
         self.appended.append(chunk)
         if chunk.payload:

@@ -277,6 +277,7 @@ class ScriptedPipeline:
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
+        done: asyncio.Future[None] | None = None,
     ) -> int:
         if chunk.payload:
             reply = {"text": f"w{chunk.seq} ", "pcm": b"\1\0" * SAMPLES_PER_FRAME}

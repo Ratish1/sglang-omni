@@ -141,6 +141,7 @@ class VoiceCoordinator(FakeSessionClient):
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
+        done: asyncio.Future[None] | None = None,
     ) -> int:
         appended_unit_index = await super().append_session(session_identity, chunk)
         self.append_started.set()
@@ -166,6 +167,7 @@ class TailCoordinator(FakeSessionClient):
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
+        done: asyncio.Future[None] | None = None,
     ) -> int:
         return await super().append_session(session_identity, chunk)
 

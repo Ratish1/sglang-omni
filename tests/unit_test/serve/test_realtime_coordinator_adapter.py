@@ -50,6 +50,7 @@ class SessionCoordinator(FakeSessionClient):
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
+        done: asyncio.Future[None] | None = None,
     ) -> int:
         self.ready_timestamps_ns.append(ready_timestamp_ns)
         self.ready_run_ids.append(ready_run_id)
