@@ -241,6 +241,19 @@ async def test_a_client_that_bounds_output_by_bytes_may_leave_more_than_max_outp
 
 
 @pytest.mark.asyncio(loop_scope="session")
+async def test_a_route_open_takes_one_open_index(linear_pair):
+    """Reply ids and sampling seeds carry the open index, so the next route's index is the next number; turns red if a route's conversation takes an index beside its node's."""
+    coordinator, _, _ = linear_pair
+    first = await coordinator.open_session(OmniRequest(None), stages=["source", "sink"])
+    second = await coordinator.open_session(
+        OmniRequest(None), stages=["source", "sink"]
+    )
+    assert second.open_index == first.open_index + 1
+    await coordinator.close_session(first)
+    await coordinator.close_session(second)
+
+
+@pytest.mark.asyncio(loop_scope="session")
 async def test_idle_timeout_closes_session_and_wakes_reader(linear_pair):
     coordinator, _, _ = linear_pair
     session_identity = await coordinator.open_session(

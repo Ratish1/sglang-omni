@@ -574,12 +574,14 @@ class SessionGraphRunner(CoordinatorSessions):
         )
         nodes = await self.open_graph_nodes(node_request, graph, limits, session_id)
         output_wake = output_wake or asyncio.Event()
+        if graph.is_route:
+            # note (ratish): A route is its node, so it has the node's identity and takes no open index of its own.
+            session_identity = next(iter(nodes.values())).session_identity
+        else:
+            session_identity = SessionIdentity(session_id, self.next_open_index)
+            self.next_open_index += 1
         runtime = SessionGraphRuntime(
-            session_identity=(
-                next(iter(nodes.values())).session_identity
-                if graph.is_route
-                else SessionIdentity(session_id, self.next_open_index)
-            ),
+            session_identity=session_identity,
             graph=graph,
             nodes=nodes,
             limits=limits,
@@ -610,7 +612,6 @@ class SessionGraphRunner(CoordinatorSessions):
             ),
             tentative_barge_in_sources=tentative_barge_in_sources,
         )
-        self.next_open_index += 1
         self.graphs[session_id] = runtime
         self.start_graph_tasks(runtime)
         return runtime.session_identity
