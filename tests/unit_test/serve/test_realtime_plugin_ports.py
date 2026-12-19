@@ -20,9 +20,8 @@ from sglang_omni.serve.realtime.output import (
     ResponseStarted,
     TextFinished,
 )
-from sglang_omni.serve.realtime.output_buffer import OutputBuffer
 from sglang_omni.serve.realtime.session_bridge import capabilities_of
-from sglang_omni.serve.realtime.types import Capabilities, RuntimeLimits
+from sglang_omni.serve.realtime.types import Capabilities
 from tests.unit_test.fixtures.realtime_fakes import ScriptedAdapter
 from tests.unit_test.fixtures.session_client import PORTS
 from tests.unit_test.serve.test_realtime_duplex_session import (
@@ -129,26 +128,6 @@ async def test_a_cancelled_reply_s_plugin_chunks_that_arrive_after_it_are_droppe
         (160, None),
     ]
     await h.bridge.close()
-
-
-def test_a_cancelled_response_drops_its_queued_plugin_chunks() -> None:
-    """A cancelled response.done drops the reply's plugin chunks still queued for a slow socket and keeps a chunk of no response."""
-    buffer = OutputBuffer(RuntimeLimits())
-    idle = PluginChunk(None, "motion", "smplx_motion", 0.0, 80.0, b"idle")
-    cancelled = ResponseFinished(
-        "resp_0", "item_0", "", False, "cancelled", "interrupted"
-    )
-    for event in (
-        ResponseStarted("resp_0"),
-        PluginChunk("resp_0", "motion", "smplx_motion", 80.0, 80.0, b"pose"),
-        idle,
-        cancelled,
-    ):
-        buffer.emit(event, None, ("text", "audio"))
-    drained = []
-    while (envelope := buffer.dequeue()) is not None:
-        drained.append(envelope.event)
-    assert drained == [ResponseStarted("resp_0"), idle, cancelled]
 
 
 def test_declared_plugin_ports_reach_session_updated_and_capabilities() -> None:

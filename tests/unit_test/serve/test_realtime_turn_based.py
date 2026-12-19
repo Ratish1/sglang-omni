@@ -40,7 +40,11 @@ from sglang_omni.serve.realtime.types import (
     RuntimeLimits,
     Unit,
 )
-from tests.unit_test.fixtures.realtime_fakes import QueuedOutputs, ScriptedAdapter
+from tests.unit_test.fixtures.realtime_fakes import (
+    SETTLE_ITERATIONS,
+    QueuedOutputs,
+    ScriptedAdapter,
+)
 from tests.unit_test.fixtures.session_client import PORTS
 
 TURN_BASED = capabilities_of(PORTS)
@@ -293,10 +297,22 @@ class HeldSpanAdapter(CommittingAdapter):
         return await super().process(unit)
 
 
-def unit_receipts(runtime: SessionRuntime) -> list[tuple[str, int, int]]:
+async def unit_receipts(runtime: SessionRuntime) -> list[tuple[str, int, int]]:
+    """The receipts of the units the session has for its sender now."""
+    envelopes = []
+
+    async def send() -> None:
+        async for envelope in runtime.outputs():
+            envelopes.append(envelope)
+
+    sender = asyncio.create_task(send())
+    for _ in range(10 * SETTLE_ITERATIONS):
+        await asyncio.sleep(0)
+    sender.cancel()
+    await asyncio.gather(sender, return_exceptions=True)
     return [
         (envelope.unit.unit_id, envelope.unit.start_sample, envelope.unit.real_samples)
-        for envelope in iter(runtime.output_buffer.dequeue, None)
+        for envelope in envelopes
         if isinstance(envelope.event, UnitCompleted)
     ]
 
@@ -409,7 +425,9 @@ async def test_server_vad_ends_the_turn_at_the_client_packet_that_completes_the_
         start_sample + sample_count for start_sample, sample_count in adapter.spans
     ]
     assert [start_sample for start_sample, _ in adapter.spans] == [0, *span_ends[:-1]]
-    assert unit_receipts(runtime) == [(f"unit_{i}", 3200 * i, 3200) for i in range(12)]
+    assert await unit_receipts(runtime) == [
+        (f"unit_{i}", 3200 * i, 3200) for i in range(12)
+    ]
     await runtime.close("client_closed")
 
 
@@ -433,13 +451,13 @@ async def test_a_clear_ends_the_unit_whose_audio_already_reached_the_session(
     for _ in range(10):
         await asyncio.sleep(0)
     await runtime.clear("e2")
-    receipts = unit_receipts(runtime)
+    receipts = await unit_receipts(runtime)
     assert receipts == receipts_at_clear
     adapter.release.set()
     await runtime.append(b"\1\0" * 3200, 1, 80.0, "e3")
     for _ in range(10):
         await asyncio.sleep(0)
-    receipts += unit_receipts(runtime)
+    receipts += await unit_receipts(runtime)
     assert adapter.events == [("unit", 1280), ("unit", 3200)]
     assert receipts == [
         ("unit_0", 0, 1280),
@@ -465,7 +483,7 @@ async def test_a_commit_or_the_input_end_completes_the_unit_whose_audio_already_
         await runtime.end("e2")
     for _ in range(10):
         await asyncio.sleep(0)
-    assert unit_receipts(runtime) == [("unit_0", 0, 1280)]
+    assert await unit_receipts(runtime) == [("unit_0", 0, 1280)]
     await runtime.close("client_closed")
 
 

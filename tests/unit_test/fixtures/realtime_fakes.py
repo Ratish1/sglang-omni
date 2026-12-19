@@ -108,7 +108,7 @@ class ScriptedAdapter(InteractionAdapter):
     async def process(self, unit: Unit) -> int | tuple[int, int]:
         self.units.append(unit)
         for event in self.reply:
-            await self.output_sink(event)
+            await self.output_sink(event, unit)
         self.output_sink.finish_unit(unit)
         if self.is_holding_input:
             self.held_samples += unit.real_samples

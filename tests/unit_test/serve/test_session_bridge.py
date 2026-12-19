@@ -226,7 +226,7 @@ async def test_a_native_reply_is_one_response_that_ends_with_the_input():
     assert h.events == [
         (ResponseStarted("resp_0"), first),
         (AudioDelta("resp_0", "item_0", b"\x01\x00"), first),
-        (UnitRead(), None),
+        (UnitRead(), first),
         (TextDelta("resp_0", "item_0", "hi"), last),
         (TextFinished("resp_0", "item_0", "hi"), last),
         (AudioFinished("resp_0", "item_0"), last),
@@ -234,7 +234,7 @@ async def test_a_native_reply_is_one_response_that_ends_with_the_input():
             ResponseFinished("resp_0", "item_0", "hi", True, "completed", "stop"),
             last,
         ),
-        (UnitRead(), None),
+        (UnitRead(), last),
     ]
     await h.bridge.close()
 
@@ -243,9 +243,10 @@ async def test_a_native_reply_is_one_response_that_ends_with_the_input():
 async def test_a_native_session_that_said_nothing_opens_no_response():
     h = Harness(NATIVE_PORTS)
     await h.open()
-    await h.bridge.process(unit(0, eos=True))
+    only = unit(0, eos=True)
+    await h.bridge.process(only)
     await settle()
-    assert h.events == [(UnitRead(), None)]
+    assert h.events == [(UnitRead(), only)]
     await h.bridge.close()
 
 
@@ -484,7 +485,6 @@ async def test_screen_and_word_timing_can_follow_completed_audio() -> None:
         async for envelope in runtime.outputs():
             runtime.output_buffer.before_send(envelope)
             sent.append(envelope.event)
-            runtime.output_buffer.sent(envelope)
 
     sender = asyncio.create_task(send())
     try:

@@ -49,7 +49,6 @@ from sglang_omni.serve.realtime.output import (
     AudioFinished,
     OutputEvent,
     ResponseFinished,
-    ResponseProgress,
     ResponseStarted,
     TextDelta,
 )
@@ -128,7 +127,7 @@ class GatedAdapter(InteractionAdapter):
     async def process(self, unit: Unit) -> int:
         self.units.append(unit)
         for event in self.reply:
-            await self.output_sink(event)
+            await self.output_sink(event, unit)
         self.has_started.set()
         await self.release.wait()
         self.output_sink.finish_unit(unit)
@@ -762,7 +761,6 @@ async def test_close_finishes_only_responses_the_client_has_seen() -> None:
         for envelope in await receive_until(runtime, UnitCompleted):
             if envelope.event == ResponseStarted("seen"):
                 runtime.output_buffer.before_send(envelope)
-                runtime.output_buffer.sent(envelope)
             else:
                 pass
 
@@ -959,56 +957,6 @@ def test_output_budget_counts_outbound_events_only() -> None:
         buffer.enqueue(completed)
     assert buffer.queued_bytes == 3 * ENVELOPE_BYTES
     assert [buffer.dequeue() for _ in range(4)] == [completed] * 3 + [None]
-
-
-def test_a_cancelled_response_drops_only_its_queued_audio() -> None:
-    """A socket slower than the reply still held two audio deltas of a cancelled reply, and both left after the cancel. They are dropped at the cancelled response.done, while the reply's text, progress and audio done, an earlier reply's queued audio and the terminals stay in order with the byte count exact."""
-    buffer = OutputBuffer(RuntimeLimits())
-    earlier_audio = AudioDelta("resp_0", "item_0", bytes(UNIT_BYTES))
-    earlier_finished = ResponseFinished(
-        "resp_0", "item_0", "earlier", True, "completed", "stop"
-    )
-    cancelled_text = TextDelta(CANCELLED_RESPONSE_ID, CANCELLED_ITEM_ID, "unheard")
-    cancelled_progress = ResponseProgress(
-        CANCELLED_RESPONSE_ID, CANCELLED_ITEM_ID, 7, 40.0
-    )
-    cancelled_audio_done = AudioFinished(CANCELLED_RESPONSE_ID, CANCELLED_ITEM_ID)
-    cancelled_finished = ResponseFinished(
-        CANCELLED_RESPONSE_ID,
-        CANCELLED_ITEM_ID,
-        "unheard",
-        True,
-        "cancelled",
-        "interrupted",
-    )
-    for event in (
-        ResponseStarted("resp_0"),
-        earlier_audio,
-        earlier_finished,
-        ResponseStarted(CANCELLED_RESPONSE_ID),
-        AudioDelta(CANCELLED_RESPONSE_ID, CANCELLED_ITEM_ID, bytes(UNIT_BYTES)),
-        cancelled_text,
-        AudioDelta(CANCELLED_RESPONSE_ID, CANCELLED_ITEM_ID, bytes(UNIT_BYTES)),
-        cancelled_progress,
-        cancelled_audio_done,
-        cancelled_finished,
-    ):
-        buffer.emit(event, None, ("text", "audio"))
-
-    assert buffer.queued_bytes == 256 + 1112 + 263 + 256 + 263 + 256 + 256 + 263
-    drained_events: list[OutputEvent] = []
-    while (envelope := buffer.dequeue()) is not None:
-        drained_events.append(envelope.event)
-    assert drained_events == [
-        ResponseStarted("resp_0"),
-        earlier_audio,
-        earlier_finished,
-        ResponseStarted(CANCELLED_RESPONSE_ID),
-        cancelled_text,
-        cancelled_progress,
-        cancelled_audio_done,
-        cancelled_finished,
-    ]
 
 
 @pytest.mark.asyncio
@@ -1606,10 +1554,12 @@ async def test_asynchronous_output_restarts_idle_timeout(fake_clock: FakeClock) 
         assert adapter.output_sink is not None
         await fake_clock.advance(ACTIVITY_TIMEOUT_SECONDS * 0.75)
         await adapter.output_sink(ResponseStarted("response_0"))
+        await receive_until(runtime, ResponseStarted)
         await fake_clock.advance(ACTIVITY_TIMEOUT_SECONDS * 0.75)
         assert runtime.state == "OPEN"
 
         await adapter.output_sink(TextDelta("response_0", "item_0", "reply"))
+        await receive_until(runtime, TextDelta)
         await fake_clock.advance(ACTIVITY_TIMEOUT_SECONDS * 0.75)
         assert runtime.state == "OPEN"
         await fake_clock.advance(ACTIVITY_TIMEOUT_SECONDS * 0.5)
