@@ -176,11 +176,13 @@ OutputEvent = (
 class ResponseWriter:
     """The response a producer has open: its ids, the text and audio written so far, and the events that close it."""
 
-    def __init__(self) -> None:
+    def __init__(self, has_text: bool = True) -> None:
         self.response_id: str | None = None
         self.item_id = ""
         self.text = ""
         self.has_audio = False
+        # Whether the producer's replies have words at all; one that only plays closes no text.
+        self.has_text = has_text
 
     def start(self, response_id: str, item_id: str) -> ResponseStarted:
         self.response_id = response_id
@@ -198,10 +200,12 @@ class ResponseWriter:
         return AudioDelta(self.response_id, self.item_id, pcm)
 
     def finish(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
-        """Close the response: its whole text, the end of its audio when it has any, and its end with status and reason."""
-        events: list[OutputEvent] = [
-            TextFinished(self.response_id, self.item_id, self.text)
-        ]
+        """Close the response: its whole text when its producer has words, the end of its audio when it has any, and its end with status and reason."""
+        events: list[OutputEvent] = []
+        if self.has_text:
+            events.append(TextFinished(self.response_id, self.item_id, self.text))
+        else:
+            pass
         if self.has_audio:
             events.append(AudioFinished(self.response_id, self.item_id))
         else:

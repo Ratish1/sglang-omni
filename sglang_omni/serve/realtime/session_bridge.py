@@ -211,6 +211,7 @@ class SessionBridge(InteractionAdapter):
         limits: SessionLimits | None = None,
         request_builder: Callable[[SessionConfiguration], OmniRequest] | None = None,
         reply_ids: tuple[str, str] = ("resp_{reply}", "item_{reply}"),
+        has_text: bool = True,
     ) -> None:
         if ports.audio_input.format not in INPUT_ENCODERS or (
             ports.output is not None and ports.output.format not in OUTPUT_DECODERS
@@ -289,7 +290,7 @@ class SessionBridge(InteractionAdapter):
         self.user_item_id: str | None = None
         self.is_user_item_open = False
         self.turn_count = 0
-        self.response = ResponseWriter()
+        self.response = ResponseWriter(has_text)
         self.response_turn: int | None = None
         # note (Haoling Pu): a truncate still cuts the last ended response until the next reply starts.
         self.ended_response: tuple[int | None, str, str, ResponseStatus] | None = None
