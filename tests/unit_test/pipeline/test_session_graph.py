@@ -1148,6 +1148,22 @@ def test_a_graph_append_learns_its_input_is_done_once_every_reader_confirmed_it(
     loop.close()
 
 
+def test_the_client_eos_enters_a_node_behind_the_feedback_its_inbox_holds():
+    sessions = SessionGraphRunner()
+    graph = input_runtime(
+        voicechat_tool(DataEdge("tool:tool_response", feedback=True)), SessionLimits()
+    )
+    graph.open_turns.add(1)
+    sessions.append_graph(graph, chunk(0, eos=True))
+    inbox = graph.inboxes["voicechat"]
+    assert not inbox.queued and graph.eos_waiting.keys() == {"voicechat"}
+    inbox.put("tool", chunk(7), None, 0)
+    graph.open_turns.discard(1)
+    sessions.release_client_eos(graph)
+    assert [item.source for item in inbox.queued] == ["tool", GRAPH_INPUT]
+    assert inbox.queued[-1].chunk.eos and not graph.eos_waiting
+
+
 def test_a_drop_oldest_append_that_cannot_confirm_the_dropped_input_changes_nothing():
     sessions = SessionGraphRunner()
     edge = DataEdge("input", capacity=1, overflow="drop_oldest")
@@ -2891,79 +2907,6 @@ async def test_a_control_passes_a_client_eos_held_in_a_node_inbox(monkeypatch):
     )
     assert sent == [(("second",), "control")]
     assert [item.arrival for item in second.inbox.queued] == [1]
-
-
-@pytest.mark.asyncio
-async def test_two_held_client_eos_wait_without_holding_the_event_loop(monkeypatch):
-    """A node holding two client EOS of different modalities for the node before it rotated them without awaiting, so its pump never let the event loop run; both go, in arrival order, once the hold ends."""
-    runner = SessionGraphRunner()
-    nodes = {
-        "first": SessionNode(("first",), ("input",)),
-        "second": SessionNode(("second",), ("input",)),
-    }
-    identities = {name: SessionIdentity(f"graph:{name}", 1) for name in nodes}
-    for name, identity in identities.items():
-        runner.sessions[identity.id] = Session(
-            session_identity=identity,
-            request=OmniRequest(None),
-            stages=(name,),
-            bindings={},
-            limits=SessionLimits(),
-            is_node=True,
-        )
-    graph = SessionGraphRuntime(
-        session_identity=SessionIdentity("graph", 1),
-        graph=SessionGraph(nodes=nodes, publish={}),
-        nodes=identities,
-        limits=SessionLimits(),
-        inboxes={
-            name: runner.sessions[identity.id].inbox
-            for name, identity in identities.items()
-        },
-        playback=Playback(limits=SessionLimits()),
-        client_sequences={name: {} for name in nodes},
-    )
-    runner.graphs[graph.session_identity.id] = graph
-    for name, identity in identities.items():
-        runner.graph_node_associations[identity] = (graph.session_identity, name)
-    second = runner.sessions[identities["second"].id]
-    second.inbox.put(GRAPH_INPUT, chunk(0, eos=True), 0, 0)
-    second.inbox.put(
-        GRAPH_INPUT, TimedChunk("text", 0, 0, 1, {"text": ""}, "text", eos=True), 1, 0
-    )
-    looks = 0
-    is_held_input = runner.is_held_input
-
-    def counted_is_held_input(session, item) -> bool:
-        nonlocal looks
-        looks += 1
-        if looks > 100:
-            raise RuntimeError("the pump looks at its inbox without awaiting")
-        else:
-            return is_held_input(session, item)
-
-    submitted = []
-
-    async def submit_session_operation(session, operation, **kwargs) -> str:
-        submitted.append(kwargs["chunk"].modality)
-        return kwargs["request_id"]
-
-    async def finish_session_operation(session, operation, request_id) -> None:
-        pass
-
-    monkeypatch.setattr(runner, "is_held_input", counted_is_held_input)
-    monkeypatch.setattr(runner, "submit_session_operation", submit_session_operation)
-    monkeypatch.setattr(runner, "finish_session_operation", finish_session_operation)
-    pump = asyncio.create_task(runner.pump_session(second))
-    for _ in range(5):
-        await asyncio.sleep(0)
-    assert not pump.done() and submitted == []
-    graph.eos_confirmed.add("first")
-    second.inbox.wake.set()
-    await wait_until(lambda: len(submitted) == 2)
-    assert submitted == ["audio", "text"]
-    pump.cancel()
-    await asyncio.gather(pump, return_exceptions=True)
 
 
 @pytest.mark.parametrize("client_input", [False, True])

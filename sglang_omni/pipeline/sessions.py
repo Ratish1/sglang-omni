@@ -285,6 +285,8 @@ class SessionGraphRuntime:
     open_turns: set[int] = field(default_factory=set)
     eos_confirmed: set[str] = field(default_factory=set)
     end_input: TimedChunk | None = None
+    # note (ratish): The nodes the client's EOS has not been given to yet, each with the EOS's wire bytes.
+    eos_waiting: dict[str, int] = field(default_factory=dict)
     drain_task: asyncio.Task[None] | None = None
     modality_end_ms: dict[str, float] = field(default_factory=dict)
     ended_modalities: set[str] = field(default_factory=set)
@@ -301,11 +303,6 @@ class SessionGraphRuntime:
     def reply_admission_target(self) -> str | None:
         sources = self.tentative_barge_in_sources
         return sources.reply_admission_target if sources is not None else None
-
-    def wake_inputs(self) -> None:
-        """A client EOS held in a node's inbox may go now: wake every node's pump."""
-        for inbox in self.inboxes.values():
-            inbox.wake.set()
 
 
 class CoordinatorSessions:
@@ -813,14 +810,7 @@ class CoordinatorSessions:
         inbox = session.inbox
         try:
             while not session.is_closing:
-                item = next(
-                    (
-                        item
-                        for item in inbox.queued
-                        if not self.is_held_input(session, item)
-                    ),
-                    None,
-                )
+                item = inbox.queued[0] if inbox.queued else None
                 if item is None or (
                     session.control_barriers
                     and item.arrival >= session.control_barriers[0][0]
@@ -838,7 +828,7 @@ class CoordinatorSessions:
                         continue
                 else:
                     pass
-                inbox.queued.remove(item)
+                inbox.queued.popleft()
                 try:
                     for chunk, continues, request_id in self.take_input(session, item):
                         session.in_flight_append = "accepted"
@@ -875,28 +865,6 @@ class CoordinatorSessions:
                     inbox.wake.set()
         except Exception as exc:
             self.fail_session(session, exc)
-
-    def is_held_input(self, session: Session, item: InboxItem) -> bool:
-        """Whether a client EOS waits in a graph node's inbox: until the nodes before the node confirmed theirs and, with a feedback edge, until the open turns ended."""
-        association = self.graph_node_associations.get(session.session_identity)
-        if association is None or not item.chunk.eos or item.client_seq is None:
-            return False
-        else:
-            graph_identity, name = association
-        graph = self.graphs[graph_identity.id]
-        order = graph.graph.order()
-        earlier = order[: order.index(name)]
-        waiting = (
-            set(earlier)
-            & set(graph.graph.reading_nodes(GRAPH_INPUT, item.chunk.format))
-            - graph.eos_confirmed
-        )
-        node = graph.graph.nodes[name]
-        # Note (Junnan Li): A node with a feedback edge takes the client EOS after the open turns end, so it still reads their replies' feedback.
-        return bool(waiting) or bool(
-            graph.open_turns
-            and any(node.bound(source).feedback for source in node.edges())
-        )
 
     def take_input(
         self, session: Session, item: InboxItem
@@ -1029,13 +997,6 @@ class CoordinatorSessions:
             pass
         inbox = session.inbox
         barrier = (inbox.next_arrival, object())
-        # note (ratish): A client EOS held in a node's inbox goes behind the control, as if it arrived after it.
-        for index, item in enumerate(inbox.queued):
-            if self.is_held_input(session, item):
-                inbox.queued[index] = replace(item, arrival=inbox.next_arrival)
-                inbox.next_arrival += 1
-            else:
-                pass
         session.control_barriers.append(barrier)
         try:
             while is_ordered:
@@ -1043,11 +1004,7 @@ class CoordinatorSessions:
                     raise RuntimeError("session is closing")
                 elif (
                     session.control_barriers[0] is barrier
-                    and not any(
-                        item.arrival < barrier[0]
-                        and not self.is_held_input(session, item)
-                        for item in inbox.queued
-                    )
+                    and (not inbox.queued or inbox.queued[0].arrival >= barrier[0])
                     and (
                         session.in_flight_append is None
                         or (should_preempt and session.in_flight_append == "submitted")

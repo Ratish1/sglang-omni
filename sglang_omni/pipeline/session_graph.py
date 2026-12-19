@@ -810,10 +810,10 @@ class SessionGraphRunner(CoordinatorSessions):
             else:
                 graph.inboxes[name].drop(dropped)
                 self.confirm_graph_input(graph, name, dropped.chunk)
-        for name in reading_nodes:
-            graph.inboxes[name].put(GRAPH_INPUT, chunk, chunk.seq, encoded_bytes)
         if chunk.eos:
             graph.end_input = chunk
+            graph.eos_waiting = dict.fromkeys(reading_nodes, encoded_bytes)
+            self.release_client_eos(graph)
             held_turn = graph.playback.held_turn
             if held_turn is not None:
                 graph.playback.release_hold(held_turn)
@@ -833,7 +833,8 @@ class SessionGraphRunner(CoordinatorSessions):
                 pass
             graph.playback.stop_pacing()
         else:
-            pass
+            for name in reading_nodes:
+                graph.inboxes[name].put(GRAPH_INPUT, chunk, chunk.seq, encoded_bytes)
         graph.modality_end_ms[chunk.modality] = chunk.t_start_ms + chunk.duration_ms
         if chunk.eos:
             graph.ended_modalities.add(chunk.modality)
@@ -841,6 +842,27 @@ class SessionGraphRunner(CoordinatorSessions):
             pass
         graph.next_input += 1
         return chunk.seq
+
+    def release_client_eos(self, graph: SessionGraphRuntime) -> None:
+        """Give the client's EOS to each node that may take it now, behind what the node's inbox holds: once the nodes before the node confirmed theirs and, with a feedback edge, once the open turns ended."""
+        order = graph.graph.order()
+        for name, encoded_bytes in list(graph.eos_waiting.items()):
+            eos = graph.end_input
+            earlier = (
+                set(order[: order.index(name)])
+                & set(graph.graph.reading_nodes(GRAPH_INPUT, eos.format))
+                - graph.eos_confirmed
+            )
+            node = graph.graph.nodes[name]
+            # Note (Junnan Li): A node with a feedback edge takes the client EOS after the open turns end, so it still reads their replies' feedback.
+            if earlier or (
+                graph.open_turns
+                and any(node.bound(source).feedback for source in node.edges())
+            ):
+                pass
+            else:
+                del graph.eos_waiting[name]
+                graph.inboxes[name].put(GRAPH_INPUT, eos, eos.seq, encoded_bytes)
 
     def edge_capacity(
         self, graph: SessionGraphRuntime, target: str, source: str
@@ -1118,7 +1140,7 @@ class SessionGraphRunner(CoordinatorSessions):
             graph.open_turns.add(output.turn)
         elif event in (TURN_DONE, TURN_EMPTY, TURN_INTERRUPTED):
             graph.open_turns.discard(output.turn)
-            graph.wake_inputs()
+            self.release_client_eos(graph)
         else:
             pass
         return replace(
@@ -1185,7 +1207,7 @@ class SessionGraphRunner(CoordinatorSessions):
         """One reader is done with the client's input chunk, by taking or by dropping it; the client hears of it once every reader is."""
         if chunk.eos:
             graph.eos_confirmed.add(name)
-            graph.wake_inputs()
+            self.release_client_eos(graph)
         else:
             pass
         graph.pending_input_done[chunk.seq] -= 1
