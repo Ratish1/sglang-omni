@@ -203,21 +203,21 @@ class NodeInbox:
         chunk: TimedChunk,
         client_sequence: int | None,
         encoded_bytes: int,
-    ) -> None:
-        self.queued.append(
-            InboxItem(
-                source=source,
-                chunk=chunk,
-                client_sequence=client_sequence,
-                request_id=f"session-{uuid.uuid4()}",
-                encoded_bytes=encoded_bytes,
-                arrival=self.next_arrival,
-            )
+    ) -> InboxItem:
+        item = InboxItem(
+            source=source,
+            chunk=chunk,
+            client_sequence=client_sequence,
+            request_id=f"session-{uuid.uuid4()}",
+            encoded_bytes=encoded_bytes,
+            arrival=self.next_arrival,
         )
+        self.queued.append(item)
         self.next_arrival += 1
         self.counts[source] += 1
         self.held_bytes += encoded_bytes
         self.wake.set()
+        return item
 
     def drop(self, item: InboxItem) -> None:
         self.queued.remove(item)
@@ -233,7 +233,7 @@ class Session:
     stages: tuple[str, ...]
     bindings: dict[str, int]
     limits: SessionLimits
-    # The conversation this node belongs to and its name there, set once every node of the conversation is open.
+    # The conversation this node belongs to and its name there, set when the conversation is made of its opened nodes.
     conversation: SessionGraphRuntime | None = None
     name: str = ""
     opened: list[str] = field(default_factory=list)
@@ -281,7 +281,7 @@ class SessionGraphRuntime:
     client_sequences: dict[str, dict[int, int]] = field(default_factory=dict)
     pending_input_done: dict[int, int] = field(default_factory=dict)
     input_waiters: dict[int, asyncio.Future[None]] = field(default_factory=dict)
-    # note (ratish): The profiler's readiness of each client input of a graph of one node, until the input is confirmed.
+    # note (ratish): The profiler's readiness of a route's client input, from its append until it enters the node's inbox.
     unit_readiness: dict[int, tuple[int | None, str | None]] = field(
         default_factory=dict
     )
@@ -305,6 +305,10 @@ class SessionGraphRuntime:
     is_closing: bool = False
     has_output_consumer: bool = False
     close_task: asyncio.Task[None] | None = None
+
+    def __post_init__(self) -> None:
+        for name, node in self.nodes.items():
+            node.conversation, node.name = self, name
 
     @property
     def reply_admission_target(self) -> str | None:
@@ -826,16 +830,15 @@ class CoordinatorSessions:
         else:
             chunk = replace(item.chunk, seq=seq)
             session.next_input = seq + 1
-            if item.client_sequence is None:
-                ready_timestamp_ns, ready_run_id = None, None
-            else:
+            if item.client_sequence is not None:
                 graph.client_sequences[name][seq] = item.client_sequence
-                ready_timestamp_ns, ready_run_id = graph.unit_readiness.get(
-                    item.client_sequence, (None, None)
-                )
-            self.emit_input_events(
-                session, item.request_id, chunk, ready_timestamp_ns, ready_run_id
-            )
+            else:
+                pass
+            if item.client_sequence is None or len(graph.nodes) > 1:
+                self.emit_input_events(session, item.request_id, chunk, None, None)
+            else:
+                # note (ratish): A route's unit was admitted when the conversation took it.
+                pass
             yield chunk, False, item.request_id
 
     def fail_session(self, session: Session, error: BaseException) -> None:

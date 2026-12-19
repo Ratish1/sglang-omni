@@ -621,8 +621,6 @@ class SessionGraphRunner(CoordinatorSessions):
         )
         self.next_open_index += 1
         self.graphs[session_id] = runtime
-        for name, node in nodes.items():
-            node.conversation, node.name = runtime, name
         self.start_graph_tasks(runtime)
         return runtime.session_identity
 
@@ -835,9 +833,7 @@ class SessionGraphRunner(CoordinatorSessions):
             graph.playback.stop_pacing()
         else:
             for name in reading_nodes:
-                graph.nodes[name].inbox.put(
-                    GRAPH_INPUT, chunk, chunk.seq, encoded_bytes
-                )
+                self.put_client_input(graph, name, chunk, encoded_bytes)
         graph.modality_end_ms[chunk.modality] = chunk.t_start_ms + chunk.duration_ms
         if chunk.eos:
             graph.ended_modalities.add(chunk.modality)
@@ -865,14 +861,36 @@ class SessionGraphRunner(CoordinatorSessions):
                 pass
             else:
                 graph.eos_waiting.pop(name)
-                graph.nodes[name].inbox.put(GRAPH_INPUT, eos, eos.seq, encoded_bytes)
+                self.put_client_input(graph, name, eos, encoded_bytes)
+
+    def put_client_input(
+        self,
+        graph: SessionGraphRuntime,
+        name: str,
+        chunk: TimedChunk,
+        encoded_bytes: int,
+    ) -> None:
+        """Give a client input to a node's inbox. A route's node numbers its input as the client does, so the unit is admitted here; a node of a larger graph admits it at its own seq when its pump takes it."""
+        node = graph.nodes[name]
+        item = node.inbox.put(GRAPH_INPUT, chunk, chunk.seq, encoded_bytes)
+        if len(graph.nodes) == 1:
+            self.emit_input_events(
+                node,
+                item.request_id,
+                chunk,
+                *graph.unit_readiness.pop(chunk.seq, (None, None)),
+            )
+        else:
+            pass
 
     def edge_capacity(
         self, graph: SessionGraphRuntime, target: str, source: str
     ) -> int:
-        """The chunks an edge holds that the target's pump has not taken: the edge's bound plus max_pending_chunks."""
+        """The chunks an edge holds that the target's pump has not taken: the edge's bound plus max_pending_chunks, and max_pending_chunks alone for a route, which has no edge in front of its session."""
         capacity = graph.graph.nodes[target].bound(source).capacity
-        if capacity is None:
+        if len(graph.nodes) == 1:
+            return graph.limits.max_pending_chunks
+        elif capacity is None:
             return 2 * graph.limits.max_pending_chunks
         else:
             return capacity + graph.limits.max_pending_chunks
@@ -1219,7 +1237,6 @@ class SessionGraphRunner(CoordinatorSessions):
         if graph.pending_input_done[chunk.seq] == 0:
             del graph.pending_input_done[chunk.seq]
             graph.drain_wake.set()
-            graph.unit_readiness.pop(chunk.seq, None)
             if chunk.eos:
                 graph.drain_task = asyncio.create_task(
                     self.drain_graph(graph, name, chunk)
