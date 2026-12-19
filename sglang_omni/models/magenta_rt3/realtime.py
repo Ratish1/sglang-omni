@@ -22,22 +22,22 @@ from sglang_omni.models.magenta_rt3.session_hooks import (
     session_control_request,
 )
 from sglang_omni.proto.request import OmniRequest
-from sglang_omni.proto.session import OutputChunk, SessionLimits, TimedChunk
-from sglang_omni.proto.streams import CONFIGURE, CONTROL, SESSION_CONTROL
-from sglang_omni.serve.realtime.adapters import CoordinatorAdapter
+from sglang_omni.proto.session import SessionLimits, TimedChunk
+from sglang_omni.proto.streams import (
+    CONFIGURE,
+    CONTROL,
+    PCM16,
+    SESSION_CONTROL,
+    AudioPort,
+    SessionPorts,
+)
 from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
-from sglang_omni.serve.realtime.output import (
-    AudioDelta,
-    AudioFinished,
-    OutputEvent,
-    ResponseFinished,
-    ResponseStarted,
-    TurnFailure,
-)
+from sglang_omni.serve.realtime.output import OutputEvent, TurnFailure
 from sglang_omni.serve.realtime.schema import SessionConfiguration
+from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import (
     MAX_BUFFERED_INPUT_S,
     MS_PER_SECOND,
@@ -84,69 +84,37 @@ def check_style_sources(
         pass
 
 
-class MagentaRT3OutputConverter:
-    """The accompaniment of a session is one response, audio only, finished when the input ends."""
-
-    def __init__(self) -> None:
-        self.response_id: str | None = None
-        self.item_id: str | None = None
-
-    def __call__(self, output: OutputChunk) -> list[OutputEvent]:
-        events: list[OutputEvent] = []
-        if self.response_id is None:
-            session_identity = output.session_identity
-            self.response_id = f"{session_identity.id}-o{session_identity.open_index}"
-            self.item_id = self.response_id + "-message"
-            events.append(ResponseStarted(self.response_id))
-        else:
-            pass
-        if output.payload:
-            events.append(AudioDelta(self.response_id, self.item_id, output.payload))
-        else:
-            pass
-        if output.eos:
-            events.append(AudioFinished(self.response_id, self.item_id))
-            events.append(
-                ResponseFinished(
-                    self.response_id,
-                    self.item_id,
-                    "",
-                    True,
-                    "completed",
-                    "input_audio_ended",
-                )
-            )
-            self.response_id = None
-        else:
-            pass
-        return events
+PORTS = SessionPorts(
+    input=(AudioPort(PCM16, SAMPLE_RATE_HZ),),
+    output=AudioPort(PCM16, SAMPLE_RATE_HZ),
+    unit_ms=UNIT_SAMPLES * MS_PER_SECOND // SAMPLE_RATE_HZ,
+    answers_units=True,
+)
 
 
-class MagentaRT3RealtimeAdapter(CoordinatorAdapter):
+class MagentaRT3RealtimeAdapter(SessionBridge):
     """Sends hot updates to the ingest stage, which applies each from the first unit received after it."""
 
     def __init__(
         self, client: Client, *, session_limits: SessionLimits | None = None
     ) -> None:
-        self.params: dict[str, object] | None = None
+        self.style_params: dict[str, object] | None = None
         super().__init__(
             client,
-            request_builder=self.build_session_request,
-            output_converter=MagentaRT3OutputConverter(),
-            input_sample_rate_hz=SAMPLE_RATE_HZ,
-            atomic_consumption=True,
+            PORTS,
             limits=session_limits,
+            request_builder=self.build_session_request,
         )
 
     def build_session_request(self, session: SessionConfiguration) -> OmniRequest:
         """The session's controls and output channel count, plus its reference audio as an audio style prompt."""
-        self.params = session_params(session)
+        self.style_params = session_params(session)
         # Note (Junnan Li): Fixed at admission, so it rides on the open request and never in the controls a hot update compares.
         request_params = {
-            **self.params,
+            **self.style_params,
             "output_channels": session["audio"]["output"]["format"].get("channels", 1),
         }
-        check_style_sources(session, self.params)
+        check_style_sources(session, self.style_params)
         reference_audio = session.get("sglang", {}).get("reference_audio")
         if reference_audio is None:
             return OmniRequest(inputs=None, params=request_params)
@@ -167,7 +135,7 @@ class MagentaRT3RealtimeAdapter(CoordinatorAdapter):
         assert self.session_identity is not None
         params = session_params(config)
         check_style_sources(config, params)
-        if params != self.params:
+        if params != self.style_params:
             await self.client.control_session(
                 self.session_identity,
                 TimedChunk(
@@ -186,7 +154,7 @@ class MagentaRT3RealtimeAdapter(CoordinatorAdapter):
                 ),
                 stages=[INGEST_STAGE],
             )
-            self.params = params
+            self.style_params = params
         else:
             pass
 
@@ -251,7 +219,7 @@ def create_realtime_deployment(
             input_sample_rate_hz=SAMPLE_RATE_HZ,
             output_sample_rate_hz=SAMPLE_RATE_HZ,
             output_modalities=("audio",),
-            native_unit_ms=UNIT_SAMPLES * MS_PER_SECOND // SAMPLE_RATE_HZ,
+            native_unit_ms=PORTS.unit_ms,
             tail_policy="pad",
             sampling_parameters=SAMPLING_PARAMETERS,
             supports_sampling_updates=True,
@@ -276,7 +244,6 @@ def create_realtime_deployment(
 
 
 __all__ = [
-    "MagentaRT3OutputConverter",
     "MagentaRT3RealtimeAdapter",
     "create_realtime_deployment",
     "session_params",

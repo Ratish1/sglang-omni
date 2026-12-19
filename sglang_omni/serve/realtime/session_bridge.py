@@ -29,6 +29,7 @@ from sglang_omni.proto.streams import (
     IMAGE_FRAME,
     INTERRUPT,
     PCM16,
+    PCM16_STEREO,
     PCM_F32,
     REPLY_HEARD,
     REPLY_PROGRESS,
@@ -104,10 +105,12 @@ def pcm16_of(pcm_f32: bytes) -> bytes:
 
 INPUT_ENCODERS: dict[str, Callable[[bytes], bytes]] = {
     PCM16: bytes,
+    PCM16_STEREO: bytes,
     PCM_F32: pcm_f32_of,
 }
 OUTPUT_DECODERS: dict[str, Callable[[bytes], bytes]] = {
     PCM16: bytes,
+    PCM16_STEREO: bytes,
     PCM_F32: pcm16_of,
 }
 
@@ -219,9 +222,15 @@ class SessionBridge(InteractionAdapter):
             (AUDIO, VOICE_UNIT): self.on_voice_unit,
             (CONTROL, SESSION_CONTROL): self.on_control,
         }
+        self.input_format = ports.audio_input.format
         if ports.output is not None:
             self.projections[(AUDIO, ports.output.format)] = self.on_audio
             self.decode_output = OUTPUT_DECODERS[ports.output.format]
+        else:
+            pass
+        if ports.output is not None and ports.output.format == PCM16:
+            # Note (Junnan Li): A format without channels is mono; a PCM16 session may negotiate two, in or out.
+            self.projections[(AUDIO, PCM16_STEREO)] = self.on_audio
         else:
             pass
         for port in ports.plugin_output:
@@ -286,6 +295,10 @@ class SessionBridge(InteractionAdapter):
             )
         else:
             pass
+        if config["audio"]["input"]["format"].get("channels", 1) == 2:
+            self.input_format = PCM16_STEREO
+        else:
+            pass
         self.output_sink = emit
         self.params = session_params(config)
         self.session_identity = await self.client.open_session(
@@ -347,7 +360,7 @@ class SessionBridge(InteractionAdapter):
                         duration_ms,
                         self.next_input_sequence,
                         self.encode_input(unit.pcm),
-                        format=self.ports.audio_input.format,
+                        format=self.input_format,
                         eos=unit.eos,
                     ),
                     unit,
@@ -568,9 +581,12 @@ class SessionBridge(InteractionAdapter):
         return events
 
     def on_audio(self, output: OutputChunk) -> list[OutputEvent]:
-        events = self.start_response(output.turn)
-        events.append(self.response.write_audio(self.decode_output(output.payload)))
-        return events
+        if output.payload:
+            events = self.start_response(output.turn)
+            events.append(self.response.write_audio(self.decode_output(output.payload)))
+            return events
+        else:
+            return []
 
     def report_target(
         self, turn: int | None, *, allow_completed: bool

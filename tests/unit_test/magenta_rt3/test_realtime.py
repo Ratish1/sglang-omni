@@ -11,19 +11,12 @@ from sglang_omni.models.magenta_rt3.config import (
     MagentaRT3SessionPipelineConfig,
 )
 from sglang_omni.models.magenta_rt3.realtime import (
-    MagentaRT3OutputConverter,
     MagentaRT3RealtimeAdapter,
     create_realtime_deployment,
 )
-from sglang_omni.proto.session import OutputChunk, SessionIdentity, TimedChunk
+from sglang_omni.proto.session import SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import CONFIGURE
 from sglang_omni.serve.realtime.negotiation import SessionNegotiation
-from sglang_omni.serve.realtime.output import (
-    AudioDelta,
-    AudioFinished,
-    ResponseFinished,
-    ResponseStarted,
-)
 from sglang_omni.serve.realtime.schema import AudioReference
 from sglang_omni.serve.realtime.types import ProtocolError
 
@@ -169,33 +162,6 @@ def silent_wav() -> bytes:
         writer.setframerate(48_000)
         writer.writeframes(bytes(48_000))
     return buffer.getvalue()
-
-
-def test_the_reply_is_one_audio_response_per_input():
-    converter = MagentaRT3OutputConverter()
-    identity = SessionIdentity("s")
-
-    def chunk(payload: bytes, eos: bool) -> OutputChunk:
-        return OutputChunk(
-            session_identity=identity,
-            seq=0,
-            input_seq=0,
-            modality="audio",
-            t_start_ms=0,
-            duration_ms=40,
-            payload=payload,
-            format="pcm16",
-            eos=eos,
-        )
-
-    first = converter(chunk(b"\x01\x00", False))
-    last = converter(chunk(b"\x02\x00", True))
-    assert [type(event) for event in first] == [ResponseStarted, AudioDelta]
-    assert [type(event) for event in last] == [
-        AudioDelta,
-        AudioFinished,
-        ResponseFinished,
-    ]
 
 
 def test_the_output_channel_count_rides_on_the_open_request_only():
