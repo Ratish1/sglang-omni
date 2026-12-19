@@ -35,7 +35,7 @@ from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
-from sglang_omni.serve.realtime.output import OutputEvent, TurnFailure
+from sglang_omni.serve.realtime.output import TurnFailure
 from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import (
@@ -167,9 +167,6 @@ async def warm_up(
     """Open max_sessions sessions and step every batch size up to it before admission."""
     max_sessions = pipeline_config.max_sessions
 
-    async def discard_output(event: OutputEvent, unit: Unit | None = None) -> None:
-        pass
-
     async def read_output(adapter: MagentaRT3RealtimeAdapter) -> None:
         async for event, _ in adapter.outputs():
             if isinstance(event, TurnFailure):
@@ -207,7 +204,7 @@ async def warm_up(
 
     try:
         for index, adapter in enumerate(adapters):
-            await adapter.open(f"magenta-rt3-warmup-{index}", session, discard_output)
+            await adapter.open(f"magenta-rt3-warmup-{index}", session)
             readers.append(asyncio.create_task(read_output(adapter)))
         for batch_size in range(1, max_sessions + 1):
             for _ in range(WARMUP_UNITS_PER_STREAM):

@@ -121,7 +121,7 @@ class SessionRuntime:
         # note (ratish): For an adapter that reads at the pace of the send: the receipts of the units the adapter has processed and its reader has not reached, and the units its reader reached first.
         self.unread_unit_receipts: deque[list[Envelope]] = deque()
         self.read_unit_count = 0
-        # note (ratish): The adapter's output, when the connection's sender takes it; an adapter without one gives its output through emit.
+        # note (ratish): The open adapter's output, which the connection's sender takes.
         self.output_stream: AsyncIterator[tuple[OutputEvent, Unit | None]] | None = None
         self.is_input_ended = False
         self.end_event_id: str | None = None
@@ -358,7 +358,7 @@ class SessionRuntime:
         """Open the adapter and clean up if admission fails."""
         try:
             await asyncio.wait_for(
-                adapter.open(self.session_id, candidate, self.emit),
+                adapter.open(self.session_id, candidate),
                 self.limits.cleanup_timeout_s,
             )
             return True
@@ -861,7 +861,7 @@ class SessionRuntime:
                     pass
                 if self.close_task is not None:
                     pass
-                elif self.output_stream is None or self.read_unit_count:
+                elif self.read_unit_count:
                     self.read_unit_count = max(0, self.read_unit_count - 1)
                     for unit_receipt_envelope in receipts:
                         self.output_buffer.enqueue(unit_receipt_envelope)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator
 from dataclasses import asdict, dataclass
 from typing import Protocol, get_args
 
@@ -310,25 +310,17 @@ class Envelope:
     output_modalities: tuple[str, ...] | None = None
 
 
-class OutputSink(Protocol):
-    def __call__(
-        self, event: OutputEvent, unit: Unit | None = None
-    ) -> Awaitable[None]: ...
-
-
 class InteractionAdapter:
     """Adapters override what they support; the runtime never probes for methods."""
 
     def set_limits(self, limits: RuntimeLimits) -> None:
         pass
 
-    def outputs(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]] | None:
-        """The adapter's output for the connection's sender to take, one at a time, each with the unit that produced it; None when the adapter gives all its output through emit."""
-        return None
+    def outputs(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
+        """The adapter's output for the connection's sender to take, one at a time, each with the unit that produced it."""
+        raise NotImplementedError
 
-    async def open(
-        self, session_id: str, config: SessionConfiguration, emit: OutputSink
-    ) -> None:
+    async def open(self, session_id: str, config: SessionConfiguration) -> None:
         raise NotImplementedError
 
     async def process(self, unit: Unit) -> int | tuple[int, int]:

@@ -32,7 +32,6 @@ from sglang_omni.serve.realtime.types import (
     MAX_BUFFERED_INPUT_S,
     PCM16_BYTES_PER_SAMPLE,
     Capabilities,
-    OutputSink,
     RuntimeLimits,
     Unit,
 )
@@ -104,15 +103,13 @@ class HaruRealtimeAdapter(SessionBridge):
             request_builder=partial(build_session_request, pipeline_config),
         )
 
-    async def open(
-        self, session_id: str, config: SessionConfiguration, emit: OutputSink
-    ) -> None:
+    async def open(self, session_id: str, config: SessionConfiguration) -> None:
         self.publish_first_frame = (
             config.get("sglang", {})
             .get("sampling", {})
             .get("speak_first", self.publish_first_frame)
         )
-        await super().open(session_id, config, emit)
+        await super().open(session_id, config)
         # Note (wbn): Frame zero comes from prompt prefill, before any caller samples.
         await super().process(Unit(index=0, start_sample=0, pcm=b"", real_samples=0))
         self.output_stream = super().outputs()
@@ -168,9 +165,6 @@ async def warm_up(
     """Step every frame batch size up to max_sessions, and prompts beside the frames of open conversations, before admission."""
     max_sessions = pipeline_config.max_sessions
 
-    async def discard_output(event: OutputEvent, unit: Unit | None = None) -> None:
-        pass
-
     async def read_output(adapter: HaruRealtimeAdapter) -> None:
         async for event, _ in adapter.outputs():
             if isinstance(event, TurnFailure):
@@ -225,7 +219,7 @@ async def warm_up(
 
     try:
         for index, adapter in enumerate(adapters):
-            await adapter.open(f"haru-warmup-{index}", session, discard_output)
+            await adapter.open(f"haru-warmup-{index}", session)
             readers.append(asyncio.create_task(read_output(adapter)))
             joined.append(asyncio.create_task(step_until_all_joined(index)))
         await asyncio.gather(*joined)

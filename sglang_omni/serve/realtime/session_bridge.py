@@ -83,7 +83,6 @@ from sglang_omni.serve.realtime.types import (
     DEFAULT_SAMPLE_RATE_HZ,
     Capabilities,
     InteractionAdapter,
-    OutputSink,
     ProtocolError,
     RuntimeLimits,
     Unit,
@@ -267,7 +266,6 @@ class SessionBridge(InteractionAdapter):
             INTERRUPT: partial(self.on_playback_notice, "interrupt"),
         }
         self.session_identity: SessionIdentity | None = None
-        self.output_sink: OutputSink | None = None
         self.params: dict[str, object] = {}
         self.append_lock = asyncio.Lock()
         self.next_input_sequence = 0
@@ -299,9 +297,7 @@ class SessionBridge(InteractionAdapter):
         self.limits = pipeline_limits_with_idle_backup(self.limits, runtime_limits)
         self.client_output_bytes = runtime_limits.max_output_bytes
 
-    async def open(
-        self, session_id: str, config: SessionConfiguration, emit: OutputSink
-    ) -> None:
+    async def open(self, session_id: str, config: SessionConfiguration) -> None:
         negotiated_rate = config["audio"]["input"]["format"]["rate"]
         if negotiated_rate != self.ports.audio_input.sample_rate_hz:
             raise ValueError(
@@ -314,7 +310,6 @@ class SessionBridge(InteractionAdapter):
             self.input_format = PCM16_STEREO
         else:
             pass
-        self.output_sink = emit
         self.params = session_params(config)
         self.session_identity = await self.client.open_session(
             (
