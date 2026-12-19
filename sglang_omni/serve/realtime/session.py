@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import dataclasses
 import json
 import uuid
 from dataclasses import dataclass
-from typing import Mapping, TypedDict, overload
+from typing import Mapping, overload
 
 from fastapi import WebSocket
 from starlette.websockets import WebSocketState
-from typing_extensions import Unpack
 
 from sglang_omni.audio.semantic_vad import SemanticEOUModel, SemanticVADConfig
 from sglang_omni.audio.vad import Emit, StreamingVAD, VADConfig, VADEvent, offsets_to_ms
@@ -28,6 +28,12 @@ from sglang_omni.serve.realtime.events import (
     make_event,
     parse_conversation_client_event,
 )
+from sglang_omni.serve.realtime.output import (
+    OutputEvent,
+    ResponseStatus,
+    ResponseWriter,
+)
+from sglang_omni.serve.realtime.projection import project_output
 from sglang_omni.serve.realtime.task_cleanup import close_websocket
 from sglang_omni.serve.realtime.turn_detector import TurnDetector, build_turn_detector
 
@@ -56,17 +62,6 @@ HANDLERS: dict[type[ClientEvent], str] = {
 }
 
 _UNSET = object()
-
-
-class RequiredTerminalFields(TypedDict):
-    response_text: str
-    include_audio: bool
-    status: str
-    reason: str
-
-
-class TerminalFields(RequiredTerminalFields, total=False):
-    error: tuple[str, str, str] | None
 
 
 def new_id(prefix: str) -> str:
@@ -139,14 +134,12 @@ class RealtimeSession:
         self.active_request_id: str | None = None
         self.active_task: asyncio.Task[None] | None = None
         self.active_response_task: asyncio.Task[ResponseOutput] | None = None
+        # note (ratish): The open response; its writer's response_id is None once it has ended, by completion or by a cancel.
+        self.response = ResponseWriter()
         self.active_response_request_id: str | None = None
         self.active_response_has_audio = False
         self.response_cancel_reason: str | None = None
         self.turn_cancel_requested = False
-        self.cancelled_response_request_id: str | None = None
-        self.cancelled_response_reason: str | None = None
-        self.finalized_response_request_id: str | None = None
-        self.response_state_lock = asyncio.Lock()
         self.active_response_abort_task: asyncio.Task[None] | None = None
         self.response_start_pending = False
         self.pending_response_cancel_reason: str | None = None
@@ -595,31 +588,19 @@ class RealtimeSession:
         )
 
     async def cancel_active_response(self, reason: str) -> None:
-        async with self.response_state_lock:
-            if self.response_start_pending:
-                if self.pending_response_cancel_reason is None:
-                    self.pending_response_cancel_reason = reason
-                else:
-                    pass
-                return
-            else:
-                pass
+        if self.response_start_pending:
+            # note (ratish): The response is not created yet; it ends as cancelled once it is.
+            self.pending_response_cancel_reason = (
+                self.pending_response_cancel_reason or reason
+            )
+            return
+        elif self.response.response_id is None:
+            return
+        else:
             request_id = self.active_response_request_id
-            if (
-                request_id is None
-                or self.finalized_response_request_id == request_id
-                or self.cancelled_response_request_id == request_id
-            ):
-                return
-            else:
-                pass
-            # Mark first so already-buffered engine chunks are rejected while
-            # the abort propagates through the pipeline.
-            self.cancelled_response_request_id = request_id
-            self.cancelled_response_reason = reason
-            self.response_cancel_reason = reason
             response_task = self.active_response_task
-
+            self.response_cancel_reason = reason
+        await self.finish_response("cancelled", reason)
         if response_task is not None and not response_task.done():
             response_task.cancel()
         else:
@@ -717,176 +698,60 @@ class RealtimeSession:
                 pass
 
     async def run_response(self, audio_payload: str) -> ResponseOutput:
-        """Stream the assistant response and wait for every active terminal."""
+        """Stream the assistant response and end it once: completed, failed, or cancelled by whoever stopped it."""
         response_request = self.build_response_request(audio_payload)
         wants_audio = "audio" in (response_request.output_modalities or [])
-        response_id = new_id("resp")
-        resp_item_id = new_id("item")
+        response_id, item_id = new_id("resp"), new_id("item")
         request_id = f"rt-{self.session_id}-{uuid.uuid4().hex}"
         self.active_request_id = request_id
         self.active_response_request_id = request_id
         self.active_response_has_audio = wants_audio
-        text_acc: list[str] = []
+        writer = self.response
         finish_reason = "stop"
         usage: dict[str, int | float | None] | None = None
-        saw_audio = False
-        text_done = False
-        audio_done = False
-        response_done = False
         retain_for_history = False
         if wants_audio:
-            self.pending_assistant_item_ids.add(resp_item_id)
+            self.pending_assistant_item_ids.add(item_id)
         else:
             pass
-
-        async def emit_terminals(
-            *,
-            response_text: str,
-            include_audio: bool,
-            status: str,
-            reason: str,
-            error: tuple[str, str, str] | None = None,
-        ) -> None:
-            nonlocal text_done, audio_done, response_done
-            if response_done:
-                return
-            else:
-                pass
-            if not text_done:
-                await self.send(
-                    make_event(
-                        "response.text.done",
-                        response_id=response_id,
-                        item_id=resp_item_id,
-                        output_index=0,
-                        content_index=0,
-                        text=response_text,
-                    )
-                )
-                text_done = True
-            else:
-                pass
-            if include_audio and saw_audio and not audio_done:
-                await self.send(
-                    make_event(
-                        "response.audio.done",
-                        response_id=response_id,
-                        item_id=resp_item_id,
-                        output_index=0,
-                        content_index=1,
-                    )
-                )
-                audio_done = True
-            else:
-                pass
-            if error is not None:
-                await self.send_error(*error)
-            else:
-                pass
-            await self.send_response_done(
-                response_id=response_id,
-                item_id=resp_item_id,
-                response_text=response_text,
-                include_audio=include_audio,
-                status=status,
-                reason=reason,
-                usage=usage,
-            )
-            if wants_audio and status == "cancelled":
-                self.remember_cancelled_assistant_item(resp_item_id)
-            else:
-                pass
-            response_done = True
-
-        async def emit_terminals_safely(**kwargs: Unpack[TerminalFields]) -> None:
-            terminal_task = asyncio.create_task(emit_terminals(**kwargs))
-            try:
-                await asyncio.shield(terminal_task)
-            except asyncio.CancelledError:
-                await terminal_task
-                raise
-
-        async def claim_terminal() -> bool:
-            async with self.response_state_lock:
-                cancelled = self.cancelled_response_request_id == request_id
-                self.finalized_response_request_id = request_id
-                return cancelled
-
         try:
-            await self.send(
-                make_event(
-                    "response.created",
-                    response={
-                        "id": response_id,
-                        "object": "realtime.response",
-                        "status": "in_progress",
-                        "output": [],
-                    },
-                )
-            )
-
-            async with self.response_state_lock:
-                self.response_start_pending = False
-                reason = self.pending_response_cancel_reason
-                self.pending_response_cancel_reason = None
-                if reason is not None:
-                    self.cancelled_response_request_id = request_id
-                    self.cancelled_response_reason = reason
-                else:
-                    pass
+            await self.send_output(writer.start(response_id, item_id))
+            self.response_start_pending = False
+            reason = self.pending_response_cancel_reason
+            self.pending_response_cancel_reason = None
             if reason is not None:
-                await claim_terminal()
-                await emit_terminals_safely(
-                    response_text="",
-                    include_audio=False,
-                    status="cancelled",
-                    reason=reason,
-                )
-                return ResponseOutput(item_id=resp_item_id, text="")
+                await self.finish_response("cancelled", reason)
+                return ResponseOutput(item_id=item_id, text="")
             else:
                 pass
-
             async for chunk in self.client.completion_stream(
                 response_request,
                 request_id=request_id,
                 audio_format="pcm" if wants_audio else "wav",
             ):
-                if self.cancelled_response_request_id == request_id:
+                if writer.response_id != response_id:
+                    # note (ratish): A cancel ended the response; what the engine still sends for it is not played.
                     continue
                 else:
                     pass
-
-                if chunk.text and (chunk.modality == "text" or not text_acc):
-                    text_acc.append(chunk.text)
-                    await self.send(
-                        make_event(
-                            "response.text.delta",
-                            response_id=response_id,
-                            item_id=resp_item_id,
-                            output_index=0,
-                            content_index=0,
-                            delta=chunk.text,
-                        )
+                if chunk.text and (chunk.modality == "text" or not writer.text):
+                    await self.send_output(writer.write_text(chunk.text))
+                else:
+                    pass
+                if (
+                    wants_audio
+                    and chunk.modality == "audio"
+                    and chunk.audio_b64
+                    and writer.response_id == response_id
+                ):
+                    await self.send_output(
+                        writer.write_audio(base64.b64decode(chunk.audio_b64))
                     )
                 else:
                     pass
-
-                if wants_audio and chunk.modality == "audio" and chunk.audio_b64:
-                    saw_audio = True
-                    await self.send(
-                        make_event(
-                            "response.audio.delta",
-                            response_id=response_id,
-                            item_id=resp_item_id,
-                            output_index=0,
-                            content_index=1,
-                            delta=chunk.audio_b64,
-                        )
-                    )
-                else:
+                if chunk.finish_reason is None:
                     pass
-
-                if chunk.finish_reason is not None:
+                else:
                     if chunk.modality == "text":
                         finish_reason = chunk.finish_reason
                     else:
@@ -895,192 +760,90 @@ class RealtimeSession:
                         usage = dataclasses.asdict(chunk.usage)
                     else:
                         pass
-                else:
-                    pass
-
-                if (
-                    chunk.modality == "text"
-                    and chunk.finish_reason is not None
-                    and not text_done
-                ):
-                    await self.send(
-                        make_event(
-                            "response.text.done",
-                            response_id=response_id,
-                            item_id=resp_item_id,
-                            output_index=0,
-                            content_index=0,
-                            text="".join(text_acc),
-                        )
-                    )
-                    text_done = True
-                elif (
-                    wants_audio
-                    and chunk.modality == "audio"
-                    and chunk.finish_reason is not None
-                    and saw_audio
-                    and not audio_done
-                ):
-                    await self.send(
-                        make_event(
-                            "response.audio.done",
-                            response_id=response_id,
-                            item_id=resp_item_id,
-                            output_index=0,
-                            content_index=1,
-                        )
-                    )
-                    audio_done = True
-                else:
-                    pass
-
-            response_text = "".join(text_acc)
-            cancelled = await claim_terminal()
-            if cancelled:
-                await emit_terminals_safely(
-                    response_text=response_text,
-                    include_audio=wants_audio and saw_audio,
-                    status="cancelled",
-                    reason=self.cancelled_response_reason or "client_cancelled",
-                )
-                return ResponseOutput(item_id=resp_item_id, text="")
-            else:
-                pass
-
-            if wants_audio and not saw_audio:
-                await emit_terminals_safely(
-                    response_text=response_text,
-                    include_audio=False,
-                    status="failed",
-                    reason="audio_output_missing",
+            if writer.response_id != response_id:
+                return ResponseOutput(item_id=item_id, text="")
+            elif wants_audio and not writer.has_audio:
+                await self.finish_response(
+                    "failed",
+                    "audio_output_missing",
+                    usage=usage,
                     error=(
                         "server_error",
                         "audio_output_missing",
                         "The configured pipeline completed without audio output.",
                     ),
                 )
-                return ResponseOutput(item_id=resp_item_id, text="")
+                return ResponseOutput(item_id=item_id, text="")
             else:
-                pass
-
-            await emit_terminals_safely(
-                response_text=response_text,
-                include_audio=wants_audio,
-                status="completed",
-                reason=finish_reason,
-            )
-            retain_for_history = wants_audio
-            return ResponseOutput(item_id=resp_item_id, text=response_text)
-        except asyncio.CancelledError:
-            if not response_done:
-                await claim_terminal()
-                await emit_terminals_safely(
-                    response_text="".join(text_acc),
-                    include_audio=wants_audio and saw_audio,
-                    status="cancelled",
-                    reason=self.cancelled_response_reason or "client_cancelled",
-                )
-            else:
-                pass
-            raise
+                response_text = writer.text
+                await self.finish_response("completed", finish_reason, usage=usage)
+                retain_for_history = wants_audio
+                return ResponseOutput(item_id=item_id, text=response_text)
         except Exception as exc:
-            response_text = "".join(text_acc)
-            cancelled = await claim_terminal()
-            if not cancelled:
+            if writer.response_id == response_id:
                 asyncio.get_running_loop().call_exception_handler(
                     {
                         "message": "Realtime response generation failed",
                         "exception": exc,
                     }
                 )
-            else:
-                pass
-            if not response_done:
-                await emit_terminals_safely(
-                    response_text=response_text,
-                    include_audio=wants_audio and saw_audio,
-                    status="cancelled" if cancelled else "failed",
-                    reason=(
-                        (self.cancelled_response_reason or "client_cancelled")
-                        if cancelled
-                        else "error"
-                    ),
+                await self.finish_response(
+                    "failed",
+                    "error",
+                    usage=usage,
                     error=(
-                        None
-                        if cancelled
-                        else (
-                            "server_error",
-                            "response_generation_failed",
-                            "Realtime response generation failed.",
-                        )
+                        "server_error",
+                        "response_generation_failed",
+                        "Realtime response generation failed.",
                     ),
                 )
             else:
                 pass
-            return ResponseOutput(item_id=resp_item_id, text="")
+            return ResponseOutput(item_id=item_id, text="")
         finally:
             if wants_audio and not retain_for_history:
-                self.pending_assistant_item_ids.discard(resp_item_id)
-                self.truncated_assistant_item_ids.discard(resp_item_id)
+                self.pending_assistant_item_ids.discard(item_id)
+                self.truncated_assistant_item_ids.discard(item_id)
             else:
                 pass
             if self.active_request_id == request_id:
                 self.active_request_id = None
             else:
                 pass
-            async with self.response_state_lock:
-                if self.active_response_request_id == request_id:
-                    self.active_response_request_id = None
-                    self.active_response_has_audio = False
-                else:
-                    pass
-                if self.cancelled_response_request_id == request_id:
-                    self.cancelled_response_request_id = None
-                    self.cancelled_response_reason = None
-                else:
-                    pass
-                if self.finalized_response_request_id == request_id:
-                    self.finalized_response_request_id = None
-                else:
-                    pass
+            if self.active_response_request_id == request_id:
+                self.active_response_request_id = None
+                self.active_response_has_audio = False
+            else:
+                pass
 
-    async def send_response_done(
+    async def send_output(self, event: OutputEvent) -> None:
+        await self.send(project_output(event, legacy_names=True))
+
+    async def finish_response(
         self,
-        *,
-        response_id: str,
-        item_id: str,
-        response_text: str,
-        include_audio: bool,
-        status: str,
+        status: ResponseStatus,
         reason: str,
-        usage: dict[str, int | float | None] | None,
+        *,
+        usage: dict[str, int | float | None] | None = None,
+        error: tuple[str, str, str] | None = None,
     ) -> None:
-        content: list[dict[str, str]] = [{"type": "text", "text": response_text}]
-        if include_audio:
-            content.append({"type": "audio", "transcript": response_text})
+        """End the open response: its text, its audio when it has any, the error it failed with, then its end; a response that has ended stays ended, so a completion and a cancel end it once between them."""
+        if self.response.response_id is None:
+            return
+        else:
+            item_id = self.response.item_id
+        *parts, done = self.response.finish(status, reason)
+        if self.active_response_has_audio and status == "cancelled":
+            self.remember_cancelled_assistant_item(item_id)
         else:
             pass
-        await self.send(
-            make_event(
-                "response.done",
-                response={
-                    "id": response_id,
-                    "object": "realtime.response",
-                    "status": status,
-                    "status_details": {"reason": reason},
-                    "output": [
-                        {
-                            "id": item_id,
-                            "object": "realtime.item",
-                            "type": "message",
-                            "role": "assistant",
-                            "content": content,
-                        }
-                    ],
-                    "usage": usage,
-                },
-            )
-        )
+        for part in parts:
+            await self.send_output(part)
+        if error is not None:
+            await self.send_error(*error)
+        else:
+            pass
+        await self.send_output(dataclasses.replace(done, usage=usage))
 
     async def run_transcription(self, item_id: str, audio_payload: str) -> str:
         request_id = f"rt-{self.session_id}-{uuid.uuid4().hex}"
