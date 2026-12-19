@@ -279,6 +279,8 @@ class SessionGraphRuntime:
     tentative_barge_in_policy: TentativeBargeInPolicy | None = None
     tentative_barge_in_sources: TentativeBargeInSources | None = None
     client_sequences: dict[str, dict[int, int]] = field(default_factory=dict)
+    # The nodes that read the client's input, by its format, looked up once for each format.
+    input_readers: dict[str | None, tuple[str, ...]] = field(default_factory=dict)
     pending_input_done: dict[int, int] = field(default_factory=dict)
     input_waiters: dict[int, asyncio.Future[None]] = field(default_factory=dict)
     # note (ratish): The profiler's readiness of a route's client input, from its append until it enters the node's inbox.
@@ -712,9 +714,14 @@ class CoordinatorSessions:
                 session_identity=session.session_identity,
                 input_chunk=chunk,
             )
-        session.outputs.append((output, size))
-        session.output_bytes += size
-        session.output_wake.set()
+        graph = session.conversation
+        if graph is not None and graph.graph.is_route:
+            # note (ratish): A route has no readers and no edges, so its node's output goes straight to what the client hears, as one hop.
+            self.publish_route_output(graph, session.name, output, size)
+        else:
+            session.outputs.append((output, size))
+            session.output_bytes += size
+            session.output_wake.set()
         session.next_output += 1
 
     async def pump_session(self, session: Session) -> None:

@@ -647,7 +647,8 @@ class SessionGraphRunner(CoordinatorSessions):
 
     def start_graph_tasks(self, graph: SessionGraphRuntime) -> None:
         """Start, per node, the task routing its outputs."""
-        for name in graph.nodes:
+        # note (ratish): A route's node publishes its own output (publish_route_output), so only the nodes of a larger graph get a router.
+        for name in () if graph.graph.is_route else graph.nodes:
             graph.tasks.append(
                 self.graph_task(graph, name, self.route_graph_outputs(graph, name))
             )
@@ -743,31 +744,43 @@ class SessionGraphRunner(CoordinatorSessions):
         chunk, encoded_bytes = admit_input(
             chunk, graph.limits, graph.modality_end_ms, graph.ended_modalities
         )
-        reading_nodes = graph.graph.reading_nodes(GRAPH_INPUT, chunk.format)
+        reading_nodes = graph.input_readers.get(chunk.format)
+        if reading_nodes is None:
+            reading_nodes = graph.input_readers[chunk.format] = (
+                graph.graph.reading_nodes(GRAPH_INPUT, chunk.format)
+            )
+        else:
+            pass
         full = [
             name
             for name in reading_nodes
             if self.is_edge_full(graph, name, GRAPH_INPUT, encoded_bytes)
         ]
-        oldest_inputs = {
-            name: next(
-                (
-                    item
-                    for item in graph.nodes[name].inbox.queued
-                    if item.source == GRAPH_INPUT
-                ),
-                None,
+        if full:
+            oldest_inputs = {
+                name: next(
+                    (
+                        item
+                        for item in graph.nodes[name].inbox.queued
+                        if item.source == GRAPH_INPUT
+                    ),
+                    None,
+                )
+                for name in full
+            }
+            # Note (Junnan Li): Every input the append confirms, its own or a dropped one, needs an output slot before anything changes.
+            dropped_inputs = Counter(
+                item.client_sequence
+                for item in oldest_inputs.values()
+                if item is not None
             )
-            for name in full
-        }
-        # Note (Junnan Li): Every input the append confirms, its own or a dropped one, needs an output slot before anything changes.
-        dropped_inputs = Counter(
-            item.client_sequence for item in oldest_inputs.values() if item is not None
-        )
-        confirmations = sum(
-            count == graph.pending_input_done[seq]
-            for seq, count in dropped_inputs.items()
-        ) + (0 if reading_nodes else 1)
+            confirmations = sum(
+                count == graph.pending_input_done[seq]
+                for seq, count in dropped_inputs.items()
+            ) + (0 if reading_nodes else 1)
+        else:
+            oldest_inputs = {}
+            confirmations = 0 if reading_nodes else 1
         if any(
             graph.graph.nodes[name].bound(GRAPH_INPUT).overflow == "block"
             for name in full
@@ -943,6 +956,50 @@ class SessionGraphRunner(CoordinatorSessions):
             pass
         inbox.put(source, chunk, None, encoded_bytes)
 
+    def publish_route_output(
+        self, graph: SessionGraphRuntime, name: str, output: OutputChunk, size: int
+    ) -> None:
+        """Hand a route's node output to the client's playback: a confirmation closes its client input, and a reply chunk keeps the client input that produced it and is dropped when its turn was interrupted."""
+        if output.kind == "input_done":
+            client_seq = graph.client_sequences[name].pop(output.input_seq, None)
+            if client_seq is None:
+                pass
+            else:
+                self.confirm_graph_input(
+                    graph,
+                    name,
+                    TimedChunk(
+                        output.modality,
+                        output.t_start_ms,
+                        output.duration_ms,
+                        client_seq,
+                        None,
+                        format=output.format,
+                        eos=output.eos,
+                    ),
+                )
+            return
+        else:
+            pass
+        output = replace(
+            output,
+            input_seq=graph.client_sequences[name].get(
+                output.input_seq, max(graph.next_input - 1, 0)
+            ),
+        )
+        chunk = output_chunk(output)
+        if (
+            any(
+                is_interrupted_reply(chunk, turn)
+                for turn in graph.interrupted_turns.get(name, ())
+            )
+            or not self.is_client_output(graph, name, chunk)
+            or graph.playback.is_presentation_interrupted(name, output)
+        ):
+            pass
+        else:
+            graph.playback.offer(name, output, graph.playback.pacers[name], size)
+
     async def route_graph_outputs(self, graph: SessionGraphRuntime, name: str) -> None:
         """Deliver one node's outputs to its readers and, when published, to the client.
 
@@ -976,14 +1033,6 @@ class SessionGraphRunner(CoordinatorSessions):
                         ),
                     )
                 continue
-            elif graph.graph.is_route:
-                # note (ratish): A route's output keeps the client input that produced it.
-                output = replace(
-                    output,
-                    input_seq=graph.client_sequences[name].get(
-                        output.input_seq, max(graph.next_input - 1, 0)
-                    ),
-                )
             else:
                 pass
             chunk = output_chunk(output)
