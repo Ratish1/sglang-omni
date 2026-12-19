@@ -106,3 +106,28 @@ def probe_loop() -> None:
             await asyncio.sleep(0.002)
 
     loop.probe_task = loop.create_task(probe())
+
+
+gc_ranges: list = []
+gc_probes: list = []
+
+
+def probe_gc() -> None:
+    """Mark each garbage collection with its generation, once for the process."""
+    import gc
+
+    if nvtx is None or gc_probes:
+        return
+    else:
+        pass
+
+    def mark_collection(phase: str, info: dict) -> None:
+        if phase == "start":
+            gc_ranges.append(
+                nvtx.start_range(f"gc.gen{info['generation']}", domain=DOMAIN)
+            )
+        else:
+            nvtx.end_range(gc_ranges.pop())
+
+    gc_probes.append(mark_collection)
+    gc.callbacks.append(mark_collection)
