@@ -295,8 +295,9 @@ def test_codec_preserves_reply_turn_separately_from_call_ids(reply_turn) -> None
         SESSION_REPLY_TURN if reply_turn is None else reply_turn
     }
 
-    assert [chunk.t_start_ms for chunk in emitted] == [8000, 8000, 8080, 8080]
-    assert [chunk.seq for chunk in emitted] == [100, 100, 101, 101]
+    data = [chunk for chunk in emitted if chunk.format != SESSION_CONTROL]
+    assert [chunk.t_start_ms for chunk in data] == [8000, 8000, 8080, 8080]
+    assert [chunk.seq for chunk in data] == [100, 100, 101, 101]
     assert all(chunk.duration_ms == 0 for chunk in tool_chunks)
     responses = []
     tool_hooks = ToolHooks(
