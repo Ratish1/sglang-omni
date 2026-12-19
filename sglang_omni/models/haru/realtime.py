@@ -7,6 +7,7 @@ import io
 import secrets
 import sys
 import wave
+from collections.abc import AsyncIterator
 from functools import partial
 
 import numpy as np
@@ -118,26 +119,24 @@ class HaruRealtimeAdapter(SessionBridge):
     async def open(
         self, session_id: str, config: SessionConfiguration, emit: OutputSink
     ) -> None:
-        is_first_frame_read = asyncio.Event()
-
-        async def collect_initial_output(
-            event: OutputEvent, unit: Unit | None = None
-        ) -> None:
-            if isinstance(event, UnitRead):
-                is_first_frame_read.set()
-            else:
-                self.initial_events.append(event)
-
         self.publish_first_frame = (
             config.get("sglang", {})
             .get("sampling", {})
             .get("speak_first", self.publish_first_frame)
         )
-        await super().open(session_id, config, collect_initial_output)
+        await super().open(session_id, config, emit)
         # Note (wbn): Frame zero comes from prompt prefill, before any caller samples.
         await super().process(Unit(index=0, start_sample=0, pcm=b"", real_samples=0))
-        await is_first_frame_read.wait()
-        self.output_sink = emit
+        self.output_stream = super().outputs()
+        async for event, _ in self.output_stream:
+            if isinstance(event, UnitRead):
+                break
+            else:
+                self.initial_events.append(event)
+
+    def outputs(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
+        """The stream that open read frame zero from."""
+        return self.output_stream
 
     def startup_output(self) -> tuple[OutputEvent, ...]:
         if self.publish_first_frame:
