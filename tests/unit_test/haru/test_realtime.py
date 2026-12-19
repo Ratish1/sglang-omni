@@ -136,16 +136,8 @@ async def test_cancelling_an_in_flight_frame_only_ends_the_current_reply() -> No
 
             await runtime.append(FRAME_PCM, 0, None, "first_input")
             await coordinator.delayed_output.wait()
-            cancel_started = asyncio.Event()
-
-            async def cancel() -> None:
-                cancel_started.set()
-                await runtime.cancel()
-
-            cancel_task = asyncio.create_task(cancel())
-            await cancel_started.wait()
+            await runtime.cancel()
             coordinator.done(1)
-            await cancel_task
             while not isinstance(
                 (envelope := await anext(outputs)).event, ResponseFinished
             ):
