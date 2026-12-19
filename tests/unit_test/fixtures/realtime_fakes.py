@@ -8,7 +8,15 @@ from asyncio import sleep as real_sleep
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
-from sglang_omni.serve.realtime.output import OutputEvent, UnitRead
+from sglang_omni.serve.realtime.output import (
+    OutputEvent,
+    ResponseFinished,
+    ResponseStarted,
+    ResponseStatus,
+    TextDelta,
+    TextFinished,
+    UnitRead,
+)
 from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.types import InteractionAdapter, Unit
 
@@ -115,6 +123,25 @@ class ScriptedAdapter(InteractionAdapter):
             return 0, 0
         else:
             return max(unit.real_samples - self.unconsumed_samples, 0)
+
+    def end_response(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
+        """The events that close the scripted reply when its script left it open."""
+        started = [e for e in self.reply if isinstance(e, ResponseStarted)]
+        if (
+            not self.units
+            or not started
+            or any(isinstance(e, ResponseFinished) for e in self.reply)
+        ):
+            return []
+        else:
+            deltas = [e for e in self.reply if isinstance(e, TextDelta)]
+            response_id = started[-1].response_id
+            item_id = deltas[0].item_id if deltas else "item"
+            text = "".join(delta.text for delta in deltas)
+            return [
+                TextFinished(response_id, item_id, text),
+                ResponseFinished(response_id, item_id, text, False, status, reason),
+            ]
 
     async def clear(self) -> int:
         held_samples, self.held_samples = self.held_samples, 0

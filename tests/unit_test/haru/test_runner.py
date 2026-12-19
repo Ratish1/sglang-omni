@@ -2,9 +2,11 @@
 """Test how the Haru runner steps conversations and keeps their state."""
 
 from collections.abc import Iterator
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 from haru.config import CodecConfig
@@ -13,9 +15,23 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
 from sglang_omni.model_runner.base import ModelRunner
 from sglang_omni.models.haru import runner as haru_runner
-from sglang_omni.models.haru.runner import HaruModelRunner, HaruSessionAdapter
+from sglang_omni.models.haru.config import INPUT_FRAME_SAMPLES, HaruPipelineConfig
+from sglang_omni.models.haru.runner import (
+    QUIET_FRAME_RMS,
+    TURN_END_QUIET_FRAMES,
+    HaruModelRunner,
+    HaruSessionAdapter,
+    HaruSessionState,
+)
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
+from sglang_omni.proto.streams import (
+    SESSION_CONTROL,
+    TURN_DONE,
+    TURN_END_REASON,
+    TURN_STARTED,
+    VOICE_UNIT,
+)
 
 MAX_SESSIONS = 2
 
@@ -221,3 +237,54 @@ def test_a_torch_codec_stream_resets_outside_inference_mode_after_stepping(
         assert len(session_adapter.codec_streams) == 1
     finally:
         session_adapter.prompt_builder.shutdown()
+
+
+def test_a_reply_ends_once_haru_has_been_quiet_for_2_s_after_speaking() -> None:
+    """A call kept one reply, so nothing marked where one of Haru's turns ended."""
+    state = HaruSessionState(
+        sampling=HaruPipelineConfig(model_path="Haru-4B").sampling,
+        prompt=Future(),
+        codec=None,
+        generator=None,
+        detokenizer=None,
+        dry_state=None,
+    )
+    speech_pcm = np.full(INPUT_FRAME_SAMPLES, 10 * QUIET_FRAME_RMS, dtype="<i2")
+    quiet_pcm = np.full(INPUT_FRAME_SAMPLES, QUIET_FRAME_RMS - 1, dtype="<i2")
+    ended: list[TimedChunk] = []
+
+    def frame(pcm: np.ndarray, text: str = "") -> list[str]:
+        chunks = state.voice_frame(text, pcm, 80.0)
+        state.frame_index += 1
+        ended.extend(
+            chunk
+            for chunk in chunks
+            if chunk.format == SESSION_CONTROL and chunk.payload["type"] == TURN_DONE
+        )
+        return [
+            chunk.payload["type"] if chunk.format == SESSION_CONTROL else chunk.format
+            for chunk in chunks
+        ]
+
+    # Quiet audio before Haru first speaks does not end the reply it opened.
+    assert frame(quiet_pcm) == [TURN_STARTED, VOICE_UNIT]
+    for _ in range(2 * TURN_END_QUIET_FRAMES):
+        assert frame(quiet_pcm) == [VOICE_UNIT]
+    assert frame(speech_pcm, "Hi, how are you?") == [VOICE_UNIT]
+    # Speech that outlasts its text, and a pause under 2 s, stay in the turn.
+    for _ in range(2 * TURN_END_QUIET_FRAMES):
+        assert frame(speech_pcm) == [VOICE_UNIT]
+    for _ in range(TURN_END_QUIET_FRAMES - 1):
+        assert frame(quiet_pcm) == [VOICE_UNIT]
+    assert frame(speech_pcm) == [VOICE_UNIT]
+    for _ in range(TURN_END_QUIET_FRAMES - 1):
+        assert frame(quiet_pcm) == [VOICE_UNIT]
+    assert frame(quiet_pcm) == [VOICE_UNIT, TURN_DONE]
+    assert [(chunk.turn, chunk.payload[TURN_END_REASON]) for chunk in ended] == [
+        (1, "pause")
+    ]
+    # The next reply stays open through quiet audio until Haru speaks again.
+    assert frame(quiet_pcm) == [TURN_STARTED, VOICE_UNIT]
+    for _ in range(2 * TURN_END_QUIET_FRAMES):
+        assert frame(quiet_pcm) == [VOICE_UNIT]
+    assert state.turn == 2 and state.is_turn_open

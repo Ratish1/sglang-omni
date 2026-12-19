@@ -752,14 +752,21 @@ async def test_optional_image_does_not_delay_audio_ready_timestamp(
 
 
 @pytest.mark.asyncio
-async def test_close_finishes_only_responses_the_client_has_seen() -> None:
-    adapter = GatedAdapter([ResponseStarted("seen"), ResponseStarted("unseen")])
+@pytest.mark.parametrize("is_seen", [True, False])
+async def test_close_finishes_only_a_response_the_client_has_seen(
+    is_seen: bool,
+) -> None:
+    class OpenReplyAdapter(GatedAdapter):
+        def end_response(self, status, reason):
+            return [ResponseFinished("reply", "item", "", False, status, reason)]
+
+    adapter = OpenReplyAdapter([ResponseStarted("reply")])
     async with open_runtime(adapter) as runtime:
         await runtime.append(b"\1" * UNIT_BYTES, 0, None, "client_append_0")
         await asyncio.wait_for(adapter.has_started.wait(), TEST_WAIT_TIMEOUT_SECONDS)
         adapter.release.set()
         for envelope in await receive_until(runtime, UnitCompleted):
-            if envelope.event == ResponseStarted("seen"):
+            if is_seen and envelope.event == ResponseStarted("reply"):
                 runtime.output_buffer.before_send(envelope)
             else:
                 pass
@@ -768,8 +775,9 @@ async def test_close_finishes_only_responses_the_client_has_seen() -> None:
         closing = [envelope.event for envelope in await receive_until(runtime, Closed)]
 
         finished = [event for event in closing if isinstance(event, ResponseFinished)]
-        assert [event.response_id for event in finished] == ["seen"]
-        assert finished[0].status == "cancelled"
+        assert [(event.response_id, event.status) for event in finished] == (
+            [("reply", "cancelled")] if is_seen else []
+        )
 
 
 @pytest.mark.asyncio
