@@ -23,9 +23,8 @@ from sglang_omni.config.tools import (
     tool_definitions,
     tool_implementations,
 )
-from sglang_omni.models.nemotron_voicechat.payload_types import VOICECHAT_FORMAT
 from sglang_omni.proto.session import GRAPH_INPUT
-from sglang_omni.proto.streams import TOOL_CALL, TOOL_RESPONSE
+from sglang_omni.proto.streams import TOOL_CALL, TOOL_RESPONSE, VOICE_UNIT
 
 PREFIX = "sglang_omni.models.nemotron_voicechat.duplex_stages"
 STAGES = ["perception", "thinker", "talker", "code2wav"]
@@ -171,7 +170,7 @@ class NemotronVoiceChatToolPipelineConfig(NemotronVoiceChatDuplexPipelineConfig)
         default_factory=tool_session_nodes
     )
     session_publish: dict[str, list[str]] = Field(
-        default_factory=lambda: {VOICECHAT_NODE: [VOICECHAT_FORMAT]}
+        default_factory=lambda: {VOICECHAT_NODE: [VOICE_UNIT]}
     )
 
     tools: ToolRegistry = Field(default_factory=dict)

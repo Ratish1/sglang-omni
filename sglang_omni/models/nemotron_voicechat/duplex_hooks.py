@@ -23,7 +23,6 @@ from sglang_omni.models.nemotron_voicechat.cuda_graph import capture_cuda_graph
 from sglang_omni.models.nemotron_voicechat.payload_types import (
     OUTPUT_SAMPLE_RATE,
     TOOL_CALLS,
-    VOICECHAT_FORMAT,
 )
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import ResourceUsage, SessionIdentity, TimedChunk
@@ -32,6 +31,7 @@ from sglang_omni.proto.streams import (
     TOOL,
     TOOL_CALL,
     TOOL_RESPONSE,
+    VOICE_UNIT,
     control_type,
 )
 from sglang_omni.scheduling.session import SessionContext, SessionHooks
@@ -250,7 +250,7 @@ class CodecHooks(SessionHooks):
                 len(pcm) * 1000 / (PCM16_SAMPLE_BYTES * OUTPUT_SAMPLE_RATE),
                 chunk.seq,
                 payload.data,
-                format=VOICECHAT_FORMAT,
+                format=VOICE_UNIT,
                 eos=eos,
                 turn=chunk.turn,
             )

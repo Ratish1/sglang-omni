@@ -2,7 +2,6 @@
 """VoiceChat events on the shared realtime protocol, with one continuous response."""
 
 import asyncio
-from collections.abc import Iterable
 from functools import partial
 
 from sglang_omni.client.client import Client
@@ -14,80 +13,32 @@ from sglang_omni.models.nemotron_voicechat.payload_types import (
     OUTPUT_SAMPLE_RATE,
 )
 from sglang_omni.proto.request import OmniRequest
-from sglang_omni.proto.session import OutputChunk, SessionIdentity, SessionLimits
-from sglang_omni.serve.realtime.adapters import CoordinatorAdapter
+from sglang_omni.proto.session import SessionLimits
+from sglang_omni.proto.streams import PCM16, AudioPort, SessionPorts
 from sglang_omni.serve.realtime.control import Closed, Drained, Failure
 from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
-from sglang_omni.serve.realtime.output import OutputEvent, ResponseWriter
 from sglang_omni.serve.realtime.runtime import SessionRuntime
 from sglang_omni.serve.realtime.schema import SessionConfiguration
+from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import Capabilities, RuntimeLimits
 
-
-class VoiceChatOutput:
-    def __init__(self) -> None:
-        self.session_identity: SessionIdentity | None = None
-        self.response = ResponseWriter()
-
-    def __call__(self, output: OutputChunk) -> Iterable[OutputEvent]:
-        payload = output.payload
-        if not isinstance(payload, dict):
-            raise ValueError("invalid VoiceChat terminal payload")
-        else:
-            pcm, text, eos = payload.get("pcm"), payload.get("text"), payload.get("eos")
-        if (
-            not isinstance(pcm, bytes)
-            or not isinstance(text, str)
-            or not isinstance(eos, bool)
-        ):
-            raise ValueError("invalid VoiceChat audio, text or EOS")
-        else:
-            pass
-        if (
-            self.session_identity != output.session_identity
-            or self.response.response_id is None
-        ):
-            self.session_identity = output.session_identity
-            response_id = f"{output.session_identity.id}-o{output.session_identity.open_index}-u{output.input_seq}"
-            response_started = self.response.start(response_id, response_id + "-item")
-            # note (ratish): VoiceChat answers in audio, so its response has an audio part before the first sample.
-            self.response.has_audio = True
-            yield response_started
-        else:
-            pass
-        if text:
-            yield self.response.write_text(text)
-        else:
-            pass
-        if pcm:
-            yield self.response.write_audio(pcm)
-        else:
-            pass
-        if eos:
-            yield from self.response.finish("completed", "stop")
-        else:
-            pass
+UNIT_MS = 80
+PORTS = SessionPorts(
+    input=(AudioPort(PCM16, INPUT_SAMPLE_RATE),),
+    output=AudioPort(PCM16, OUTPUT_SAMPLE_RATE),
+    unit_ms=UNIT_MS,
+    answers_units=True,
+)
 
 
-def make_adapter(
-    client: Client, limits: SessionLimits | None = None
-) -> CoordinatorAdapter:
-    def request(config: SessionConfiguration) -> OmniRequest:
-        if config.get("instructions"):
-            raise ValueError("VoiceChat currently uses its checkpoint system prompt")
-        else:
-            return OmniRequest(inputs=None)
-
-    return CoordinatorAdapter(
-        client,
-        request_builder=request,
-        output_converter=VoiceChatOutput(),
-        atomic_consumption=True,
-        limits=limits,
-    )
+def build_session_request(config: SessionConfiguration) -> OmniRequest:
+    if config.get("instructions"):
+        raise ValueError("VoiceChat currently uses its checkpoint system prompt")
+    else:
+        return OmniRequest(inputs=None)
 
 
 def deployment(
@@ -104,10 +55,12 @@ def deployment(
             input_sample_rate_hz=INPUT_SAMPLE_RATE,
             output_sample_rate_hz=OUTPUT_SAMPLE_RATE,
             output_modalities=("audio", "text"),
-            native_unit_ms=80,
+            native_unit_ms=UNIT_MS,
             tail_policy="pad",
         ),
-        lambda: make_adapter(client, limits),
+        lambda: SessionBridge(
+            client, PORTS, limits=limits, request_builder=build_session_request
+        ),
         limits=runtime_limits_for_pipeline(
             pipeline_config,
             RuntimeLimits(cleanup_timeout_s=limits.operation_timeout_s),
