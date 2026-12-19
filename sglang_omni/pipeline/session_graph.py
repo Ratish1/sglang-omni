@@ -18,6 +18,8 @@ from sglang_omni.pipeline.sessions import (
     SessionGraphRuntime,
     admit_input,
     check_timing,
+    end_input_waits,
+    finish_input_wait,
     output_chunk,
 )
 from sglang_omni.proto import OmniRequest
@@ -705,8 +707,9 @@ class SessionGraphRunner(CoordinatorSessions):
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
+        done: asyncio.Future[None] | None = None,
     ) -> int:
-        """Hand client input to every node reading it; rejected input keeps its seq."""
+        """Hand client input to every node reading it; rejected input keeps its seq, and done waits for an accepted input as append_session says."""
         if graph.is_closing:
             raise RuntimeError("session is closing")
         elif graph.end_input is not None:
@@ -760,6 +763,8 @@ class SessionGraphRunner(CoordinatorSessions):
             > graph.playback.limits.max_output_chunks
         ):
             raise QueueFullError()
+        elif done is not None:
+            graph.input_waiters[chunk.seq] = done
         else:
             pass
         if reading_nodes:
@@ -1213,6 +1218,7 @@ class SessionGraphRunner(CoordinatorSessions):
             kind="input_done",
         )
         graph.playback.put_input_done(name, chunk, output)
+        finish_input_wait(graph.input_waiters, chunk.seq)
 
     async def graph_outputs(
         self, graph: SessionGraphRuntime
@@ -1353,6 +1359,7 @@ class SessionGraphRunner(CoordinatorSessions):
             pass
         await self.stop_graph_tasks(graph, graph.tasks)
         graph.playback.close()
+        end_input_waits(graph.input_waiters, graph.error)
         self.graphs.pop(graph.session_identity.id, None)
         for identity in graph.nodes.values():
             self.graph_node_associations.pop(identity, None)

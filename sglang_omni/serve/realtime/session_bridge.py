@@ -240,7 +240,6 @@ class SessionBridge(InteractionAdapter):
         self.append_lock = asyncio.Lock()
         self.next_input_sequence = 0
         self.input_end_ms = 0.0
-        self.pending_input_sequence: int | None = None
         self.input_done: asyncio.Future[None] | None = None
         self.reader_error: Exception | None = None
         self.is_closing = False
@@ -291,9 +290,11 @@ class SessionBridge(InteractionAdapter):
             pass
         self.output_reader_task = asyncio.create_task(self.read_session_outputs())
 
-    async def append_chunk(self, chunk: TimedChunk) -> None:
+    async def append_chunk(
+        self, chunk: TimedChunk, done: asyncio.Future[None] | None = None
+    ) -> None:
         assert self.session_identity is not None
-        await self.client.append_session(self.session_identity, chunk)
+        await self.client.append_session(self.session_identity, chunk, done=done)
         self.next_input_sequence += 1
 
     async def process(self, unit: Unit) -> int:
@@ -319,7 +320,6 @@ class SessionBridge(InteractionAdapter):
                             format=IMAGE_FRAME,
                         )
                     )
-                self.pending_input_sequence = self.next_input_sequence
                 await self.append_chunk(
                     TimedChunk(
                         AUDIO,
@@ -329,13 +329,13 @@ class SessionBridge(InteractionAdapter):
                         self.encode_input(pcm),
                         format=self.ports.audio_input.format,
                         eos=unit.eos,
-                    )
+                    ),
+                    self.input_done,
                 )
                 self.input_end_ms = t_ms + duration_ms
             await self.input_done
             return unit.real_samples
         finally:
-            self.pending_input_sequence = None
             self.input_done = None
 
     async def append_control(
@@ -402,7 +402,7 @@ class SessionBridge(InteractionAdapter):
         try:
             async for output in self.client.session_outputs(self.session_identity):
                 if output.kind == "input_done":
-                    self.finish_input(output.input_seq)
+                    pass
                 else:
                     for event in self.project(output):
                         await self.output_sink(event)
@@ -428,16 +428,6 @@ class SessionBridge(InteractionAdapter):
                 await self.output_sink(TurnFailure("server_error", code, str(exc)))
             else:
                 pass
-
-    def finish_input(self, input_seq: int) -> None:
-        if (
-            input_seq == self.pending_input_sequence
-            and self.input_done is not None
-            and not self.input_done.done()
-        ):
-            self.input_done.set_result(None)
-        else:
-            pass
 
     def project(self, output: OutputChunk) -> list[OutputEvent]:
         projection = self.projections.get((output.modality, output.format))

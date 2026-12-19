@@ -45,6 +45,7 @@ class FakeSessionClient:
         self.appended: list[TimedChunk] = []
         self.controlled: list[tuple[TimedChunk, list[str] | None, bool]] = []
         self.outputs: asyncio.Queue[OutputChunk | Exception | None] = asyncio.Queue()
+        self.waiters: dict[int, asyncio.Future[None]] = {}
         self.output_control_sink = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.closed = threading.Event()
@@ -62,9 +63,16 @@ class FakeSessionClient:
         return self.identity
 
     async def append_session(
-        self, session_identity: SessionIdentity, chunk: TimedChunk
+        self,
+        session_identity: SessionIdentity,
+        chunk: TimedChunk,
+        done: asyncio.Future[None] | None = None,
     ) -> int:
         assert session_identity == self.identity
+        if done is not None:
+            self.waiters[chunk.seq] = done
+        else:
+            pass
         self.appended.append(chunk)
         self.answer(chunk)
         if self.auto_done:
@@ -157,11 +165,19 @@ class FakeSessionClient:
         self.emit(CONTROL, SESSION_CONTROL, {"type": control_type, **fields}, turn=turn)
 
     def done(self, input_seq: int) -> None:
+        """Put the input's input_done in the output and resolve the wait of its append in a later step of the loop, as the coordinator's pump does from its own task."""
         self.outputs.put_nowait(
             OutputChunk(
                 self.identity, 0, input_seq, AUDIO, 0, 0, None, kind="input_done"
             )
         )
+        waiter = self.waiters.pop(input_seq, None)
+        if waiter is not None:
+            asyncio.get_running_loop().call_soon(
+                lambda: None if waiter.done() else waiter.set_result(None)
+            )
+        else:
+            pass
 
     def fail(self, error: Exception) -> None:
         """Fail the output stream from a thread other than the server's loop."""

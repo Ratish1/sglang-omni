@@ -139,6 +139,29 @@ def output_chunk(output: OutputChunk) -> TimedChunk:
     )
 
 
+def end_input_waits(
+    waiters: dict[int, asyncio.Future[None]], error: BaseException | None
+) -> None:
+    """A closed session ends the waits for its inputs: with its error, or cancelled when it closed without one."""
+    for waiter in waiters.values():
+        if waiter.done():
+            pass
+        elif error is None:
+            waiter.cancel()
+        else:
+            waiter.set_exception(error)
+    waiters.clear()
+
+
+def finish_input_wait(waiters: dict[int, asyncio.Future[None]], seq: int) -> None:
+    """The input's input_done entered the output: resolve the wait its append gave for it."""
+    waiter = waiters.pop(seq, None)
+    if waiter is not None and not waiter.done():
+        waiter.set_result(None)
+    else:
+        pass
+
+
 @dataclass(frozen=True, kw_only=True)
 class InboxItem:
     """An input a session has not taken: its source, the client seq it carries, its request id, its wire bytes against max_pending_bytes, and its arrival number, which places it against the session's waiting controls."""
@@ -210,6 +233,8 @@ class Session:
     next_delivered: int = 0
     modality_end_ms: dict[str, float] = field(default_factory=dict)
     ended_modalities: set[str] = field(default_factory=set)
+    # note (ratish): The future an append gave for its input, by seq, until the input's input_done enters the output.
+    input_waiters: dict[int, asyncio.Future[None]] = field(default_factory=dict)
     output_wake: asyncio.Event = field(default_factory=asyncio.Event)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pump: asyncio.Task[None] | None = None
@@ -250,6 +275,7 @@ class SessionGraphRuntime:
     tentative_barge_in_sources: TentativeBargeInSources | None = None
     client_sequences: dict[str, dict[int, int]] = field(default_factory=dict)
     pending_input_done: dict[int, int] = field(default_factory=dict)
+    input_waiters: dict[int, asyncio.Future[None]] = field(default_factory=dict)
     # note (ratish): The profiler's readiness of each client input of a graph of one node, until the input is confirmed.
     unit_readiness: dict[int, tuple[int | None, str | None]] = field(
         default_factory=dict
@@ -546,11 +572,15 @@ class CoordinatorSessions:
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
+        done: asyncio.Future[None] | None = None,
     ) -> int:
         """Accept input in global seq order, independently of output consumption.
 
         Rejected input keeps its seq for retry; accepted input must not be
-        resubmitted.
+        resubmitted. done, when given with an accepted input, is resolved
+        when the input's input_done enters the output, before any client
+        reads it; a session that closes first fails it with its error or
+        cancels it.
         """
         graph = self.graphs.get(session_identity.id)
         if graph is not None and graph.session_identity == session_identity:
@@ -559,6 +589,7 @@ class CoordinatorSessions:
                 chunk,
                 ready_timestamp_ns=ready_timestamp_ns,
                 ready_run_id=ready_run_id,
+                done=done,
             )
         else:
             pass
@@ -591,6 +622,10 @@ class CoordinatorSessions:
         else:
             pass
         inbox.put(GRAPH_INPUT, chunk, chunk.seq, encoded_bytes)
+        if done is not None:
+            session.input_waiters[chunk.seq] = done
+        else:
+            pass
         self.emit_input_events(
             session,
             inbox.queued[-1].request_id,
@@ -777,6 +812,10 @@ class CoordinatorSessions:
         session.output_bytes += size
         session.next_output += 1
         session.output_wake.set()
+        if kind == "input_done":
+            finish_input_wait(session.input_waiters, input_seq)
+        else:
+            pass
 
     async def pump_session(self, session: Session) -> None:
         """Submit the session's inputs one at a time, in arrival order, each after the controls that arrived before it."""
@@ -1277,6 +1316,7 @@ class CoordinatorSessions:
         session.cleanup_error = session.error = error
         self.session_unavailable_stages.update(session.opened)
         session.is_closed = True
+        end_input_waits(session.input_waiters, session.error)
         session.output_wake.set()
 
     async def cleanup_session(self, session: Session) -> None:
@@ -1317,6 +1357,7 @@ class CoordinatorSessions:
                 self.session_unavailable_stages.update(unconfirmed)
                 break
         session.is_closed = True
+        end_input_waits(session.input_waiters, session.error)
         session.output_wake.set()
         # Note (Junnan Li): An unacknowledged owner may still hold buffers; keep its capacity reserved.
         if session.cleanup_error is None:
