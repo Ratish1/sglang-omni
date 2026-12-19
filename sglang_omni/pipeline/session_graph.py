@@ -23,6 +23,7 @@ from sglang_omni.pipeline.sessions import (
     finish_input_wait,
     output_chunk,
 )
+from sglang_omni.pipeline.types import SessionOutputBudgetError
 from sglang_omni.proto import OmniRequest
 from sglang_omni.proto.session import (
     GRAPH_INPUT,
@@ -959,7 +960,11 @@ class SessionGraphRunner(CoordinatorSessions):
     def publish_route_output(
         self, graph: SessionGraphRuntime, name: str, output: OutputChunk, size: int
     ) -> None:
-        """Hand a route's node output to the client's playback: a confirmation closes its client input, and a reply chunk keeps the client input that produced it and is dropped when its turn was interrupted."""
+        """Hand a route's node output to the client's playback: a confirmation closes its client input, and a reply chunk keeps the client input that produced it and is dropped when its turn was interrupted. Outputs no reader has taken count against max_output_chunks."""
+        if 0 < graph.limits.max_output_chunks <= graph.playback.unread_outputs:
+            raise SessionOutputBudgetError()
+        else:
+            graph.playback.unread_outputs += 1
         if output.kind == "input_done":
             client_seq = graph.client_sequences[name].pop(output.input_seq, None)
             if client_seq is None:
