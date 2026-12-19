@@ -231,10 +231,6 @@ class SessionRuntime:
             )
             self.output_buffer.emit(event, producing_unit, modalities)
             self.mark_activity()
-            if self.adapter is not None and self.adapter.reads_at_send_pace:
-                await self.output_buffer.wait_until_sent()
-            else:
-                pass
 
     def require_open(self) -> None:
         if self.state != "OPEN":
@@ -265,6 +261,7 @@ class SessionRuntime:
                 self.unit_bytes = self.capabilities.native_unit_bytes * input_channels
                 adapter = self.adapter_factory()
                 adapter.set_limits(self.limits)
+                adapter.wait_until_sent = self.output_buffer.wait_until_sent
                 self.is_admitting = True
                 try:
                     is_open = await self.open_adapter(adapter, candidate, event_id)

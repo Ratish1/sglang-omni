@@ -466,6 +466,10 @@ class SessionBridge(InteractionAdapter):
                     )
                     for event in self.project(output):
                         await self.output_sink(event, unit)
+                    if self.reads_at_send_pace and self.wait_until_sent is not None:
+                        await self.wait_until_sent()
+                    else:
+                        pass
                 elif (unit := self.units.pop(output.input_seq, None)) is not None:
                     self.unit_read.set()
                     if (
