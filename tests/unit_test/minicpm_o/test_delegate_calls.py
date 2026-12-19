@@ -36,8 +36,8 @@ def call(
     response: int, index: int, call_serial: int, task: str
 ) -> FunctionCallFinished:
     return FunctionCallFinished(
-        f"resp_{response}",
-        item_id=f"resp_{response}-function-call-{index}",
+        f"session-response-{response}",
+        item_id=f"session-response-{response}-function-call-{index}",
         output_index=index,
         call_id=f"session-call-{call_serial}",
         name="delegate",
@@ -51,7 +51,7 @@ def call(
     [
         (
             [(1, voice(b"", delegates=(TASK,)))],
-            [ResponseStarted("resp_0"), call(0, 1, 0, TASK)],
+            [ResponseStarted("session-response-0"), call(0, 1, 0, TASK)],
         ),
         (
             [
@@ -59,9 +59,9 @@ def call(
                 (1, voice(b"", delegates=(OTHER_TASK, TASK))),
             ],
             [
-                ResponseStarted("resp_0"),
-                TextDelta("resp_0", "item_0", "Sure."),
-                AudioDelta("resp_0", "item_0", PCM),
+                ResponseStarted("session-response-0"),
+                TextDelta("session-response-0", "session-response-0-message", "Sure."),
+                AudioDelta("session-response-0", "session-response-0-message", PCM),
                 call(0, 1, 0, TASK),
                 call(0, 2, 1, OTHER_TASK),
                 call(0, 3, 2, TASK),
@@ -73,11 +73,18 @@ def call(
                 (2, voice(b"", delegates=(OTHER_TASK,))),
             ],
             [
-                ResponseStarted("resp_0"),
+                ResponseStarted("session-response-0"),
                 call(0, 1, 0, TASK),
-                TextFinished("resp_0", "item_0", ""),
-                ResponseFinished("resp_0", "item_0", "", False, "completed", "stop"),
-                ResponseStarted("resp_1"),
+                TextFinished("session-response-0", "session-response-0-message", ""),
+                ResponseFinished(
+                    "session-response-0",
+                    "session-response-0-message",
+                    "",
+                    False,
+                    "completed",
+                    "stop",
+                ),
+                ResponseStarted("session-response-1"),
                 call(1, 1, 1, OTHER_TASK),
             ],
         ),
@@ -126,8 +133,8 @@ def test_a_call_reaches_the_wire_as_its_finished_arguments() -> None:
     """A client watching for function calls never saw the call the model made."""
     assert project_output(call(0, 1, 0, TASK)) == dict(
         type="response.function_call_arguments.done",
-        response_id="resp_0",
-        item_id="resp_0-function-call-1",
+        response_id="session-response-0",
+        item_id="session-response-0-function-call-1",
         output_index=1,
         call_id="session-call-0",
         name="delegate",

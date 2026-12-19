@@ -866,6 +866,11 @@ class RealtimeAdapter(SessionBridge):
         else:
             return []
 
+    def reply_ids(self) -> tuple[str, str]:
+        """MiniCPM-o's reply ids carry the session's id, so they stay unique across sessions."""
+        response_id = f"{self.session_identity.id}-response-{self.turn_count}"
+        return response_id, response_id + "-message"
+
     def on_tool_call(self, output: OutputChunk) -> list[OutputEvent]:
         """A task the model hands to the client: a call item of the reply, answered by its call id."""
         if self.is_stopped(output):

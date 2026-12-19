@@ -557,12 +557,15 @@ class SessionBridge(InteractionAdapter):
         self.is_user_item_open = True
         return self.user_item_id
 
+    def reply_ids(self) -> tuple[str, str]:
+        """The response id and the message item id of the reply about to start."""
+        return f"resp_{self.turn_count}", f"item_{self.turn_count}"
+
     def start_response(self, turn: int | None) -> list[OutputEvent]:
         if self.response.response_id is not None:
             return []
         else:
-            response_id = f"resp_{self.turn_count}"
-            item_id = f"item_{self.turn_count}"
+            response_id, item_id = self.reply_ids()
             self.response_turn = turn
             self.item_turns[item_id] = turn
             self.turn_responses[turn] = response_id

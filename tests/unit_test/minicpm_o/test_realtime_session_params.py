@@ -73,10 +73,10 @@ REFERENCE = {"media_type": "audio/wav", "data": wav_reference()}
 SESSION_CONFIG: SessionConfiguration = {
     "audio": {"input": {"format": {"type": "audio/pcm", "rate": SAMPLE_RATE}}}
 }
-FIRST_RESPONSE = "resp_0"
-FIRST_ITEM = "item_0"
-SECOND_RESPONSE = "resp_1"
-SECOND_ITEM = "item_1"
+FIRST_RESPONSE = "session-response-0"
+FIRST_ITEM = "session-response-0-message"
+SECOND_RESPONSE = "session-response-1"
+SECOND_ITEM = "session-response-1-message"
 # Each spoken unit's audio lasts 10 ms and the tail unit's 5 ms, so the reply's units end at 10, 20 and 25 ms.
 UNIT_AUDIO_MS = 10
 UNIT_AUDIO_SAMPLES = OUTPUT_SAMPLE_RATE * UNIT_AUDIO_MS // 1000
