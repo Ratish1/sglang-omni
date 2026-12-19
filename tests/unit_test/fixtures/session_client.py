@@ -7,6 +7,7 @@ import asyncio
 import threading
 from collections.abc import AsyncIterator
 
+from sglang_omni.pipeline.sessions import end_input_waits
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import (
     ChunkPayload,
@@ -123,6 +124,7 @@ class FakeSessionClient:
     async def close_session(self, session_identity: SessionIdentity) -> None:
         assert session_identity == self.identity
         self.closed.set()
+        end_input_waits(self.waiters, None)
         self.outputs.put_nowait(None)
 
     def emit(
