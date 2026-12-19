@@ -225,6 +225,8 @@ class SessionPorts:
     skips_screen_blocks: bool = False
     # Note (Junnan Li): Ports of the formats a model package defines and publishes, which the realtime protocol forwards as they are beside its audio.
     plugin_output: tuple[PluginPort, ...] = ()
+    # note (ratish): Every output carries the seq of the input unit it answers, as a native model's does, so the realtime protocol stamps its events with that unit.
+    stamps_units: bool = False
 
     def __post_init__(self) -> None:
         audio_ports = [port for port in self.input if isinstance(port, AudioPort)]

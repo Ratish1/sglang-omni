@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from dataclasses import replace
 
 from sglang_omni.client.client import Client
@@ -14,21 +13,17 @@ from sglang_omni.config.session_audio import (
 from sglang_omni.models.nemotron3_5_asr.config import Nemotron3_5ASRPipelineConfig
 from sglang_omni.platforms import current_platform
 from sglang_omni.proto.request import OmniRequest
-from sglang_omni.proto.session import OutputChunk, SessionLimits
-from sglang_omni.serve.realtime.adapters import CoordinatorAdapter
+from sglang_omni.proto.session import SessionLimits
+from sglang_omni.proto.streams import PCM16, AudioPort, SessionPorts
 from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
-from sglang_omni.serve.realtime.output import (
-    OutputEvent,
-    ResponseFinished,
-    ResponseStarted,
-    TextDelta,
-    TextFinished,
-)
 from sglang_omni.serve.realtime.schema import SessionConfiguration
+from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import Capabilities
+
+INPUT_SAMPLE_RATE_HZ = 16000
 
 
 def build_session_request(config: SessionConfiguration) -> OmniRequest:
@@ -36,46 +31,6 @@ def build_session_request(config: SessionConfiguration) -> OmniRequest:
         raise ValueError("Nemotron ASR does not support instructions")
     else:
         return OmniRequest(inputs=None, params={"language": "auto"})
-
-
-def convert_session_output(output: OutputChunk) -> Iterable[OutputEvent]:
-    payload = output.payload
-    if not isinstance(payload, dict):
-        raise ValueError("Nemotron text output must be an object")
-    else:
-        text, full_text = payload["text"], payload["full_text"]
-        if not isinstance(text, str) or not isinstance(full_text, str):
-            raise ValueError("Nemotron text output must contain strings")
-        else:
-            identity = output.session_identity
-            response_id = f"asr_{identity.id}_{identity.open_index}"
-            item_id = f"{response_id}_text"
-            events: list[OutputEvent] = []
-            if payload["is_first_output"]:
-                events.append(ResponseStarted(response_id))
-            else:
-                pass
-            if text:
-                events.append(TextDelta(response_id, item_id, text))
-            else:
-                pass
-            if output.eos:
-                events.extend(
-                    [
-                        TextFinished(response_id, item_id, full_text),
-                        ResponseFinished(
-                            response_id,
-                            item_id,
-                            full_text,
-                            False,
-                            "completed",
-                            "audio_end",
-                        ),
-                    ]
-                )
-            else:
-                pass
-            return events
 
 
 def create_realtime_deployment(
@@ -94,15 +49,19 @@ def create_realtime_deployment(
         if current_platform.device_type == "npu"
         else SessionLimits()
     )
+    ports = SessionPorts(
+        input=(AudioPort(PCM16, INPUT_SAMPLE_RATE_HZ),),
+        output=None,
+        unit_ms=native_unit_ms,
+        stamps_units=True,
+    )
 
-    def create_adapter() -> CoordinatorAdapter:
-        return CoordinatorAdapter(
+    def create_adapter() -> SessionBridge:
+        return SessionBridge(
             client,
-            request_builder=build_session_request,
-            output_converter=convert_session_output,
-            input_sample_rate_hz=16000,
-            atomic_consumption=True,
+            ports,
             limits=session_limits,
+            request_builder=build_session_request,
         )
 
     return RealtimeDeployment(

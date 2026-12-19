@@ -431,7 +431,16 @@ class CoordinatorSessions:
                     return await self.open_route(
                         request,
                         stages=self.session_route(),
-                        limits=limits,
+                        limits=(
+                            limits
+                            if client_output_bytes is None
+                            # note (ratish): No count bounds what waits for such a client; an output is at least a byte, so the byte budget is the count's bound too.
+                            else replace(
+                                limits,
+                                max_output_chunks=client_output_bytes,
+                                max_output_bytes=client_output_bytes,
+                            )
+                        ),
                         session_id=session_id,
                     )
                 else:

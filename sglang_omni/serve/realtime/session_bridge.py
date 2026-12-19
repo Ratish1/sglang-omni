@@ -35,6 +35,7 @@ from sglang_omni.proto.streams import (
     REPLY_SCREEN,
     REPLY_TRUNCATED,
     RESUME_OUTPUT,
+    RUNNING_TEXT,
     SESSION_CONTROL,
     SPEECH_ERROR,
     SPEECH_STARTED,
@@ -76,7 +77,6 @@ from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.task_cleanup import cancel_local_tasks
 from sglang_omni.serve.realtime.types import (
     DEFAULT_SAMPLE_RATE_HZ,
-    PCM16_BYTES_PER_SAMPLE,
     Capabilities,
     InteractionAdapter,
     OutputSink,
@@ -189,6 +189,7 @@ class SessionBridge(InteractionAdapter):
         ports: SessionPorts,
         *,
         limits: SessionLimits | None = None,
+        request_builder: Callable[[SessionConfiguration], OmniRequest] | None = None,
     ) -> None:
         if ports.audio_input.format not in INPUT_ENCODERS or (
             ports.output is not None and ports.output.format not in OUTPUT_DECODERS
@@ -203,6 +204,7 @@ class SessionBridge(InteractionAdapter):
             pass
         self.client = client
         self.ports = ports
+        self.request_builder = request_builder
         self.limits = limits or SessionLimits()
         self.cleanup_timeout_s = self.limits.operation_timeout_s
         self.client_output_bytes: int | None = None
@@ -212,6 +214,7 @@ class SessionBridge(InteractionAdapter):
         ] = {
             (TRANSCRIPT, TRANSCRIPT_FORMAT): self.on_transcript,
             (TEXT, TEXT_DELTA): self.on_text_delta,
+            (TEXT, RUNNING_TEXT): self.on_running_text,
             (CONTROL, SESSION_CONTROL): self.on_control,
         }
         if ports.output is not None:
@@ -245,8 +248,8 @@ class SessionBridge(InteractionAdapter):
         self.next_input_sequence = 0
         self.input_end_ms = 0.0
         self.input_done: asyncio.Future[None] | None = None
-        # note (ratish): The seqs of the units' audio whose input_done the reader has not reached; an image or a control has a seq of its own.
-        self.unit_sequences: set[int] = set()
+        # note (ratish): The units whose input_done the reader has not reached, by the seq of their audio; an image or a control has a seq of its own.
+        self.units: dict[int, Unit] = {}
         self.reader_error: Exception | None = None
         self.is_closing = False
         self.user_count = 0
@@ -284,7 +287,11 @@ class SessionBridge(InteractionAdapter):
         self.output_sink = emit
         self.params = session_params(config)
         self.session_identity = await self.client.open_session(
-            OmniRequest(None, params=self.params),
+            (
+                OmniRequest(None, params=self.params)
+                if self.request_builder is None
+                else self.request_builder(config)
+            ),
             limits=self.limits,
             session_id=session_id,
             notifies_output_control=config.get("sglang", {}).get(
@@ -294,11 +301,17 @@ class SessionBridge(InteractionAdapter):
         )
         self.output_reader_task = asyncio.create_task(self.read_session_outputs())
 
-    async def append_chunk(
-        self, chunk: TimedChunk, done: asyncio.Future[None] | None = None
-    ) -> None:
+    async def append_chunk(self, chunk: TimedChunk, unit: Unit | None = None) -> None:
+        """Append the next input; a unit's audio carries the unit's readiness for the profiler and the future the unit's process waits on."""
         assert self.session_identity is not None
-        await self.client.append_session(self.session_identity, chunk, done=done)
+        ready = unit.ready_observation if unit is not None else None
+        await self.client.append_session(
+            self.session_identity,
+            chunk,
+            ready_timestamp_ns=ready.timestamp_ns if ready is not None else None,
+            ready_run_id=ready.run_id if ready is not None else None,
+            done=self.input_done if unit is not None else None,
+        )
         self.next_input_sequence += 1
 
     async def process(self, unit: Unit) -> int:
@@ -309,7 +322,6 @@ class SessionBridge(InteractionAdapter):
         rate = self.ports.audio_input.sample_rate_hz
         t_ms = samples_to_ms(unit.start_sample, rate)
         duration_ms = samples_to_ms(unit.real_samples, rate)
-        pcm = unit.pcm[: unit.real_samples * PCM16_BYTES_PER_SAMPLE]
         self.input_done = asyncio.get_running_loop().create_future()
         try:
             async with self.append_lock:
@@ -324,18 +336,19 @@ class SessionBridge(InteractionAdapter):
                             format=IMAGE_FRAME,
                         )
                     )
-                self.unit_sequences.add(self.next_input_sequence)
+                self.units[self.next_input_sequence] = unit
+                # note (ratish): The unit goes as the runtime cut it: a padded tail keeps its padding and its real duration.
                 await self.append_chunk(
                     TimedChunk(
                         AUDIO,
                         t_ms,
                         duration_ms,
                         self.next_input_sequence,
-                        self.encode_input(pcm),
+                        self.encode_input(unit.pcm),
                         format=self.ports.audio_input.format,
                         eos=unit.eos,
                     ),
-                    self.input_done,
+                    unit,
                 )
                 self.input_end_ms = t_ms + duration_ms
             await self.input_done
@@ -407,10 +420,14 @@ class SessionBridge(InteractionAdapter):
         try:
             async for output in self.client.session_outputs(self.session_identity):
                 if output.kind != "input_done":
+                    unit = (
+                        self.units.get(output.input_seq)
+                        if self.ports.stamps_units
+                        else None
+                    )
                     for event in self.project(output):
-                        await self.output_sink(event)
-                elif output.input_seq in self.unit_sequences:
-                    self.unit_sequences.remove(output.input_seq)
+                        await self.output_sink(event, unit)
+                elif self.units.pop(output.input_seq, None) is not None:
                     await self.output_sink(UnitRead())
                 else:
                     pass
@@ -508,6 +525,20 @@ class SessionBridge(InteractionAdapter):
     def on_text_delta(self, output: OutputChunk) -> list[OutputEvent]:
         events = self.start_response(output.turn)
         events.append(self.response.write_text(output.payload["text"]))
+        return events
+
+    def on_running_text(self, output: OutputChunk) -> list[OutputEvent]:
+        """A streaming recognizer's text is one response for its whole input: every chunk adds its new text, and the input's end closes the response with the recognizer's whole text."""
+        events = self.start_response(output.turn)
+        if output.payload["text"]:
+            events.append(self.response.write_text(output.payload["text"]))
+        else:
+            pass
+        if output.eos:
+            self.response.text = output.payload["full_text"]
+            events.extend(self.response.finish("completed", "audio_end"))
+        else:
+            pass
         return events
 
     def on_audio(self, output: OutputChunk) -> list[OutputEvent]:
