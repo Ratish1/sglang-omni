@@ -76,7 +76,7 @@ from sglang_omni.serve.realtime.types import (
 from tests.unit_test.fixtures.realtime_fakes import (
     FakeClock,
     HealthCoordinator,
-    QueuedOutputs,
+    OutputQueue,
 )
 from tests.unit_test.fixtures.session_client import PORTS, FakeSessionClient
 
@@ -113,7 +113,7 @@ class GatedAdapter(InteractionAdapter):
     def __init__(self, reply: list[OutputEvent]) -> None:
         self.reply = reply
         self.units: list[Unit] = []
-        self.output_sink = QueuedOutputs()
+        self.output_sink = OutputQueue()
         self.has_started = asyncio.Event()
         self.release = asyncio.Event()
         self.close_call_count = 0

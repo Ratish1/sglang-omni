@@ -42,7 +42,7 @@ from sglang_omni.serve.realtime.types import (
 )
 from tests.unit_test.fixtures.realtime_fakes import (
     SETTLE_ITERATIONS,
-    QueuedOutputs,
+    OutputQueue,
     ScriptedAdapter,
 )
 from tests.unit_test.fixtures.session_client import PORTS
@@ -262,7 +262,7 @@ class PlainAdapter(InteractionAdapter):
         pass
 
     def outputs(self):
-        self.output_sink = QueuedOutputs()
+        self.output_sink = OutputQueue()
         return self.output_sink.take()
 
     async def process(self, unit: Unit) -> int:
