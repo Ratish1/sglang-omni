@@ -188,7 +188,7 @@ class StageCoordinator(FakeSessionClient):
             payload["pcm"],
             text=payload["text"],
             delegates=payload["delegates"],
-            end_of_turn=payload["end_of_turn"],
+            end_of_turn=payload["end_of_turn"] or eos,
             is_speech_cut=payload["is_speech_cut"],
             eos=eos,
             is_partial_unit=payload.get("is_partial_unit", False),

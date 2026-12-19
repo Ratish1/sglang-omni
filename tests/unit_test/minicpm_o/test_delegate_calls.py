@@ -5,8 +5,6 @@ import json
 
 import pytest
 
-from sglang_omni.models.minicpm_o.session_adapters import OutputConverter
-from sglang_omni.proto.session import OutputChunk, SessionIdentity
 from sglang_omni.serve.realtime.output import (
     AudioDelta,
     FunctionCallFinished,
@@ -17,49 +15,29 @@ from sglang_omni.serve.realtime.output import (
     TextFinished,
 )
 from sglang_omni.serve.realtime.projection import project_output
+from tests.unit_test.minicpm_o.test_realtime_session_params import (
+    VoiceCoordinator,
+    interrupt_of_turn_1,
+    open_adapter,
+    run_unit,
+    voice,
+)
 
-IDENTITY = SessionIdentity("session", 0)
 TASK = "weather in Nanjing"
 OTHER_TASK = "book a table for two"
 PCM = b"\x00\x00"
 
 
-def voice(
-    unit_index: int,
-    *,
-    text: str = "",
-    pcm: bytes = b"",
-    delegates: tuple[str, ...] = (),
-    end_of_turn: bool = False,
-    turn: int = 0,
-) -> OutputChunk:
-    return OutputChunk(
-        IDENTITY,
-        unit_index,
-        unit_index,
-        "voice",
-        0,
-        1000,
-        dict(
-            text=text,
-            pcm=pcm,
-            end_of_turn=end_of_turn,
-            is_listen=False,
-            model_end_of_turn=end_of_turn,
-            is_speech_cut=False,
-            delegates=list(delegates),
-        ),
-        None,
-        turn=turn,
-    )
+def spoken(text: str, pcm: bytes, **fields: object) -> dict[str, object]:
+    return {**voice(pcm, **fields), "text": text}
 
 
 def call(
     response: int, index: int, call_serial: int, task: str
 ) -> FunctionCallFinished:
     return FunctionCallFinished(
-        f"session-response-{response}",
-        item_id=f"session-response-{response}-function-call-{index}",
+        f"resp_{response}",
+        item_id=f"resp_{response}-function-call-{index}",
         output_index=index,
         call_id=f"session-call-{call_serial}",
         name="delegate",
@@ -67,22 +45,23 @@ def call(
     )
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("units", "expected"),
     [
         (
-            [voice(0, delegates=(TASK,))],
-            [ResponseStarted("session-response-0"), call(0, 1, 0, TASK)],
+            [(1, voice(b"", delegates=(TASK,)))],
+            [ResponseStarted("resp_0"), call(0, 1, 0, TASK)],
         ),
         (
             [
-                voice(0, text="Sure.", pcm=PCM, delegates=(TASK,)),
-                voice(1, delegates=(OTHER_TASK, TASK)),
+                (1, spoken("Sure.", PCM, delegates=(TASK,))),
+                (1, voice(b"", delegates=(OTHER_TASK, TASK))),
             ],
             [
-                ResponseStarted("session-response-0"),
-                TextDelta("session-response-0", "session-response-0-message", "Sure."),
-                AudioDelta("session-response-0", "session-response-0-message", PCM),
+                ResponseStarted("resp_0"),
+                TextDelta("resp_0", "item_0", "Sure."),
+                AudioDelta("resp_0", "item_0", PCM),
                 call(0, 1, 0, TASK),
                 call(0, 2, 1, OTHER_TASK),
                 call(0, 3, 2, TASK),
@@ -90,22 +69,15 @@ def call(
         ),
         (
             [
-                voice(0, delegates=(TASK,), end_of_turn=True),
-                voice(1, delegates=(OTHER_TASK,), turn=1),
+                (1, voice(b"", delegates=(TASK,), end_of_turn=True)),
+                (2, voice(b"", delegates=(OTHER_TASK,))),
             ],
             [
-                ResponseStarted("session-response-0"),
+                ResponseStarted("resp_0"),
                 call(0, 1, 0, TASK),
-                TextFinished("session-response-0", "session-response-0-message", ""),
-                ResponseFinished(
-                    "session-response-0",
-                    "session-response-0-message",
-                    "",
-                    False,
-                    "completed",
-                    "stop",
-                ),
-                ResponseStarted("session-response-1"),
+                TextFinished("resp_0", "item_0", ""),
+                ResponseFinished("resp_0", "item_0", "", False, "completed", "stop"),
+                ResponseStarted("resp_1"),
                 call(1, 1, 1, OTHER_TASK),
             ],
         ),
@@ -116,39 +88,46 @@ def call(
         "a_later_reply_numbers_its_calls_on_from_the_session",
     ],
 )
-def test_each_task_the_model_hands_off_reaches_the_client_once_as_a_call(
-    units: list[OutputChunk], expected: list[OutputEvent]
+async def test_each_task_the_model_hands_off_reaches_the_client_once_as_a_call(
+    units: list[tuple[int, dict[str, object]]], expected: list[OutputEvent]
 ) -> None:
     """The model wrote a task inside a reply, or in a unit with nothing to say, and the client never got a call to run it."""
-    converter = OutputConverter()
+    coordinator = VoiceCoordinator()
+    adapter, events = await open_adapter(coordinator)
 
-    events = [event for unit in units for event in converter(unit)]
+    for input_seq, (turn, payload) in enumerate(units):
+        await run_unit(adapter, coordinator, input_seq, turn, payload)
+    await adapter.close()
 
     assert events == expected
 
 
-def test_a_stop_keeps_the_unit_whose_call_the_client_received_and_calls_no_later_task() -> (
+@pytest.mark.asyncio
+async def test_a_stop_keeps_the_unit_whose_call_the_client_received_and_calls_no_later_task() -> (
     None
 ):
     """The client stopped the reply after it got a call from a unit with no speech, and the thinker forgot the task the client was running; or the thinker forgot what came after the stop, and the client still ran the task written there."""
-    converter = OutputConverter()
-    converter(voice(0, text="Sure.", pcm=PCM))
-    converter(voice(1, delegates=(TASK,)))
+    coordinator = VoiceCoordinator()
+    adapter, events = await open_adapter(coordinator)
+    await run_unit(adapter, coordinator, 0, 1, spoken("Sure.", PCM))
+    await run_unit(adapter, coordinator, 1, 1, voice(b"", delegates=(TASK,)))
 
-    kept_reply = converter.cancel()
-    events = converter(voice(2, delegates=(OTHER_TASK,)))
+    await adapter.cancel()
+    await run_unit(adapter, coordinator, 2, 1, voice(b"", delegates=(OTHER_TASK,)))
+    await adapter.close()
 
-    assert kept_reply is not None
-    assert kept_reply.keep_through_unit == 1
-    assert [event for event in events if isinstance(event, FunctionCallFinished)] == []
+    assert coordinator.controlled == [interrupt_of_turn_1(1)]
+    assert [
+        event.call_id for event in events if isinstance(event, FunctionCallFinished)
+    ] == ["session-call-0"]
 
 
 def test_a_call_reaches_the_wire_as_its_finished_arguments() -> None:
     """A client watching for function calls never saw the call the model made."""
     assert project_output(call(0, 1, 0, TASK)) == dict(
         type="response.function_call_arguments.done",
-        response_id="session-response-0",
-        item_id="session-response-0-function-call-1",
+        response_id="resp_0",
+        item_id="resp_0-function-call-1",
         output_index=1,
         call_id="session-call-0",
         name="delegate",

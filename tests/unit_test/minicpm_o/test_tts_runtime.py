@@ -16,8 +16,18 @@ from sglang_omni.models.minicpm_o.components.tts_runtime import (
     SynthesisRequest,
 )
 from sglang_omni.models.minicpm_o.native_stages import SpeechHooks
+from sglang_omni.models.minicpm_o.routing import DELEGATE_FUNCTION_NAME
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
+from sglang_omni.proto.streams import (
+    REPLY_TRUNCATED,
+    SESSION_CONTROL,
+    TOOL_CALL,
+    TURN_DONE,
+    TURN_END_REASON,
+    TURN_STARTED,
+    VOICE_UNIT,
+)
 from sglang_omni.scheduling.session import SessionAppend, SessionContext
 from sglang_omni.scheduling.speaker_cache import estimate_cache_bytes
 
@@ -216,14 +226,38 @@ def test_speech_unit_pcm_and_final_markers(
 
     assert hooks.append_batch([append]) == [payload]
     assert payload.data is None
-    assert [round_count for _, round_count in outputs] == (
-        [1, 2, 3] if stream_decode_chunks else [3]
-    )
-    chunks = [chunk for chunk, _ in outputs]
+    assert [
+        round_count for chunk, round_count in outputs if chunk.format == VOICE_UNIT
+    ] == ([1, 2, 3] if stream_decode_chunks else [3])
+    emitted = [chunk for chunk, _ in outputs]
+    chunks = [chunk for chunk in emitted if chunk.format == VOICE_UNIT]
+    assert [
+        (chunk.format, chunk.payload) for chunk in emitted if chunk.format != VOICE_UNIT
+    ] == [
+        (SESSION_CONTROL, {"type": TURN_STARTED}),
+        (
+            TOOL_CALL,
+            {
+                "calls": [
+                    {
+                        "id": "session-call-0",
+                        "name": DELEGATE_FUNCTION_NAME,
+                        "arguments": {"task": "weather in Nanjing"},
+                    }
+                ]
+            },
+        ),
+        (
+            SESSION_CONTROL,
+            {"type": TURN_DONE, REPLY_TRUNCATED: True, TURN_END_REASON: "input_end"},
+        ),
+    ]
+    assert emitted[0].format == SESSION_CONTROL and emitted[-3] is chunks[-1]
     assert b"".join(chunk.payload["pcm"] for chunk in chunks) == bytes(600)
     assert "".join(chunk.payload["text"] for chunk in chunks) == "hello"
-    assert all(not chunk.payload["delegates"] for chunk in chunks[:-1])
-    assert chunks[-1].payload["delegates"] == ["weather in Nanjing"]
+    assert [chunk.payload["is_partial"] for chunk in chunks] == (
+        [True, True, False] if stream_decode_chunks else [False]
+    )
     assert [chunk.seq for chunk in chunks] == [1] * len(chunks)
     assert all(chunk.turn == 0 for chunk in chunks)
     assert sum(chunk.duration_ms for chunk in chunks) == pytest.approx(12.5)
@@ -233,9 +267,5 @@ def test_speech_unit_pcm_and_final_markers(
             previous.t_start_ms + previous.duration_ms
         )
         assert not previous.eos
-        assert not previous.payload["end_of_turn"]
-        assert not previous.payload["is_speech_cut"]
     assert chunks[-1].eos
-    assert chunks[-1].payload["end_of_turn"]
-    assert chunks[-1].payload["is_speech_cut"]
     assert not runtime.sessions["session"].has_pending_turn

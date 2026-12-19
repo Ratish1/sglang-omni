@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """A reply the model ends keeps speaking the text the talker still owes; a client stop, the user's voice or a new reply ends it at once, and a reply cut short ends incomplete."""
 
+import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import NamedTuple
 
@@ -8,10 +10,16 @@ import pytest
 import torch
 
 from sglang_omni.models.minicpm_o.components.tts_runtime import CODEC_CHUNK_SIZE
-from sglang_omni.models.minicpm_o.session_adapters import OutputConverter
 from sglang_omni.models.minicpm_o.talker_session import TalkerAdapter
-from sglang_omni.proto.session import OutputChunk, SessionIdentity, TimedChunk
+from sglang_omni.proto.session import SessionIdentity, TimedChunk
 from sglang_omni.serve.realtime.output import ResponseFinished
+from tests.unit_test.minicpm_o.test_realtime_session_params import (
+    VoiceCoordinator,
+    open_adapter,
+    run_unit,
+    unit,
+    voice,
+)
 
 IDENTITY = SessionIdentity("session", 0)
 HIDDEN_SIZE = 4
@@ -257,31 +265,11 @@ def test_a_reply_the_model_ends_speaks_the_text_the_talker_still_owes(
     assert run_talker(units) == expected
 
 
-def voice(
-    text: str, *, end_of_turn: bool, is_speech_cut: bool, is_input_end: bool = False
-) -> OutputChunk:
-    return OutputChunk(
-        IDENTITY,
-        0,
-        0,
-        "voice",
-        0,
-        1000,
-        dict(
-            text=text,
-            pcm=b"\x00\x00",
-            end_of_turn=end_of_turn,
-            is_listen=False,
-            model_end_of_turn=end_of_turn,
-            is_speech_cut=is_speech_cut,
-            delegates=[],
-        ),
-        None,
-        eos=is_input_end,
-        turn=1,
-    )
+def spoken(text: str, **fields: object) -> dict[str, object]:
+    return {**voice(b"\x00\x00"), "text": text, **fields}
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("is_cancelled", "is_speech_cut", "status", "reason", "text"),
     [
@@ -291,21 +279,30 @@ def voice(
     ],
     ids=["cut", "finished", "cancelled-then-cut"],
 )
-def test_the_reply_status_follows_the_last_units_speech(
+async def test_the_reply_status_follows_the_last_units_speech(
     is_cancelled: bool, is_speech_cut: bool, status: str, reason: str, text: str
 ) -> None:
     """A reply whose last unit's speech was cut ended completed with a transcript the audio never covered; a client stop still ends it cancelled."""
-    converter = OutputConverter()
-    converter(voice(" Hello", end_of_turn=False, is_speech_cut=False))
+    coordinator = VoiceCoordinator()
+    adapter, events = await open_adapter(coordinator)
+    await run_unit(adapter, coordinator, 0, 1, spoken(" Hello"))
     if is_cancelled:
-        converter.cancel()
+        await adapter.cancel()
     else:
         pass
-    events = converter(voice(" there.", end_of_turn=True, is_speech_cut=is_speech_cut))
+    await run_unit(
+        adapter,
+        coordinator,
+        1,
+        1,
+        spoken(" there.", end_of_turn=True, is_speech_cut=is_speech_cut),
+    )
+    await adapter.close()
     (finished,) = [event for event in events if isinstance(event, ResponseFinished)]
     assert (finished.status, finished.reason, finished.text) == (status, reason, text)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("is_input_end", "tail_cap_reached", "reason"),
     [
@@ -314,22 +311,28 @@ def test_the_reply_status_follows_the_last_units_speech(
         (False, False, "max_output_tokens"),
     ],
 )
-def test_a_cut_reply_reports_why_it_stopped(
+async def test_a_cut_reply_reports_why_it_stopped(
     is_input_end: bool, tail_cap_reached: bool, reason: str
 ) -> None:
     """An input boundary cut, a natural-tail cap, and a token budget cut are distinct on response.done."""
-    converter = OutputConverter()
-    converter(voice(" Hello", end_of_turn=False, is_speech_cut=False))
-    converter.tail_cap_reached = tail_cap_reached
+    coordinator = VoiceCoordinator()
+    adapter, events = await open_adapter(coordinator)
+    await run_unit(adapter, coordinator, 0, 1, spoken(" Hello"))
+    adapter.tail_cap_reached = tail_cap_reached
 
-    events = converter(
-        voice(
-            " there.",
-            end_of_turn=True,
-            is_speech_cut=True,
-            is_input_end=is_input_end,
-        )
+    processing = asyncio.create_task(
+        adapter.process(replace(unit(1), eos=is_input_end))
     )
+    await asyncio.sleep(0)
+    coordinator.voice(
+        1,
+        1,
+        spoken(" there.", end_of_turn=True, is_speech_cut=True),
+        eos=is_input_end,
+    )
+    coordinator.done(1)
+    await processing
+    await adapter.close()
 
     (finished,) = [event for event in events if isinstance(event, ResponseFinished)]
     assert (finished.status, finished.reason) == ("incomplete", reason)

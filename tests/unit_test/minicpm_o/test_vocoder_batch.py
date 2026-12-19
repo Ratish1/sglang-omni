@@ -29,6 +29,14 @@ from sglang_omni.models.minicpm_o.native_config import (
 )
 from sglang_omni.models.minicpm_o.native_stages import SpeechHooks
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
+from sglang_omni.proto.streams import (
+    REPLY_TRUNCATED,
+    SESSION_CONTROL,
+    TOOL_CALL,
+    TURN_DONE,
+    TURN_STARTED,
+    VOICE_UNIT,
+)
 from sglang_omni.scheduling.session import (
     SessionAppend,
     SessionContext,
@@ -298,6 +306,10 @@ def test_speech_hooks_warm_the_vocoder_for_every_reachable_batch() -> None:
     ]
 
 
+def voice_of(chunks: list[TimedChunk]) -> list[TimedChunk]:
+    return [chunk for chunk in chunks if chunk.format == VOICE_UNIT]
+
+
 def speech_append(
     session_identity: SessionIdentity,
     emitted: list[TimedChunk],
@@ -387,7 +399,11 @@ def test_speech_hooks_emit_voice_chunks_for_the_correct_session(
 
     assert payloads == [append.payload for append in appends]
     assert [chunk.payload["pcm"] for chunk in listening_chunks] == [b""]
-    assert not listening_chunks[0].payload["is_partial_unit"]
+    assert not listening_chunks[0].payload["is_partial"]
+    assert [
+        chunk.payload for chunk in speaking_chunks if chunk.format == SESSION_CONTROL
+    ] == [{"type": TURN_STARTED}]
+    speaking_chunks = voice_of(speaking_chunks)
     first_round_pcm = np.array(
         [SILENCE_TOKEN_ID] * SILENCE_PREFIX_LENGTH
         + SPEAKING_TOKENS
@@ -401,7 +417,7 @@ def test_speech_hooks_emit_voice_chunks_for_the_correct_session(
     )
     decoded_pcm = np.concatenate((first_round_pcm, final_round_pcm))
     if stream_decode_chunks:
-        assert [chunk.payload["is_partial_unit"] for chunk in speaking_chunks] == [
+        assert [chunk.payload["is_partial"] for chunk in speaking_chunks] == [
             True,
             False,
         ]
@@ -411,7 +427,7 @@ def test_speech_hooks_emit_voice_chunks_for_the_correct_session(
         ]
     else:
         assert len(speaking_chunks) == 1
-        assert not speaking_chunks[0].payload["is_partial_unit"]
+        assert not speaking_chunks[0].payload["is_partial"]
     assert (
         b"".join(chunk.payload["pcm"] for chunk in speaking_chunks)
         == decoded_pcm.tobytes()
@@ -420,7 +436,6 @@ def test_speech_hooks_emit_voice_chunks_for_the_correct_session(
         decoded_pcm.size * 1000 / OUTPUT_SAMPLE_RATE
     )
     assert "".join(chunk.payload["text"] for chunk in speaking_chunks) == "hi"
-    assert all(not chunk.payload["is_speech_cut"] for chunk in speaking_chunks)
     assert runtime.token2wav.forward_sizes == [1, 1]
 
 
@@ -481,7 +496,10 @@ def test_speech_stage_emits_the_same_voice_with_or_without_cross_session_batches
     alone_chunks, alone_widths = run_speech_stage(batch_sessions=False)
 
     assert alone_chunks == batched_chunks
-    assert all(len(unit_chunks) == 1 for unit_chunks in batched_chunks.values())
+    assert all(
+        sum(chunk["format"] == VOICE_UNIT for chunk in unit_chunks) == 1
+        for unit_chunks in batched_chunks.values()
+    )
     assert max(batched_widths) == 3
     assert set(alone_widths) == {1}
 
@@ -534,7 +552,7 @@ def test_speech_hooks_stamp_voice_chunks_with_the_reply_turn(
             ]
         )
 
-    assert [chunk.turn for chunk in chunks] == expected_turns
+    assert [chunk.turn for chunk in voice_of(chunks)] == expected_turns
 
 
 def test_speech_after_the_model_ends_its_turn_stays_in_that_turn_until_a_new_reply_closes_it() -> (
@@ -580,17 +598,20 @@ def test_speech_after_the_model_ends_its_turn_stays_in_that_turn_until_a_new_rep
         ]
     )
 
-    assert [
-        (chunk.turn, chunk.payload["end_of_turn"], bool(chunk.payload["pcm"]))
-        for chunk in chunks
-    ] == [
-        (0, False, True),
-        (0, False, True),
-        (0, False, True),
-        (0, True, True),
-        (1, False, True),
+    voice = voice_of(chunks)
+    assert [(chunk.turn, bool(chunk.payload["pcm"])) for chunk in voice] == [
+        (0, True)
+    ] * 4 + [(1, True)]
+    controls = [chunk for chunk in chunks if chunk.format == SESSION_CONTROL]
+    assert [(chunk.turn, chunk.payload) for chunk in controls] == [
+        (0, {"type": TURN_STARTED}),
+        (0, {"type": TURN_DONE, REPLY_TRUNCATED: True}),
+        (1, {"type": TURN_STARTED}),
     ]
-    assert chunks[3].payload["is_speech_cut"] is True
-    assert chunks[4].payload["pcm"] == fresh_chunks[0].payload["pcm"]
-    assert [chunk.payload["delegates"] for chunk in chunks[:4]] == [[]] * 4
-    assert chunks[4].payload["delegates"] == ["weather in Nanjing"]
+    assert chunks.index(controls[1]) == chunks.index(voice[3]) + 1
+    assert voice[4].payload["pcm"] == voice_of(fresh_chunks)[0].payload["pcm"]
+    (tool,) = [chunk for chunk in chunks if chunk.format == TOOL_CALL]
+    assert tool.turn == 1 and chunks.index(tool) > chunks.index(voice[4])
+    assert [call["arguments"] for call in tool.payload["calls"]] == [
+        {"task": "weather in Nanjing"}
+    ]
