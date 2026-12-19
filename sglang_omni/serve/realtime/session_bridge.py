@@ -477,9 +477,8 @@ class SessionBridge(InteractionAdapter):
                         and self.ports.answers_units
                         and self.response.response_id is not None
                     ):
-                        for event in self.response.finish(
-                            "completed", "input_audio_ended"
-                        ):
+                        # note (ratish): A native reply ends with its input; the client's end of input is what the reason "stop" names in benchmarks/duplex/oracle.py.
+                        for event in self.response.finish("completed", "stop"):
                             await self.output_sink(event, unit)
                     else:
                         pass

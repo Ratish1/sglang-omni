@@ -174,10 +174,7 @@ async def test_cancelling_an_in_flight_frame_only_ends_the_current_reply() -> No
                     pass
             assert completed is not None
             assert completed.response_id == second_response.response_id
-            assert (completed.status, completed.reason) == (
-                "completed",
-                "input_audio_ended",
-            )
+            assert (completed.status, completed.reason) == ("completed", "stop")
             assert len(coordinator.opened) == 1
             assert [chunk.seq for chunk in coordinator.appended] == [0, 1, 2, 3]
     finally:

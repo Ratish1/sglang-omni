@@ -221,9 +221,7 @@ async def test_a_native_reply_is_one_response_that_ends_with_the_input():
         (TextFinished("resp_0", "item_0", "hi"), last),
         (AudioFinished("resp_0", "item_0"), last),
         (
-            ResponseFinished(
-                "resp_0", "item_0", "hi", True, "completed", "input_audio_ended"
-            ),
+            ResponseFinished("resp_0", "item_0", "hi", True, "completed", "stop"),
             last,
         ),
         (UnitRead(), None),
