@@ -8,6 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
+import numpy as np
 import torch
 from haru.audio import decode_audio, prepare_reference
 from haru.models.loaders import load_tokenizer
@@ -33,7 +34,14 @@ from sglang_omni.models.haru.config import HaruSampling
 from sglang_omni.models.haru.sglang_model import HaruSGLangModel
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import VOICE_UNIT
+from sglang_omni.proto.streams import (
+    CONTROL,
+    SESSION_CONTROL,
+    TURN_DONE,
+    TURN_END_REASON,
+    TURN_STARTED,
+    VOICE_UNIT,
+)
 from sglang_omni.scheduling.sglang_backend.ar_session import ARSessionAdapter
 from sglang_omni.scheduling.sglang_backend.request_data import SGLangARRequestData
 from sglang_omni.scheduling.types import SchedulerOutput, SchedulerRequest
@@ -53,6 +61,12 @@ class CodecStream(Protocol):
         pass
 
 
+# note (Haoling Pu): Haru's text runs ahead of its speech, so a reply ends on 2 s of quiet output audio, not on PAD tokens.
+TURN_END_QUIET_FRAMES = 15
+# note (Haoling Pu): Measured on Haru-4B: listening frames have RMS p99 13-24 and speech frames a median of 1,300 or more; every threshold from 75 to 400 ends the same replies.
+QUIET_FRAME_RMS = 100
+
+
 @dataclass(kw_only=True)
 class HaruSessionState:
     sampling: HaruSampling
@@ -65,6 +79,11 @@ class HaruSessionState:
     frame_index: int = 0
     previous_token: torch.Tensor | None = None
     previous_latent: torch.Tensor | None = None
+    # The stream never stops, so a reply is a turn that opens with a frame and ends at a pause.
+    turn: int = 0
+    is_turn_open: bool = False
+    has_spoken: bool = False
+    quiet_frames: int = 0
 
 
 @dataclass(kw_only=True)
@@ -73,7 +92,7 @@ class HaruRequestData(SGLangARRequestData):
     input_embeddings: torch.Tensor | None
     user_latent: torch.Tensor | None
     retained_positions: int
-    frame: TimedChunk | None = None
+    frames: tuple[TimedChunk, ...] = ()
 
 
 class HaruModelRunner(ModelRunner):
@@ -260,17 +279,67 @@ class HaruModelRunner(ModelRunner):
                 state.dry_state.update(token_id)
             else:
                 pass
-            request.data.frame = TimedChunk(
-                modality="audio",
-                t_start_ms=state.frame_index * frame_duration_ms,
-                duration_ms=frame_duration_ms,
-                seq=state.frame_index,
-                payload={
-                    "text": state.detokenizer.push(token_id),
-                    "pcm": pcm.tobytes(),
-                },
-                format=VOICE_UNIT,
+            text = state.detokenizer.push(token_id)
+            t_start_ms = state.frame_index * frame_duration_ms
+            frames: list[TimedChunk] = []
+            if not state.is_turn_open:
+                state.turn += 1
+                state.is_turn_open = True
+                frames.append(
+                    TimedChunk(
+                        CONTROL,
+                        t_start_ms,
+                        0,
+                        state.frame_index,
+                        {"type": TURN_STARTED},
+                        format=SESSION_CONTROL,
+                        turn=state.turn,
+                    )
+                )
+            else:
+                pass
+            frames.append(
+                TimedChunk(
+                    modality="audio",
+                    t_start_ms=t_start_ms,
+                    duration_ms=frame_duration_ms,
+                    seq=state.frame_index,
+                    payload={"text": text, "pcm": pcm.tobytes()},
+                    format=VOICE_UNIT,
+                    turn=state.turn,
+                )
             )
+            if text:
+                state.has_spoken = True
+                state.quiet_frames = 0
+            elif (
+                float(np.sqrt(np.mean(np.square(pcm.astype(np.float32)))))
+                >= QUIET_FRAME_RMS
+            ):
+                state.quiet_frames = 0
+            elif state.has_spoken:
+                state.quiet_frames += 1
+            else:
+                pass
+            if state.quiet_frames == TURN_END_QUIET_FRAMES:
+                # note (Haoling Pu): The audio stream goes on in the next reply, so the pause reason tells a client to keep playing what it has buffered.
+                frames.append(
+                    TimedChunk(
+                        CONTROL,
+                        t_start_ms + frame_duration_ms,
+                        0,
+                        state.frame_index,
+                        {"type": TURN_DONE, TURN_END_REASON: "pause"},
+                        format=SESSION_CONTROL,
+                        turn=state.turn,
+                    )
+                )
+                state.is_turn_open = False
+                state.has_spoken = False
+                state.quiet_frames = 0
+            else:
+                pass
+            request.data.frames = tuple(frames)
             state.frame_index += 1
         result.next_token_ids = torch.cat(tokens)
 
@@ -471,5 +540,5 @@ class HaruSessionAdapter(ARSessionAdapter):
         self, session_identity: SessionIdentity, request_data: SGLangARRequestData
     ) -> Iterable[TimedChunk]:
         assert isinstance(request_data, HaruRequestData)
-        assert request_data.frame is not None
-        return (request_data.frame,)
+        assert request_data.frames
+        return request_data.frames

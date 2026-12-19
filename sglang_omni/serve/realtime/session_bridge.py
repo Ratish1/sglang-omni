@@ -51,6 +51,7 @@ from sglang_omni.proto.streams import (
     TRUNCATE,
     TURN_DONE,
     TURN_EMPTY,
+    TURN_END_REASON,
     TURN_INTERRUPTED,
     TURN_QUEUED,
     TURN_STARTED,
@@ -706,9 +707,15 @@ class SessionBridge(InteractionAdapter):
         if output.payload.get(SPEECH_ERROR) is not None:
             return self.finish_response("failed", "speech_error", output)
         elif output.payload.get(REPLY_TRUNCATED) is True:
-            return self.finish_response("incomplete", "max_output_tokens", output)
+            return self.finish_response(
+                "incomplete",
+                output.payload.get(TURN_END_REASON, "max_output_tokens"),
+                output,
+            )
         else:
-            return self.finish_response("completed", "stop", output)
+            return self.finish_response(
+                "completed", output.payload.get(TURN_END_REASON, "stop"), output
+            )
 
     def on_turn_empty(self, output: OutputChunk) -> list[OutputEvent]:
         events = self.start_response(output.turn)

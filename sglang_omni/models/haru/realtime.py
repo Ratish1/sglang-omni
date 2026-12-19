@@ -10,8 +10,6 @@ import wave
 from collections.abc import AsyncIterator
 from functools import partial
 
-import numpy as np
-
 from sglang_omni.client.client import Client
 from sglang_omni.models.haru.config import (
     INPUT_FRAME_SAMPLES,
@@ -21,18 +19,13 @@ from sglang_omni.models.haru.config import (
     HaruSampling,
 )
 from sglang_omni.proto.request import OmniRequest
-from sglang_omni.proto.session import OutputChunk, SessionLimits
+from sglang_omni.proto.session import SessionLimits
 from sglang_omni.proto.streams import PCM16, AudioPort, SessionPorts
 from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
-from sglang_omni.serve.realtime.output import (
-    OutputEvent,
-    ResponseStatus,
-    TurnFailure,
-    UnitRead,
-)
+from sglang_omni.serve.realtime.output import OutputEvent, TurnFailure, UnitRead
 from sglang_omni.serve.realtime.schema import AudioReference, SessionConfiguration
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import (
@@ -46,10 +39,6 @@ from sglang_omni.serve.realtime.types import (
 
 # Note (Junnan Li): The widest seed HaruSampling accepts.
 SEED_BITS = 63
-# note (Haoling Pu): Haru's text runs ahead of its speech, so a response ends on 2 s of quiet output audio, not on PAD tokens.
-TURN_END_QUIET_FRAMES = 15
-# note (Haoling Pu): Measured on Haru-4B: listening frames have RMS p99 13-24 and speech frames a median of 1,300 or more; every threshold from 75 to 400 ends the same responses.
-QUIET_FRAME_RMS = 100
 
 
 def build_session_request(
@@ -107,8 +96,6 @@ class HaruRealtimeAdapter(SessionBridge):
         self.publish_first_frame = pipeline_config.sampling.speak_first
         self.initial_events: list[OutputEvent] = []
         self.response_lock = asyncio.Lock()
-        self.has_spoken = False
-        self.quiet_frames = 0
         super().__init__(
             client,
             PORTS,
@@ -154,52 +141,17 @@ class HaruRealtimeAdapter(SessionBridge):
             self.initial_events.clear()
             return await super().process(unit)
 
-    def on_voice_unit(self, output: OutputChunk) -> list[OutputEvent]:
-        events = super().on_voice_unit(output)
-        pcm = output.payload["pcm"]
-        if not events:
-            return events
-        elif output.payload["text"]:
-            self.has_spoken = True
-            self.quiet_frames = 0
-        elif (
-            pcm
-            and float(
-                np.sqrt(
-                    np.mean(
-                        np.square(np.frombuffer(pcm, dtype="<i2").astype(np.float32))
-                    )
-                )
-            )
-            >= QUIET_FRAME_RMS
-        ):
-            self.quiet_frames = 0
-        elif self.has_spoken:
-            self.quiet_frames += 1
-        else:
-            pass
-        if self.quiet_frames == TURN_END_QUIET_FRAMES:
-            # note (Haoling Pu): The audio stream goes on in the next response, so the pause reason tells a client to keep playing what it has buffered.
-            events.extend(self.finish_reply("completed", "pause"))
-        else:
-            pass
-        return events
-
-    def finish_reply(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
-        self.has_spoken = False
-        self.quiet_frames = 0
-        if self.response.response_id is None:
-            return []
-        else:
-            return self.response.finish(status, reason)
-
     async def cancel(self) -> None:
         assert self.output_sink is not None
         async with self.response_lock:
             if self.initial_events:
                 return
             else:
-                for event in self.finish_reply("cancelled", "cancelled"):
+                for event in (
+                    []
+                    if self.response.response_id is None
+                    else self.response.finish("cancelled", "cancelled")
+                ):
                     await self.output_sink(event)
 
 
