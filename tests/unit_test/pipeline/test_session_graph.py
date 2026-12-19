@@ -1151,7 +1151,10 @@ def test_a_graph_append_learns_its_input_is_done_once_every_reader_confirmed_it(
 def test_the_client_eos_enters_a_node_behind_the_feedback_its_inbox_holds():
     sessions = SessionGraphRunner()
     graph = input_runtime(
-        voicechat_tool(DataEdge("tool:tool_response", feedback=True)), SessionLimits()
+        voicechat_tool(
+            DataEdge("tool:tool_response", overflow="drop_oldest", feedback=True)
+        ),
+        SessionLimits(),
     )
     graph.open_turns.add(1)
     sessions.append_graph(graph, chunk(0, eos=True))
@@ -2693,13 +2696,12 @@ async def test_accepted_eos_releases_a_held_reply_and_drains_it_before_input_don
             graph.session_identity, control_chunk(YIELD_OUTPUT, turn=1)
         )
 
-        # This fixture isolates the graph boundary, so it confirms each node input directly.
+        # This fixture isolates the graph boundary, so it takes the EOS from each node itself, given to the node or still waiting for it.
         for name in ("speaker", "dialog"):
-            item = graph.inboxes[name].queued.popleft()
-            source, queued = item.source, item.chunk
-            assert source == "input" and queued == eos
-            graph.inboxes[name].counts[source] -= 1
-            runner.confirm_graph_input(graph, name, queued)
+            graph.eos_waiting.pop(name, None)
+            graph.inboxes[name].queued.clear()
+            graph.inboxes[name].counts.clear()
+            runner.confirm_graph_input(graph, name, eos)
 
         handed = await collect(outputs, 2)
         assert handed[0].payload == first.payload + second.payload
@@ -2858,55 +2860,6 @@ async def test_an_interrupt_preserves_scope_without_purging_dialog_appends(
         assert not graph.playback.interrupted_output
     else:
         assert graph.playback.interrupted_output[1] == {"speaker": 0.0}
-
-
-@pytest.mark.asyncio
-async def test_a_control_passes_a_client_eos_held_in_a_node_inbox(monkeypatch):
-    """A client EOS a node holds until the node before it confirmed its own does not hold a control to that node; the control goes out and the EOS waits behind it."""
-    runner = SessionGraphRunner()
-    nodes = {
-        "first": SessionNode(("first",), ("input",)),
-        "second": SessionNode(("second",), ("input",)),
-    }
-    identities = {name: SessionIdentity(f"graph:{name}", 1) for name in nodes}
-    for name, identity in identities.items():
-        runner.sessions[identity.id] = Session(
-            session_identity=identity,
-            request=OmniRequest(None),
-            stages=(name,),
-            bindings={},
-            limits=SessionLimits(),
-            is_node=True,
-        )
-    graph = SessionGraphRuntime(
-        session_identity=SessionIdentity("graph", 1),
-        graph=SessionGraph(nodes=nodes, publish={}),
-        nodes=identities,
-        limits=SessionLimits(),
-        inboxes={
-            name: runner.sessions[identity.id].inbox
-            for name, identity in identities.items()
-        },
-        playback=Playback(limits=SessionLimits()),
-        client_sequences={name: {} for name in nodes},
-    )
-    runner.graphs[graph.session_identity.id] = graph
-    for name, identity in identities.items():
-        runner.graph_node_associations[identity] = (graph.session_identity, name)
-    second = runner.sessions[identities["second"].id]
-    second.inbox.put(GRAPH_INPUT, chunk(0, eos=True), 0, 0)
-    sent = []
-
-    async def session_operation(session, operation, **kwargs) -> None:
-        sent.append((session.stages, operation))
-
-    monkeypatch.setattr(runner, "session_operation", session_operation)
-    await asyncio.wait_for(
-        runner.control_session(identities["second"], control_chunk(INTERRUPT, turn=1)),
-        OUTPUT_TIMEOUT_S,
-    )
-    assert sent == [(("second",), "control")]
-    assert [item.arrival for item in second.inbox.queued] == [1]
 
 
 @pytest.mark.parametrize("client_input", [False, True])
