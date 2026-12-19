@@ -812,36 +812,33 @@ class CoordinatorSessions:
                 try:
                     for chunk, continues, request_id in self.take_input(session, item):
                         session.in_flight_append = "accepted"
-                        try:
-                            operation = "fragment" if continues else "append"
-                            # note (luojiaxuan): the chunk is a fragment the next input continues; it goes only to the route's first owner.
-                            request_id = await self.submit_session_operation(
-                                session,
-                                operation,
-                                owner=session.stages[0] if continues else None,
-                                chunk=chunk,
-                                request_id=request_id,
-                            )
-                            if operation == "append":
-                                session.submitted_appends[request_id] = chunk
-                            else:
-                                pass
-                            session.in_flight_append = "submitted"
-                            inbox.wake.set()
-                            await self.finish_session_operation(
-                                session, operation, request_id
-                            )
-                            self.emit_session_output(
-                                session,
-                                request_id,
-                                chunk.seq,
-                                replace(chunk, payload=None),
-                                kind="input_done",
-                            )
-                        finally:
-                            session.in_flight_append = None
-                            inbox.wake.set()
+                        operation = "fragment" if continues else "append"
+                        # note (luojiaxuan): the chunk is a fragment the next input continues; it goes only to the route's first owner.
+                        request_id = await self.submit_session_operation(
+                            session,
+                            operation,
+                            owner=session.stages[0] if continues else None,
+                            chunk=chunk,
+                            request_id=request_id,
+                        )
+                        if operation == "append":
+                            session.submitted_appends[request_id] = chunk
+                        else:
+                            pass
+                        session.in_flight_append = "submitted"
+                        inbox.wake.set()
+                        await self.finish_session_operation(
+                            session, operation, request_id
+                        )
+                        self.emit_session_output(
+                            session,
+                            request_id,
+                            chunk.seq,
+                            replace(chunk, payload=None),
+                            kind="input_done",
+                        )
                 finally:
+                    session.in_flight_append = None
                     # note (ratish): An edge's count holds the item until its appends finish, as the node session's queue counted the append in flight.
                     inbox.counts[item.source] -= 1
                     inbox.held_bytes -= item.encoded_bytes
