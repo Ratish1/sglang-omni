@@ -3,6 +3,7 @@
 
 import asyncio
 import base64
+import threading
 from dataclasses import replace
 from typing import Literal
 from unittest.mock import AsyncMock, Mock
@@ -21,7 +22,11 @@ from sglang_omni.models.minicpm_o.native_config import (
     MiniCPMODuplexSampling,
     MiniCPMODuplexSpeech,
 )
-from sglang_omni.models.minicpm_o.native_stages import PerceptionHooks, SpeechHooks
+from sglang_omni.models.minicpm_o.native_stages import (
+    PerceptionHooks,
+    SpeechHooks,
+    SpeechState,
+)
 from sglang_omni.models.minicpm_o.session_adapters import (
     DELEGATE_FUNCTION_NAME,
     MAX_CALL_OUTPUT_CHARS,
@@ -34,8 +39,15 @@ from sglang_omni.proto.session import (
     SessionLimits,
     TimedChunk,
 )
-from sglang_omni.proto.streams import CONTROL, INTERRUPT, SESSION_CONTROL, TRUNCATE
+from sglang_omni.proto.streams import (
+    AUDIO,
+    CONTROL,
+    INTERRUPT,
+    SESSION_CONTROL,
+    TRUNCATE,
+)
 from sglang_omni.proto.tools import ToolResponse, tool_response_chunk
+from sglang_omni.scheduling.session import SessionAppend, SessionContext
 from sglang_omni.serve.realtime.negotiation import SessionNegotiation
 from sglang_omni.serve.realtime.output import (
     AudioDelta,
@@ -61,10 +73,10 @@ REFERENCE = {"media_type": "audio/wav", "data": wav_reference()}
 SESSION_CONFIG: SessionConfiguration = {
     "audio": {"input": {"format": {"type": "audio/pcm", "rate": SAMPLE_RATE}}}
 }
-FIRST_RESPONSE = "session-response-0"
-FIRST_ITEM = "session-response-0-message"
-SECOND_RESPONSE = "session-response-1"
-SECOND_ITEM = "session-response-1-message"
+FIRST_RESPONSE = "resp_0"
+FIRST_ITEM = "item_0"
+SECOND_RESPONSE = "resp_1"
+SECOND_ITEM = "item_1"
 # Each spoken unit's audio lasts 10 ms and the tail unit's 5 ms, so the reply's units end at 10, 20 and 25 ms.
 UNIT_AUDIO_MS = 10
 UNIT_AUDIO_SAMPLES = OUTPUT_SAMPLE_RATE * UNIT_AUDIO_MS // 1000
@@ -128,7 +140,62 @@ def voice(
     )
 
 
-class VoiceCoordinator(FakeSessionClient):
+class StageCoordinator(FakeSessionClient):
+    """A fake session whose voice reaches the adapter as the speech stage emits it."""
+
+    def __init__(self, *, auto_done: bool = True) -> None:
+        super().__init__(auto_done=auto_done)
+        self.speech = object.__new__(SpeechHooks)
+        self.speech.states = {self.identity: SpeechState(session_id="session")}
+
+    def voice(
+        self,
+        input_seq: int,
+        turn: int | None,
+        payload: dict[str, object],
+        *,
+        eos: bool = False,
+    ) -> None:
+        state = self.speech.states[self.identity]
+        state.turn = state.turn if turn is None else turn
+
+        def put(chunk: TimedChunk) -> None:
+            self.outputs.put_nowait(
+                OutputChunk(
+                    self.identity,
+                    0,
+                    input_seq,
+                    chunk.modality,
+                    chunk.t_start_ms,
+                    chunk.duration_ms,
+                    chunk.payload,
+                    chunk.format,
+                    eos=chunk.eos,
+                    turn=chunk.turn,
+                )
+            )
+
+        self.speech.emit_voice(
+            SessionAppend(
+                chunk=TimedChunk(AUDIO, 0, 0, input_seq, b"", eos=eos),
+                payload=None,
+                context=SessionContext(
+                    session_identity=self.identity,
+                    cancelled=threading.Event(),
+                    emit=put,
+                ),
+            ),
+            payload["pcm"],
+            text=payload["text"],
+            delegates=payload["delegates"],
+            end_of_turn=payload["end_of_turn"],
+            is_speech_cut=payload["is_speech_cut"],
+            eos=eos,
+            is_partial_unit=payload.get("is_partial_unit", False),
+        )
+
+
+class VoiceCoordinator(StageCoordinator):
     """Records the appends; the test emits each unit's voice chunk and its input_done itself."""
 
     def __init__(self) -> None:
@@ -150,13 +217,8 @@ class VoiceCoordinator(FakeSessionClient):
         self.append_started.set()
         return appended_unit_index
 
-    def voice(
-        self, input_seq: int, turn: int | None, payload: dict[str, object]
-    ) -> None:
-        self.emit("voice", None, payload, input_seq=input_seq, turn=turn)
 
-
-class TailCoordinator(FakeSessionClient):
+class TailCoordinator(StageCoordinator):
     """Answers every append, with a model turn ending at the chosen unit."""
 
     def __init__(self, end_on_unit: int | None) -> None:
@@ -177,19 +239,7 @@ class TailCoordinator(FakeSessionClient):
     def answer(self, chunk: TimedChunk) -> None:
         end_of_turn = chunk.seq == self.end_on_unit or chunk.eos
         payload = voice(b"" if chunk.eos else HEARD_PCM, end_of_turn=end_of_turn)
-        self.outputs.put_nowait(
-            OutputChunk(
-                self.identity,
-                0,
-                chunk.seq,
-                "voice",
-                0,
-                0,
-                payload,
-                eos=chunk.eos,
-                turn=1,
-            )
-        )
+        self.voice(chunk.seq, 1, payload, eos=chunk.eos)
 
 
 class DelayedReplyCoordinator(TailCoordinator):
@@ -222,19 +272,7 @@ class DelayedReplyCoordinator(TailCoordinator):
         else:
             payload = voice(b"")
             turn = None
-        self.outputs.put_nowait(
-            OutputChunk(
-                self.identity,
-                0,
-                chunk.seq,
-                "voice",
-                0,
-                0,
-                payload,
-                eos=chunk.eos,
-                turn=turn,
-            )
-        )
+        self.voice(chunk.seq, turn, payload, eos=chunk.eos)
 
 
 async def open_adapter(
