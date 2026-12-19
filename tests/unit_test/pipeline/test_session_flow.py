@@ -443,3 +443,34 @@ async def test_a_control_follows_the_appends_accepted_before_it(linear_pair) -> 
             "configure",
             2,
         ]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_an_append_learns_its_input_is_done_without_a_reader_of_the_output(
+    linear_pair,
+) -> None:
+    coordinator, _, _ = linear_pair
+    identity = await coordinator.open_session(
+        OmniRequest(None), stages=["source", "sink"]
+    )
+    done = asyncio.get_running_loop().create_future()
+    await coordinator.append_session(identity, chunk(0), done=done)
+    await asyncio.wait_for(done, STAGE_REPLY_TIMEOUT_S)
+    session = coordinator.sessions[identity.id]
+    assert [output.kind for output, _ in session.outputs] == ["data", "input_done"]
+    assert not session.input_waiters
+    await coordinator.close_session(identity)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_a_session_closed_with_an_input_in_flight_cancels_the_wait_of_its_append(
+    linear_pair,
+) -> None:
+    coordinator, _, _ = linear_pair
+    identity = await coordinator.open_session(
+        OmniRequest(None, {"delay": 0.2}), stages=["source", "sink"]
+    )
+    done = asyncio.get_running_loop().create_future()
+    await coordinator.append_session(identity, chunk(0), done=done)
+    await coordinator.close_session(identity)
+    assert done.cancelled()

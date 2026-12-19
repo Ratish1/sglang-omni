@@ -1085,6 +1085,22 @@ def test_a_graph_append_keeps_the_input_contract():
     assert graph.next_input == 2
 
 
+def test_a_graph_append_learns_its_input_is_done_once_every_reader_confirmed_it():
+    sessions = SessionGraphRunner()
+    graph = input_runtime(
+        {name: SessionNode((name,), ("input",)) for name in NODES}, SessionLimits()
+    )
+    loop = asyncio.new_event_loop()
+    done = loop.create_future()
+    sessions.append_graph(graph, chunk(0), done=done)
+    sessions.confirm_graph_input(graph, NODES[0], chunk(0))
+    assert not done.done()
+    sessions.confirm_graph_input(graph, NODES[1], chunk(0))
+    assert done.done() and not graph.input_waiters
+    assert graph.playback.unpaced[-1][0].kind == "input_done"
+    loop.close()
+
+
 def test_a_drop_oldest_append_that_cannot_confirm_the_dropped_input_changes_nothing():
     sessions = SessionGraphRunner()
     edge = DataEdge("input", capacity=1, overflow="drop_oldest")
