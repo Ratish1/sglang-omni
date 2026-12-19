@@ -70,6 +70,7 @@ from sglang_omni.serve.realtime.output import (
     SpeechStarted,
     SpeechStopped,
     TurnFailure,
+    UnitRead,
 )
 from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.task_cleanup import cancel_local_tasks
@@ -244,6 +245,8 @@ class SessionBridge(InteractionAdapter):
         self.next_input_sequence = 0
         self.input_end_ms = 0.0
         self.input_done: asyncio.Future[None] | None = None
+        # note (ratish): The seqs of the units' audio whose input_done the reader has not reached; an image or a control has a seq of its own.
+        self.unit_sequences: set[int] = set()
         self.reader_error: Exception | None = None
         self.is_closing = False
         self.user_count = 0
@@ -321,6 +324,7 @@ class SessionBridge(InteractionAdapter):
                             format=IMAGE_FRAME,
                         )
                     )
+                self.unit_sequences.add(self.next_input_sequence)
                 await self.append_chunk(
                     TimedChunk(
                         AUDIO,
@@ -402,11 +406,14 @@ class SessionBridge(InteractionAdapter):
         assert self.session_identity is not None and self.output_sink is not None
         try:
             async for output in self.client.session_outputs(self.session_identity):
-                if output.kind == "input_done":
-                    pass
-                else:
+                if output.kind != "input_done":
                     for event in self.project(output):
                         await self.output_sink(event)
+                elif output.input_seq in self.unit_sequences:
+                    self.unit_sequences.remove(output.input_seq)
+                    await self.output_sink(UnitRead())
+                else:
+                    pass
             if not self.is_closing:
                 raise RuntimeError("session output stream closed")
             else:

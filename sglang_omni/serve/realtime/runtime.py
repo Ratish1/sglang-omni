@@ -8,6 +8,7 @@ import logging
 import math
 import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator
 from contextvars import ContextVar
 from dataclasses import replace
@@ -43,7 +44,12 @@ from sglang_omni.serve.realtime.control import (
     Updated,
 )
 from sglang_omni.serve.realtime.negotiation import SessionNegotiation
-from sglang_omni.serve.realtime.output import OutputEvent, ResponseStatus, TurnFailure
+from sglang_omni.serve.realtime.output import (
+    OutputEvent,
+    ResponseStatus,
+    TurnFailure,
+    UnitRead,
+)
 from sglang_omni.serve.realtime.output_buffer import OutputBuffer
 from sglang_omni.serve.realtime.schema import (
     DEFAULT_MAX_TAIL_UNITS,
@@ -112,6 +118,9 @@ class SessionRuntime:
         self.open_unit_padding_samples = 0
         self.open_unit_start_sample = 0
         self.cleared_unit_receipt: Unit | None = None
+        # note (ratish): For an adapter that reads at the pace of the send: the receipts of the units the adapter has processed and its reader has not reached, and the units its reader reached first.
+        self.unread_unit_receipts: deque[list[Envelope]] = deque()
+        self.read_unit_count = 0
         self.is_input_ended = False
         self.end_event_id: str | None = None
         self.command_lock = asyncio.Lock()
@@ -205,6 +214,12 @@ class SessionRuntime:
             return
         elif isinstance(event, TurnFailure):
             self.fail(event.message, event.code)
+        elif isinstance(event, UnitRead):
+            if self.unread_unit_receipts:
+                for receipt in self.unread_unit_receipts.popleft():
+                    self.output_buffer.enqueue(receipt)
+            else:
+                self.read_unit_count += 1
         else:
             producing_unit = unit or self.processing_unit.get()
             modalities = (
@@ -784,37 +799,56 @@ class SessionRuntime:
                     pass
                 self.consumed_samples += consumed_samples
                 self.discarded_samples += discarded_samples
-                if self.close_task is not None:
-                    pass
-                elif receipt is not None:
-                    self.output_buffer.enqueue(
-                        Envelope(event=UnitCompleted(receipt.unit_id), unit=receipt)
-                    )
-                elif self.cleared_unit_receipt is not None:
-                    self.output_buffer.enqueue(
+                unit_receipt = receipt or self.cleared_unit_receipt
+                receipts = (
+                    []
+                    if unit_receipt is None
+                    else [
                         Envelope(
-                            event=UnitCompleted(self.cleared_unit_receipt.unit_id),
-                            unit=self.cleared_unit_receipt,
+                            event=UnitCompleted(unit_receipt.unit_id),
+                            unit=unit_receipt,
+                        )
+                    ]
+                )
+                self.cleared_unit_receipt = None
+                if is_input_terminal:
+                    assert self.end_event_id is not None
+                    receipts.append(
+                        Envelope(
+                            event=Drained(
+                                self.capabilities.input_duration_ms(
+                                    self.accepted_samples
+                                ),
+                                self.capabilities.input_duration_ms(
+                                    self.consumed_samples
+                                ),
+                                self.capabilities.input_duration_ms(
+                                    self.discarded_samples
+                                ),
+                                self.capabilities.input_duration_ms(
+                                    self.padding_samples
+                                ),
+                                self.end_event_id,
+                            ),
+                            is_control=True,
                         )
                     )
                 else:
                     pass
-                self.cleared_unit_receipt = None
+                if self.close_task is not None:
+                    pass
+                elif not self.adapter.reads_at_send_pace or self.read_unit_count:
+                    self.read_unit_count = max(0, self.read_unit_count - 1)
+                    for unit_receipt_envelope in receipts:
+                        self.output_buffer.enqueue(unit_receipt_envelope)
+                else:
+                    # note (ratish): The unit's receipt follows the output its reader has not reached yet.
+                    self.unread_unit_receipts.append(receipts)
                 if not is_input_terminal:
                     self.input_ready.set()
                 elif self.close_task is not None:
                     return
                 else:
-                    assert self.end_event_id is not None
-                    self.notify(
-                        Drained(
-                            self.capabilities.input_duration_ms(self.accepted_samples),
-                            self.capabilities.input_duration_ms(self.consumed_samples),
-                            self.capabilities.input_duration_ms(self.discarded_samples),
-                            self.capabilities.input_duration_ms(self.padding_samples),
-                            self.end_event_id,
-                        )
-                    )
                     if is_natural_finish:
                         self.is_unit_in_flight = True
                         try:

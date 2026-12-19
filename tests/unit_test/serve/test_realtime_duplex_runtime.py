@@ -385,6 +385,42 @@ async def test_playback_notices_reach_the_wire_in_the_session_s_order() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_unit_s_receipt_follows_the_output_the_connection_has_not_sent() -> (
+    None
+):
+    client = FakeSessionClient(auto_done=False)
+    bridge = SessionBridge(client, PORTS)
+    runtime = SessionRuntime(
+        MODEL_NAME, capabilities_of(PORTS), lambda: bridge, RuntimeLimits()
+    )
+    async with running_runtime(runtime):
+        await runtime.update({"output_modalities": ["audio"]}, "open")
+        async with sending_session(runtime, {"response.output_audio.delta"}) as (
+            transport,
+            _sender,
+        ):
+            await runtime.append(bytes(6400), 0, None, "append")
+            await transport.wait_for_event("sglang.input_audio.accepted")
+            client.control(TURN_STARTED, turn=1)
+            client.emit(AUDIO, PCM_F32, struct.pack("<f", 0.25), turn=1)
+            client.done(0)
+            await asyncio.wait_for(
+                transport.send_started.get(), TEST_WAIT_TIMEOUT_SECONDS
+            )
+            await asyncio.sleep(0.01)
+            assert not runtime.is_unit_in_flight
+            assert "sglang.unit.done" not in [
+                event["type"] for event in transport.sent_events
+            ]
+            transport.send_releases.put_nowait(None)
+            await transport.wait_for_event("sglang.unit.done")
+            sent = [event["type"] for event in transport.sent_events]
+            assert sent.index("response.output_audio.delta") < sent.index(
+                "sglang.unit.done"
+            )
+
+
+@pytest.mark.asyncio
 async def test_a_bridge_reads_its_next_output_only_after_the_connection_sent_the_last() -> (
     None
 ):

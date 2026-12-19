@@ -139,6 +139,11 @@ class PluginChunk:
 
 
 @dataclass(frozen=True)
+class UnitRead:
+    """The Session's output reached the input_done of a unit: everything the unit produced before it has been given to the connection."""
+
+
+@dataclass(frozen=True)
 class InputTranscription:
     """Transcript of the user's utterance item; is_final closes the item."""
 
@@ -164,6 +169,7 @@ OutputEvent = (
     | SpeechStopped
     | PluginChunk
     | InputTranscription
+    | UnitRead
 )
 
 
