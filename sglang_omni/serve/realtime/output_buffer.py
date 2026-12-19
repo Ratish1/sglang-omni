@@ -129,6 +129,8 @@ class OutputBuffer:
         else:
             envelope, size_bytes = self.queued_envelopes.popleft()
             self.queued_bytes -= size_bytes
+            # note (ratish): A consumer that only drains, such as a warmup, sends nothing; a connection marks the envelope as being sent before it yields.
+            self.output_sent.set()
             return envelope
 
     def clear(self) -> None:
