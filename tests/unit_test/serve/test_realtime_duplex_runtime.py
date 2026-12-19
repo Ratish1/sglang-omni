@@ -1587,6 +1587,21 @@ async def test_asynchronous_output_restarts_idle_timeout(fake_clock: FakeClock) 
 
 
 @pytest.mark.asyncio
+async def test_output_no_client_reads_restarts_idle_timeout(
+    fake_clock: FakeClock,
+) -> None:
+    """A reply made while the client is not reading keeps the session open until output stops; turns red if only output the sender took counts as activity."""
+    adapter = GatedAdapter([])
+    async with open_runtime(adapter, ACTIVITY_LIMITS) as runtime:
+        await fake_clock.advance(ACTIVITY_TIMEOUT_SECONDS * 0.75)
+        await adapter.output_sink(TextDelta("response_0", "item_0", "reply"))
+        await fake_clock.advance(ACTIVITY_TIMEOUT_SECONDS * 0.75)
+        assert runtime.state == "OPEN"
+        await fake_clock.advance(ACTIVITY_TIMEOUT_SECONDS * 0.5)
+        await assert_idle_closed(runtime)
+
+
+@pytest.mark.asyncio
 async def test_queued_audio_delivery_restarts_idle_timeout(
     fake_clock: FakeClock,
 ) -> None:

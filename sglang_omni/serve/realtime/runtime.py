@@ -77,6 +77,19 @@ MAX_FAILURE_MESSAGE_CHARS = 512
 MEDIA_TIME_TOLERANCE_MS = 1e-7
 
 
+class SessionWake(asyncio.Event):
+    """The wake an adapter's Session sets when it has output for the client. It wakes the connection's sender and restarts the idle timeout: output made for a client that is not reading is activity all the same. What waits inside the Session clears this wake, never the sender's."""
+
+    def __init__(self, runtime: SessionRuntime) -> None:
+        super().__init__()
+        self.runtime = runtime
+
+    def set(self) -> None:
+        super().set()
+        self.runtime.mark_activity()
+        self.runtime.output_buffer.output_ready.set()
+
+
 class SessionRuntime:
     def __init__(
         self,
@@ -129,6 +142,7 @@ class SessionRuntime:
         self.is_admitting: bool = False
         self.is_unit_in_flight: bool = False
         self.output_buffer = OutputBuffer(limits)
+        self.session_wake = SessionWake(self)
         self.pump_task: asyncio.Task[None] | None = None
         self.watchdog_task: asyncio.Task[None] | None = None
         self.close_task: asyncio.Task[None] | None = None
@@ -196,7 +210,7 @@ class SessionRuntime:
             return False
 
     async def outputs(self) -> AsyncIterator[Envelope]:
-        """What the connection sends, in order: what is queued (replies, receipts, closing events), then the adapter's next output, taken only once the queue is sent, so the adapter's Session holds what waits for the client. One wake covers both: the queue sets it and so does the adapter's Session."""
+        """What the connection sends, in order: what is queued (replies, receipts, closing events), then the adapter's next output, taken only once the queue is sent, so the adapter's Session holds what waits for the client. One wake covers both: the queue sets it and so does the adapter's Session, through session_wake."""
         while True:
             while (envelope := self.output_buffer.dequeue()) is not None:
                 yield envelope
@@ -334,9 +348,7 @@ class SessionRuntime:
         """Open the adapter and clean up if admission fails."""
         try:
             await asyncio.wait_for(
-                adapter.open(
-                    self.session_id, candidate, self.output_buffer.output_ready
-                ),
+                adapter.open(self.session_id, candidate, self.session_wake),
                 self.limits.cleanup_timeout_s,
             )
             return True
