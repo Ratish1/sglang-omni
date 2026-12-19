@@ -27,7 +27,7 @@ from sglang_omni.proto.session import (
     SessionOperation,
     TimedChunk,
 )
-from sglang_omni.proto.streams import TURN_DONE, TURN_STARTED
+from sglang_omni.proto.streams import TURN_DONE, TURN_END_REASON, TURN_STARTED
 from sglang_omni.scheduling.message import IncomingMessage
 from tests.unit_test.nemotron3_5_asr.test_streaming import FakeRunner
 
@@ -202,7 +202,10 @@ def test_short_inputs_long_append_and_empty_eos(
         turn_done = scheduler.outbox.get(timeout=5)
         final = scheduler.outbox.get(timeout=5)
         assert final_chunk.data["eos"]
-        assert turn_done.data["payload"] == {"type": TURN_DONE}
+        assert turn_done.data["payload"] == {
+            "type": TURN_DONE,
+            TURN_END_REASON: "audio_end",
+        }
         assert final.data.data["duration_s"] == pytest.approx(23840 / 16000)
         assert final.data.data["text"] == final_chunk.data["payload"]["full_text"]
 

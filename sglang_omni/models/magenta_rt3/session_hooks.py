@@ -39,6 +39,7 @@ from sglang_omni.proto.streams import (
     SESSION_CONTROL,
     SESSION_REPLY_TURN,
     TURN_DONE,
+    TURN_END_REASON,
     TURN_STARTED,
 )
 from sglang_omni.scheduling.session import (
@@ -357,7 +358,7 @@ class MagentaRT3Hooks(BatchedSessionHooks):
                         start_ms + duration_ms,
                         0,
                         append.chunk.seq,
-                        {"type": TURN_DONE},
+                        {"type": TURN_DONE, TURN_END_REASON: "input_audio_ended"},
                         format=SESSION_CONTROL,
                         turn=SESSION_REPLY_TURN,
                     )

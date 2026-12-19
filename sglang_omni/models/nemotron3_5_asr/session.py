@@ -17,6 +17,7 @@ from sglang_omni.proto.streams import (
     SESSION_REPLY_TURN,
     TEXT,
     TURN_DONE,
+    TURN_END_REASON,
     TURN_STARTED,
 )
 from sglang_omni.scheduling.session import (
@@ -82,7 +83,7 @@ class NemotronSessionHooks(SessionHooks):
                             chunk.t_start_ms + chunk.duration_ms,
                             0,
                             chunk.seq,
-                            {"type": TURN_DONE},
+                            {"type": TURN_DONE, TURN_END_REASON: "audio_end"},
                             format=SESSION_CONTROL,
                             turn=SESSION_REPLY_TURN,
                         )
