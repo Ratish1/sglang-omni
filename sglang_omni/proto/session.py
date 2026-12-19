@@ -292,14 +292,14 @@ class SessionNode:
 
 @dataclass(frozen=True)
 class SessionGraph:
-    """Nodes routed by chunk format; publish names the formats of each node that reach the client.
+    """Nodes routed by chunk format; publish names the formats of each node that reach the client, None for every format.
 
     order is the nodes upstream first; a cycle of data edges is declared
     by a feedback edge (see DataEdge).
     """
 
     nodes: dict[str, SessionNode]
-    publish: dict[str, tuple[str, ...]]
+    publish: dict[str, tuple[str, ...] | None]
     # note (Junnan Li): Reply components may emit untimed chunks; the coordinator gives their published outputs one shared media clock.
     shared_timeline: bool = False
     # Note (Junnan Li): (node, format) of the published plugin streams, which their node stamps on the input timeline; a shared timeline keeps their stamps and moves no clock by them.
@@ -425,7 +425,8 @@ class SessionGraph:
         )
 
     def is_published(self, source: str, format: str | None) -> bool:
-        return format in self.publish.get(source, ())
+        formats = self.publish.get(source, ())
+        return formats is None or format in formats
 
 
 @dataclass(frozen=True)

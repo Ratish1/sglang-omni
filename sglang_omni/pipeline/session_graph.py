@@ -354,7 +354,7 @@ class SessionGraphRunner(CoordinatorSessions):
             raise RuntimeError("session is closing")
         elif stages is not None and len(graph.graph.nodes) > 1:
             raise ValueError("a graph delivers a control along its control edges")
-        elif stages is None and not targets:
+        elif not targets and len(graph.graph.nodes) > 1:
             raise ValueError(
                 f"no node takes the control {control_type(event)!r} from {GRAPH_INPUT!r}"
             )
@@ -383,9 +383,13 @@ class SessionGraphRunner(CoordinatorSessions):
                     await inbox.wake.wait()
         else:
             pass
-        if stages is not None:
-            # note (ratish): A graph of one node is a route, so a control for named stages reaches them on its node.
-            (node,) = graph.nodes.values()
+        if len(graph.graph.nodes) == 1:
+            # note (ratish): A graph of one node is a route, so a client control reaches the stages of its node, all of them or the named ones, and an interrupt drops what the playback still holds of its turn.
+            ((name, node),) = graph.nodes.items()
+            if control_type(event) == INTERRUPT:
+                graph.playback.clear_turn(name, event)
+            else:
+                pass
             await self.control_session(
                 node,
                 event,
@@ -595,7 +599,8 @@ class SessionGraphRunner(CoordinatorSessions):
                 pacers={
                     name: DeliveryPacer(self.max_output_lead_ms, output_wake)
                     for name in graph.order()
-                    if AUDIO_FORMATS & set(graph.publish.get(name, ()))
+                    if graph.publish.get(name, ()) is None
+                    or AUDIO_FORMATS & set(graph.publish.get(name) or ())
                 },
                 limits=(
                     limits
@@ -645,8 +650,11 @@ class SessionGraphRunner(CoordinatorSessions):
                         if name in input_nodes
                         else replace(limits, idle_timeout_s=math.inf)
                     ),
-                    session_id=f"{session_id}:{name}",
-                    is_node=True,
+                    # note (ratish): The node of a route keeps the conversation's id, so its stages see the session the client opened.
+                    session_id=(
+                        session_id if len(graph.nodes) == 1 else f"{session_id}:{name}"
+                    ),
+                    begins_at_entry_stage=len(graph.nodes) == 1,
                 )
         except BaseException:
             for identity in reversed(list(nodes.values())):
@@ -1263,7 +1271,12 @@ class SessionGraphRunner(CoordinatorSessions):
             eos=chunk.eos,
             kind="input_done",
         )
-        graph.playback.put_input_done(name, chunk, output)
+        pacer = graph.playback.pacers.get(name)
+        if len(graph.graph.nodes) == 1 and pacer is not None:
+            # note (ratish): A graph of one node is a route, so a confirmation keeps its place among the node's outputs.
+            graph.playback.offer(name, output, pacer, wire_size(output.to_dict()))
+        else:
+            graph.playback.put_input_done(name, chunk, output)
         finish_input_wait(graph.input_waiters, chunk.seq)
 
     async def graph_outputs(

@@ -16,7 +16,6 @@ import msgpack
 
 from sglang_omni.admission import QueueFullError
 from sglang_omni.pipeline.replicas import assign_replica_bindings
-from sglang_omni.pipeline.session_delivery import DeliveryPacer
 from sglang_omni.pipeline.types import SessionIdleTimeoutError, SessionOutputBudgetError
 from sglang_omni.profiler.duplex_events import (
     emit_session_output_event,
@@ -34,6 +33,7 @@ from sglang_omni.proto.session import (
     SessionGraph,
     SessionIdentity,
     SessionLimits,
+    SessionNode,
     SessionOperation,
     SessionOperationKind,
     TentativeBargeInSources,
@@ -63,8 +63,16 @@ from sglang_omni.sglive.recovery import TentativeBargeInPolicy
 
 logger = logging.getLogger(__name__)
 
-# The name of a route's one pacer in its playback.
+# The name of the one node of a route.
 ROUTE = "route"
+
+
+def route_graph(stages: list[str]) -> SessionGraph:
+    """A route as the graph it is: one node that reads the client's input and publishes everything it emits."""
+    return SessionGraph(
+        nodes={ROUTE: SessionNode(stages=tuple(stages), inputs=(GRAPH_INPUT,))},
+        publish={ROUTE: None},
+    )
 
 
 class SessionStreamHandler(Protocol):
@@ -225,8 +233,6 @@ class Session:
     stages: tuple[str, ...]
     bindings: dict[str, int]
     limits: SessionLimits
-    # A node of a graph merges its sources' clocks and ends; only a client's input keeps one timeline and one EOS per modality.
-    is_node: bool = False
     opened: list[str] = field(default_factory=list)
     inbox: NodeInbox = field(default_factory=NodeInbox)
     # Note (Junnan Li): Waiting controls in arrival order, each with the input seq it arrived at; the pump stops before the first.
@@ -236,15 +242,9 @@ class Session:
     submitted_appends: dict[str, TimedChunk] = field(default_factory=dict)
     outputs: deque[tuple[OutputChunk, int]] = field(default_factory=deque)
     output_bytes: int = 0
-    # note (ratish): What the client of a route takes; a node of a graph publishes through its graph's playback.
-    playback: Playback | None = None
     next_input: int = 0
     next_output: int = 0
-    next_delivered: int = 0
     modality_end_ms: dict[str, float] = field(default_factory=dict)
-    ended_modalities: set[str] = field(default_factory=set)
-    # note (ratish): The future an append gave for its input, by seq, until the input's input_done enters the output.
-    input_waiters: dict[int, asyncio.Future[None]] = field(default_factory=dict)
     output_wake: asyncio.Event = field(default_factory=asyncio.Event)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pump: asyncio.Task[None] | None = None
@@ -384,13 +384,15 @@ class CoordinatorSessions:
         self.session_close_wake = asyncio.Event()
 
     def has_closing_sessions(self) -> bool:
-        """A session or graph is releasing its owners; a refused open at full capacity fails at once otherwise."""
-        return any(
-            graph.close_task is not None for graph in self.graphs.values()
-        ) or any(
-            session.is_closing and not session.is_node
-            for session in self.sessions.values()
-        )
+        """A conversation is releasing its owners; a refused open at full capacity fails at once otherwise."""
+        return any(graph.close_task is not None for graph in self.graphs.values())
+
+    def get_graph(self, session_identity: SessionIdentity) -> SessionGraphRuntime:
+        graph = self.graphs.get(session_identity.id)
+        if graph is None or graph.session_identity != session_identity:
+            raise ValueError("unknown or stale session reference")
+        else:
+            return graph
 
     def get_session(self, session_identity: SessionIdentity) -> Session:
         session = self.sessions.get(session_identity.id)
@@ -424,32 +426,22 @@ class CoordinatorSessions:
             session_close_wake = self.session_close_wake
             try:
                 if stages is not None:
-                    return await self.open_route(
-                        request, stages=stages, limits=limits, session_id=session_id
-                    )
+                    graph = route_graph(stages)
                 elif self.session_graph is not None:
-                    return await self.open_graph(
-                        request,
-                        graph=self.session_graph,
-                        limits=limits,
-                        session_id=session_id,
-                        tentative_barge_in=tentative_barge_in,
-                        notifies_output_control=notifies_output_control,
-                        client_output_bytes=client_output_bytes,
-                    )
+                    graph = self.session_graph
                 elif self.session_route is not None:
-                    return await self.open_route(
-                        request,
-                        stages=self.session_route(),
-                        limits=(
-                            limits
-                            if client_output_bytes is None
-                            else replace(limits, max_output_bytes=client_output_bytes)
-                        ),
-                        session_id=session_id,
-                    )
+                    graph = route_graph(self.session_route())
                 else:
                     raise ValueError("this pipeline declares no Session; pass stages")
+                return await self.open_graph(
+                    request,
+                    graph=graph,
+                    limits=limits,
+                    session_id=session_id,
+                    tentative_barge_in=tentative_barge_in,
+                    notifies_output_control=notifies_output_control,
+                    client_output_bytes=client_output_bytes,
+                )
             except QueueFullError as rejection:
                 if not session_close_wake.is_set() and not self.has_closing_sessions():
                     raise
@@ -469,9 +461,9 @@ class CoordinatorSessions:
         stages: list[str],
         limits: SessionLimits | None,
         session_id: str | None,
-        is_node: bool = False,
+        begins_at_entry_stage: bool,
     ) -> SessionIdentity:
-        """Open fixed owners in upstream order before accepting input; a client route begins at entry_stage."""
+        """Open a node's fixed owners in upstream order; the node of a route begins at entry_stage."""
         if (
             self.is_sessions_stopping
             or not self.running
@@ -481,25 +473,16 @@ class CoordinatorSessions:
         else:
             pass
         session_id = session_id or str(uuid.uuid4())
-        bindings, owners = self.resolve_route_owners(stages, session_id, is_node)
+        bindings, owners = self.resolve_route_owners(
+            stages, session_id, begins_at_entry_stage
+        )
         session = Session(
             session_identity=SessionIdentity(session_id, self.next_open_index),
             request=request,
             stages=owners,
             bindings=bindings,
             limits=limits or SessionLimits(),
-            is_node=is_node,
         )
-        if not is_node:
-            session.playback = Playback(
-                limits=session.limits,
-                output_wake=session.output_wake,
-                pacers={
-                    ROUTE: DeliveryPacer(self.max_output_lead_ms, session.output_wake)
-                },
-            )
-        else:
-            pass
         self.next_open_index += 1
         self.sessions[session_id] = session
         try:
@@ -537,12 +520,12 @@ class CoordinatorSessions:
         return session.session_identity
 
     def resolve_route_owners(
-        self, stages: list[str], session_id: str, is_node: bool
+        self, stages: list[str], session_id: str, begins_at_entry_stage: bool
     ) -> tuple[dict[str, int], tuple[str, ...]]:
         """Check a route and resolve its stages to the registered, available owners of this session's replicas."""
         if (
             not stages
-            or (stages[0] != self.entry_stage and not is_node)
+            or (begins_at_entry_stage and stages[0] != self.entry_stage)
             or len(set(stages)) != len(stages)
         ):
             raise ValueError("stages must be a unique route beginning at entry_stage")
@@ -590,62 +573,13 @@ class CoordinatorSessions:
         reads it; a session that closes first fails it with its error or
         cancels it.
         """
-        graph = self.graphs.get(session_identity.id)
-        if graph is not None and graph.session_identity == session_identity:
-            return self.append_graph(
-                graph,
-                chunk,
-                ready_timestamp_ns=ready_timestamp_ns,
-                ready_run_id=ready_run_id,
-                done=done,
-            )
-        else:
-            pass
-        session = self.get_session(session_identity)
-        if session.is_closing or session.is_closed:
-            raise RuntimeError("session is closing")
-        else:
-            pass
-        if chunk.seq != session.next_input:
-            raise ValueError("input seq must be contiguous within an open index")
-        else:
-            pass
-        check_timing(chunk, session.modality_end_ms)
-        chunk, encoded_bytes = admit_input(
-            chunk, session.limits, session.modality_end_ms, session.ended_modalities
-        )
-        inbox = session.inbox
-        if (
-            len(inbox.queued) + (session.in_flight_append is not None)
-            >= session.limits.max_pending_chunks
-            or inbox.held_bytes + encoded_bytes > session.limits.max_pending_bytes
-        ):
-            raise QueueFullError()
-        else:
-            pass
-        session.next_input += 1
-        session.modality_end_ms[chunk.modality] = chunk.t_start_ms + chunk.duration_ms
-        if chunk.eos:
-            session.ended_modalities.add(chunk.modality)
-        else:
-            pass
-        inbox.put(GRAPH_INPUT, chunk, chunk.seq, encoded_bytes)
-        if done is not None:
-            session.input_waiters[chunk.seq] = done
-        else:
-            pass
-        self.emit_input_events(
-            session,
-            inbox.queued[-1].request_id,
+        return self.append_graph(
+            self.get_graph(session_identity),
             chunk,
-            ready_timestamp_ns,
-            ready_run_id,
+            ready_timestamp_ns=ready_timestamp_ns,
+            ready_run_id=ready_run_id,
+            done=done,
         )
-        if chunk.eos and session.playback is not None:
-            session.playback.stop_pacing()
-        else:
-            pass
-        return chunk.seq
 
     def emit_input_events(
         self,
@@ -672,11 +606,7 @@ class CoordinatorSessions:
     async def session_outputs(
         self, session_identity: SessionIdentity
     ) -> AsyncIterator[OutputChunk]:
-        """One output consumer; disconnect closes the owned session.
-
-        A client route delivers through its pacer and numbers what it
-        delivers; a released turn.done returns to the route as a control.
-        """
+        """One output consumer: the client of a conversation, or the router of a node; a consumer that leaves closes what it read."""
         graph = self.graphs.get(session_identity.id)
         if graph is not None and graph.session_identity == session_identity:
             async for output in self.graph_outputs(graph):
@@ -690,30 +620,17 @@ class CoordinatorSessions:
         else:
             pass
         session.has_output_consumer = True
-        loop = asyncio.get_running_loop()
         try:
             while not session.is_closed:
-                if session.playback is None:
-                    session.output_wake.clear()
-                    while session.outputs and not session.is_closing:
-                        output, size = session.outputs.popleft()
-                        session.output_bytes -= size
-                        yield output
-                    if not session.is_closed:
-                        await session.output_wake.wait()
-                    else:
-                        pass
-                elif session.is_closing:
-                    session.output_wake.clear()
+                session.output_wake.clear()
+                while session.outputs and not session.is_closing:
+                    output, size = session.outputs.popleft()
+                    session.output_bytes -= size
+                    yield output
+                if not session.is_closed:
                     await session.output_wake.wait()
-                elif (item := session.playback.take(loop.time())) is None:
-                    await session.playback.wait()
                 else:
-                    output, size, name = item
-                    session.playback.sent(name, output, size)
-                    self.return_turn_end(session.session_identity, output)
-                    yield replace(output, seq=session.next_delivered)
-                    session.next_delivered += 1
+                    pass
             if session.error is not None:
                 raise session.error
             else:
@@ -797,18 +714,10 @@ class CoordinatorSessions:
         else:
             pass
         size = wire_size(output.to_dict())
-        playback = session.playback
-        if playback is None:
-            is_over_budget = (
-                len(session.outputs) >= session.limits.max_output_chunks
-                or session.output_bytes + size > session.limits.max_output_bytes
-            )
-        else:
-            # note (ratish): A route's outputs wait in its pacer, which holds a reply's audio for its real time, so their bytes are bounded and their count is not.
-            is_over_budget = (
-                playback.output_bytes + size > session.limits.max_output_bytes
-            )
-        if is_over_budget:
+        if (
+            len(session.outputs) >= session.limits.max_output_chunks
+            or session.output_bytes + size > session.limits.max_output_bytes
+        ):
             raise SessionOutputBudgetError()
         else:
             pass
@@ -821,17 +730,10 @@ class CoordinatorSessions:
                 session_identity=session.session_identity,
                 input_chunk=chunk,
             )
-        if playback is None:
-            session.outputs.append((output, size))
-            session.output_bytes += size
-            session.output_wake.set()
-        else:
-            playback.offer(ROUTE, output, playback.pacers[ROUTE], size)
+        session.outputs.append((output, size))
+        session.output_bytes += size
+        session.output_wake.set()
         session.next_output += 1
-        if kind == "input_done":
-            finish_input_wait(session.input_waiters, input_seq)
-        else:
-            pass
 
     async def pump_session(self, session: Session) -> None:
         """Submit the session's inputs one at a time, in arrival order, each after the controls that arrived before it."""
@@ -1008,8 +910,6 @@ class CoordinatorSessions:
         session = self.get_session(session_identity)
         if session.is_closing or session.is_closed:
             raise RuntimeError("session is closing")
-        elif control_type(event) == INTERRUPT and session.playback is not None:
-            session.playback.clear_turn(ROUTE, event)
         else:
             pass
         owners = [
@@ -1264,10 +1164,6 @@ class CoordinatorSessions:
         # Note (Junnan Li): Close fences output like cancel; queued data is dropped, not drained.
         session.outputs.clear()
         session.output_bytes = 0
-        if session.playback is not None:
-            session.playback.close()
-        else:
-            pass
         session.inbox.wake.set()
         session.output_wake.set()
 
@@ -1288,7 +1184,6 @@ class CoordinatorSessions:
         session.cleanup_error = session.error = error
         self.session_unavailable_stages.update(session.opened)
         session.is_closed = True
-        end_input_waits(session.input_waiters, session.error)
         session.output_wake.set()
 
     async def cleanup_session(self, session: Session) -> None:
@@ -1329,16 +1224,10 @@ class CoordinatorSessions:
                 self.session_unavailable_stages.update(unconfirmed)
                 break
         session.is_closed = True
-        end_input_waits(session.input_waiters, session.error)
         session.output_wake.set()
         # Note (Junnan Li): An unacknowledged owner may still hold buffers; keep its capacity reserved.
         if session.cleanup_error is None:
             del self.sessions[session.session_identity.id]
-        else:
-            pass
-        # Note (wenyao): A refused open closes its own partial sessions; waking on those would retry it in a loop.
-        if session.pump is not None and not session.is_node:
-            self.notify_session_closed()
         else:
             pass
 
