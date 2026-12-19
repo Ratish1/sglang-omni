@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from collections.abc import AsyncIterator
 from dataclasses import asdict, dataclass
@@ -23,7 +24,7 @@ from sglang_omni.serve.realtime.constants import (
     CLOSE_REASON_SESSION_OPEN_TIMEOUT,
 )
 from sglang_omni.serve.realtime.control import ControlEvent
-from sglang_omni.serve.realtime.output import OutputEvent, ResponseStatus
+from sglang_omni.serve.realtime.output import OutputEvent, ResponseStatus, UnitRead
 from sglang_omni.serve.realtime.schema import (
     GrantedCapabilities,
     Interaction,
@@ -308,6 +309,23 @@ class Envelope:
     unit: Unit | None = None
     chunk_index: int = 0
     output_modalities: tuple[str, ...] | None = None
+
+
+class OutputQueue:
+    """The outputs an adapter makes while it processes a unit, in order, for its outputs() to hand on: called with an event and its unit, and told when a unit's output is complete."""
+
+    def __init__(self) -> None:
+        self.queue: asyncio.Queue[tuple[OutputEvent, Unit | None]] = asyncio.Queue()
+
+    async def __call__(self, event: OutputEvent, unit: Unit | None = None) -> None:
+        self.queue.put_nowait((event, unit))
+
+    def finish_unit(self, unit: Unit) -> None:
+        self.queue.put_nowait((UnitRead(), unit))
+
+    async def take(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
+        while True:
+            yield await self.queue.get()
 
 
 class InteractionAdapter:

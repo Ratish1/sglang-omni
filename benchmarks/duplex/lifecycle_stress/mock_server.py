@@ -41,6 +41,7 @@ from sglang_omni.serve.realtime import session as session_module
 from sglang_omni.serve.realtime import turn_detector as turn_detector_module
 from sglang_omni.serve.realtime.manager import RealtimeDeployment
 from sglang_omni.serve.realtime.output import (
+    OutputEvent,
     ResponseFinished,
     ResponseStarted,
     ResponseStatus,
@@ -52,7 +53,7 @@ from sglang_omni.serve.realtime.types import (
     AdapterFactory,
     Capabilities,
     InteractionAdapter,
-    OutputSink,
+    OutputQueue,
     RuntimeLimits,
     Unit,
 )
@@ -137,15 +138,31 @@ class EchoAdapter(InteractionAdapter):
     reply_holds: ReplyHolds
     close_gate: asyncio.Event | None
     slots: ModelSlots | None
-    output_sink: OutputSink | None = None
+    output_sink: OutputQueue = field(default_factory=OutputQueue)
     unit_count: int = 0
     is_holding_slot: bool = False
     is_replying: bool = False
+    # The ids of the reply in progress and its text so far, for a session that closes under it.
+    reply_ids: tuple[str, str] | None = None
+    reply_so_far: str = ""
     cancel_requested: asyncio.Event = field(default_factory=asyncio.Event)
 
-    async def open(
-        self, session_id: str, config: SessionConfiguration, emit: OutputSink
-    ) -> None:
+    def outputs(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
+        return self.output_sink.take()
+
+    def end_response(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
+        if self.reply_ids is None:
+            return []
+        else:
+            response_id, item_id = self.reply_ids
+            return [
+                TextFinished(response_id, item_id, self.reply_so_far),
+                ResponseFinished(
+                    response_id, item_id, self.reply_so_far, False, status, reason
+                ),
+            ]
+
+    async def open(self, session_id: str, config: SessionConfiguration) -> None:
         # note (Yi Zhao): a model server whose queue is full rejects session.update this way and keeps the socket open.
         if self.slots is not None and self.slots.in_use >= self.slots.limit:
             raise QueueFullError()
@@ -154,15 +171,14 @@ class EchoAdapter(InteractionAdapter):
             self.is_holding_slot = True
         else:
             pass
-        self.output_sink = emit
 
     async def process(self, unit: Unit) -> int:
-        assert self.output_sink is not None, "process before open"
         self.unit_count += 1
         response_id = f"response_{unit.index}"
         item_id = f"item_{unit.index}"
         await self.output_sink(ResponseStarted(response_id), unit)
         self.is_replying = True
+        self.reply_ids, self.reply_so_far = (response_id, item_id), ""
         if self.unit_count == 1 and self.reply_holds.remaining > 0:
             self.reply_holds.remaining -= 1
             await self.cancel_requested.wait()
@@ -178,6 +194,7 @@ class EchoAdapter(InteractionAdapter):
                 break
             else:
                 reply_text += self.reply_text
+                self.reply_so_far = reply_text
                 await self.output_sink(
                     TextDelta(response_id, item_id, self.reply_text), unit
                 )
@@ -188,11 +205,13 @@ class EchoAdapter(InteractionAdapter):
             status, reason = "completed", "stop"
             await self.output_sink(TextFinished(response_id, item_id, reply_text), unit)
         self.is_replying = False
+        self.reply_ids = None
         self.cancel_requested.clear()
         await self.output_sink(
             ResponseFinished(response_id, item_id, reply_text, False, status, reason),
             unit,
         )
+        self.output_sink.finish_unit(unit)
         return unit.real_samples
 
     async def cancel(self) -> None:
@@ -228,20 +247,35 @@ class SpeechTurnAdapter(InteractionAdapter):
     reply_text: str
     reply_chunks: int
     supports_cancel: bool
-    output_sink: OutputSink | None = None
+    output_sink: OutputQueue = field(default_factory=OutputQueue)
     reply_index: int = 0
     has_heard_speech: bool = False
     is_cancel_requested: bool = False
     # note (Yi Zhao): None while no reply is in progress; the reply advances with the input, not with the clock, so a test decides exactly where speech meets it.
     deltas_sent: int | None = None
 
-    async def open(
-        self, session_id: str, config: SessionConfiguration, emit: OutputSink
-    ) -> None:
-        self.output_sink = emit
+    async def open(self, session_id: str, config: SessionConfiguration) -> None:
+        pass
+
+    def outputs(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
+        return self.output_sink.take()
+
+    def end_response(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
+        if self.deltas_sent is None:
+            return []
+        else:
+            response_id = f"response_{self.reply_index}"
+            item_id = f"item_{self.reply_index}"
+            reply_text = self.reply_text * self.deltas_sent
+            return [
+                TextFinished(response_id, item_id, reply_text),
+                ResponseFinished(
+                    response_id, item_id, reply_text, False, status, reason
+                ),
+            ]
 
     async def end_reply(self, unit: Unit, status: ResponseStatus, reason: str) -> None:
-        assert self.output_sink is not None and self.deltas_sent is not None
+        assert self.deltas_sent is not None
         response_id = f"response_{self.reply_index}"
         item_id = f"item_{self.reply_index}"
         reply_text = self.reply_text * self.deltas_sent
@@ -257,7 +291,6 @@ class SpeechTurnAdapter(InteractionAdapter):
         self.deltas_sent = None
 
     async def process(self, unit: Unit) -> int:
-        assert self.output_sink is not None, "process before open"
         if self.is_cancel_requested and self.deltas_sent is not None:
             await self.end_reply(unit, "cancelled", "client_cancelled")
         else:
@@ -292,6 +325,7 @@ class SpeechTurnAdapter(InteractionAdapter):
                 await self.end_reply(unit, "completed", "stop")
             else:
                 pass
+        self.output_sink.finish_unit(unit)
         return unit.real_samples
 
     async def cancel(self) -> None:
