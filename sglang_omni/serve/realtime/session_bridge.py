@@ -565,11 +565,10 @@ class SessionBridge(InteractionAdapter):
         if self.response.response_id is not None:
             return []
         else:
-            assert self.session_identity is not None
             turn = output.turn
             fields = {
-                "session": self.session_identity.id,
-                "open": self.session_identity.open_index,
+                "session": output.session_identity.id,
+                "open": output.session_identity.open_index,
                 "reply": self.turn_count,
                 "unit": output.input_seq,
             }
