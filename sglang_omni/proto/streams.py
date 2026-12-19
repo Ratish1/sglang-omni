@@ -32,6 +32,8 @@ MESSAGES = "messages"
 RUNNING_TEXT = "text"
 # {"text": str, "pcm": bytes}; what a native model says in one input unit, its words and their PCM16 at the output rate, either of which may be empty
 VOICE_UNIT = "voice_unit"
+# The turn of a native model whose whole session is one reply.
+SESSION_REPLY_TURN = 1
 # {"text": str, "is_final": bool, "language"?: str, "image"?: bytes, "segments"?: [{"speaker": str, "start_ms": float, "end_ms": float, "text": str}, ...]}; a final one may carry its utterance's camera frame; segments are on the session clock
 TRANSCRIPT_FORMAT = "transcript"
 # {"calls": [{"id": str, "name": str, "arguments": object}, ...], "language"?: str}

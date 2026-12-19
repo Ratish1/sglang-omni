@@ -27,10 +27,15 @@ from sglang_omni.models.nemotron_voicechat.payload_types import (
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import ResourceUsage, SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import (
+    CONTROL,
     INTERRUPT,
+    SESSION_CONTROL,
+    SESSION_REPLY_TURN,
     TOOL,
     TOOL_CALL,
     TOOL_RESPONSE,
+    TURN_DONE,
+    TURN_STARTED,
     VOICE_UNIT,
     control_type,
 )
@@ -166,6 +171,8 @@ class CodecState:
     emitted_samples: int = 0
     is_ended: bool = False
     tool_call_count: int = 0
+    # note (ratish): The session is one reply: its turn opens at the first unit that says something and ends with the input.
+    is_turn_open: bool = False
 
 
 class CodecHooks(SessionHooks):
@@ -243,6 +250,21 @@ class CodecHooks(SessionHooks):
             "text_token": model_output.get("text_token"),
             "function_token": model_output.get("function_token"),
         }
+        if not state.is_turn_open and (pcm or payload.data["text"]):
+            state.is_turn_open = True
+            context.emit(
+                TimedChunk(
+                    CONTROL,
+                    chunk.t_start_ms,
+                    0,
+                    chunk.seq,
+                    {"type": TURN_STARTED},
+                    format=SESSION_CONTROL,
+                    turn=SESSION_REPLY_TURN,
+                )
+            )
+        else:
+            pass
         context.emit(
             TimedChunk(
                 "audio",
@@ -252,7 +274,7 @@ class CodecHooks(SessionHooks):
                 payload.data,
                 format=VOICE_UNIT,
                 eos=eos,
-                turn=chunk.turn,
+                turn=SESSION_REPLY_TURN if state.is_turn_open else None,
             )
         )
         tool_calls = model_output.get(TOOL_CALLS)
@@ -272,6 +294,21 @@ class CodecHooks(SessionHooks):
                     },
                     format=TOOL_CALL,
                     turn=chunk.turn,
+                )
+            )
+        else:
+            pass
+        if eos and state.is_turn_open:
+            state.is_turn_open = False
+            context.emit(
+                TimedChunk(
+                    CONTROL,
+                    chunk.t_start_ms,
+                    0,
+                    chunk.seq,
+                    {"type": TURN_DONE},
+                    format=SESSION_CONTROL,
+                    turn=SESSION_REPLY_TURN,
                 )
             )
         else:

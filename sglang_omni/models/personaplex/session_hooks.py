@@ -22,7 +22,17 @@ from sglang_omni.models.personaplex.payload_types import PersonaPlexState
 from sglang_omni.models.personaplex.timeline import no_codes
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import AUDIO, PCM16, PCM16_BYTES_PER_SAMPLE, VOICE_UNIT
+from sglang_omni.proto.streams import (
+    AUDIO,
+    CONTROL,
+    PCM16,
+    PCM16_BYTES_PER_SAMPLE,
+    SESSION_CONTROL,
+    SESSION_REPLY_TURN,
+    TURN_DONE,
+    TURN_STARTED,
+    VOICE_UNIT,
+)
 from sglang_omni.scheduling.session import (
     BatchedSessionHooks,
     SessionAppend,
@@ -158,6 +168,8 @@ class MimiEncodeHooks(SessionHooks):
 class Code2WavState:
     slot_index: int
     num_samples: int = 0
+    # note (ratish): The session is one reply: its turn opens at the first unit that says something and ends with the input.
+    is_turn_open: bool = False
 
 
 class Code2WavHooks(BatchedSessionHooks):
@@ -232,6 +244,21 @@ class Code2WavHooks(BatchedSessionHooks):
             num_samples = len(unit_pcm) // PCM16_BYTES_PER_SAMPLE
             t_start_ms = samples_to_ms(session.num_samples, SAMPLE_RATE)
             duration_ms = samples_to_ms(num_samples, SAMPLE_RATE)
+            if not session.is_turn_open and (unit.text or unit_pcm):
+                session.is_turn_open = True
+                append.context.emit(
+                    TimedChunk(
+                        CONTROL,
+                        t_start_ms,
+                        0,
+                        append.chunk.seq,
+                        {"type": TURN_STARTED},
+                        format=SESSION_CONTROL,
+                        turn=SESSION_REPLY_TURN,
+                    )
+                )
+            else:
+                pass
             append.context.emit(
                 TimedChunk(
                     AUDIO,
@@ -241,6 +268,7 @@ class Code2WavHooks(BatchedSessionHooks):
                     {"text": unit.text, "pcm": unit_pcm},
                     format=VOICE_UNIT,
                     eos=append.chunk.eos,
+                    turn=SESSION_REPLY_TURN if session.is_turn_open else None,
                 )
             )
             if self.relays_agent_frames:
@@ -257,6 +285,21 @@ class Code2WavHooks(BatchedSessionHooks):
                         },
                         format=AGENT_FRAMES,
                         eos=append.chunk.eos,
+                    )
+                )
+            else:
+                pass
+            if append.chunk.eos and session.is_turn_open:
+                session.is_turn_open = False
+                append.context.emit(
+                    TimedChunk(
+                        CONTROL,
+                        t_start_ms + duration_ms,
+                        0,
+                        append.chunk.seq,
+                        {"type": TURN_DONE},
+                        format=SESSION_CONTROL,
+                        turn=SESSION_REPLY_TURN,
                     )
                 )
             else:
