@@ -1008,7 +1008,11 @@ class SessionRuntime:
                     if reason in (CLOSE_REASON_CLIENT_CLOSED, CLOSE_REASON_DISCONNECT)
                     else "failed"
                 )
-                self.output_buffer.finish_responses(status, reason)
+                self.output_buffer.finish_response(
+                    []
+                    if self.adapter is None
+                    else self.adapter.end_response(status, reason)
+                )
                 self.output_buffer.enqueue_terminal(Closed(reason, event_id))
         finally:
             self.state = "CLOSED"

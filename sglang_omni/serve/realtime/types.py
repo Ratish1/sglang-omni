@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import AsyncIterator
 from dataclasses import asdict, dataclass
-from typing import Protocol, get_args
+from typing import get_args
 
 from sglang_omni.pipeline.types import SessionIdleTimeoutError, SessionOutputBudgetError
 from sglang_omni.profiler.duplex_events import SessionUnitReadyObservation
@@ -23,7 +23,7 @@ from sglang_omni.serve.realtime.constants import (
     CLOSE_REASON_SESSION_OPEN_TIMEOUT,
 )
 from sglang_omni.serve.realtime.control import ControlEvent
-from sglang_omni.serve.realtime.output import OutputEvent
+from sglang_omni.serve.realtime.output import OutputEvent, ResponseStatus
 from sglang_omni.serve.realtime.schema import (
     GrantedCapabilities,
     Interaction,
@@ -325,6 +325,10 @@ class InteractionAdapter:
 
     async def process(self, unit: Unit) -> int | tuple[int, int]:
         raise NotImplementedError
+
+    def end_response(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
+        """The events that close the response the adapter has open, for a session that closes under it; none when none is open."""
+        return []
 
     async def clear(self) -> int:
         return 0

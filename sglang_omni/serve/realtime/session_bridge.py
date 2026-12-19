@@ -720,6 +720,12 @@ class SessionBridge(InteractionAdapter):
     def on_configured(self, output: OutputChunk) -> list[OutputEvent]:
         return []
 
+    def end_response(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
+        if self.response.response_id is None:
+            return []
+        else:
+            return self.response.finish(status, reason)
+
     async def close(self) -> None:
         self.is_closing = True
         if self.session_identity is not None:
