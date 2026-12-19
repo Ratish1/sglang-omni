@@ -125,9 +125,8 @@ class HaruRealtimeAdapter(SessionBridge):
             await self.first_unit_appended.wait()
         else:
             pass
-        for event in self.initial_events:
-            yield event, None
-        self.initial_events.clear()
+        while self.initial_events:
+            yield self.initial_events.pop(0), None
         async for event, unit in self.output_stream:
             if (
                 isinstance(event, UnitRead)
