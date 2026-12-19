@@ -75,6 +75,7 @@ class SharedRealtimeSession:
 
     async def run(self) -> None:
         marks.probe_loop()
+        marks.probe_gc()
         self.runtime.start()
         reader = asyncio.create_task(self.read())
         sender = asyncio.create_task(self.send())
