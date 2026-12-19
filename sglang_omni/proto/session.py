@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from typing import Literal, Protocol, TypedDict
 
 import msgpack
@@ -307,7 +308,7 @@ class SessionGraph:
     reply_owner: str | None = None
     tentative_barge_in_sources: TentativeBargeInSources | None = None
 
-    @property
+    @cached_property
     def is_route(self) -> bool:
         """Whether the graph is one stage route the client talks to directly, which publishes everything it emits: the client's input, controls, seq and id are the node's own."""
         return list(self.publish.values()) == [None]

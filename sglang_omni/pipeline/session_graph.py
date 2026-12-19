@@ -894,13 +894,20 @@ class SessionGraphRunner(CoordinatorSessions):
         self, graph: SessionGraphRuntime, target: str, source: str
     ) -> int:
         """The chunks an edge holds that the target's pump has not taken: the edge's bound plus max_pending_chunks. An edge with no declared bound holds max_pending_chunks more, and none more into the one node of a route, which has no edge in front of its session."""
+        edge_capacity = graph.edge_capacities.get((target, source))
+        if edge_capacity is not None:
+            return edge_capacity
+        else:
+            pass
         capacity = graph.graph.nodes[target].bound(source).capacity
         if capacity is not None:
-            return capacity + graph.limits.max_pending_chunks
+            edge_capacity = capacity + graph.limits.max_pending_chunks
         elif graph.graph.is_route:
-            return graph.limits.max_pending_chunks
+            edge_capacity = graph.limits.max_pending_chunks
         else:
-            return 2 * graph.limits.max_pending_chunks
+            edge_capacity = 2 * graph.limits.max_pending_chunks
+        graph.edge_capacities[(target, source)] = edge_capacity
+        return edge_capacity
 
     def is_interrupted(
         self, graph: SessionGraphRuntime, target: str, chunk: TimedChunk
@@ -961,7 +968,7 @@ class SessionGraphRunner(CoordinatorSessions):
     def publish_route_output(
         self, graph: SessionGraphRuntime, name: str, output: OutputChunk, size: int
     ) -> None:
-        """Hand a route's node output to the client's playback: a confirmation closes its client input, and a reply chunk keeps the client input that produced it and is dropped when its turn was interrupted. Outputs no reader has taken count against max_output_chunks."""
+        """Hand a route's node output to the client's playback as the node made it: a confirmation closes its client input, and a reply chunk is dropped when its turn was interrupted. Outputs no reader has taken count against max_output_chunks."""
         if 0 < graph.limits.max_output_chunks <= graph.playback.unread_outputs:
             raise SessionOutputBudgetError()
         else:
@@ -971,35 +978,16 @@ class SessionGraphRunner(CoordinatorSessions):
             if client_seq is None:
                 pass
             else:
-                self.confirm_graph_input(
-                    graph,
-                    name,
-                    TimedChunk(
-                        output.modality,
-                        output.t_start_ms,
-                        output.duration_ms,
-                        client_seq,
-                        None,
-                        format=output.format,
-                        eos=output.eos,
-                    ),
-                )
-            return
-        else:
-            pass
-        output = replace(
-            output,
-            input_seq=graph.client_sequences[name].get(
-                output.input_seq, max(graph.next_input - 1, 0)
-            ),
-        )
-        chunk = output_chunk(output)
-        if (
+                # note (ratish): One node reads a route's input and numbers it as the client does, so the node's confirmation is the client's and keeps its place among the node's outputs.
+                graph.pending_input_done.pop(client_seq, None)
+                graph.playback.offer(name, output, graph.playback.pacers[name], size)
+                finish_input_wait(graph.input_waiters, client_seq)
+        elif (
             any(
-                is_interrupted_reply(chunk, turn)
+                is_interrupted_reply(output, turn)
                 for turn in graph.interrupted_turns.get(name, ())
             )
-            or not self.is_client_output(graph, name, chunk)
+            or not self.is_client_output(graph, name, output)
             or graph.playback.is_presentation_interrupted(name, output)
         ):
             pass
@@ -1284,7 +1272,7 @@ class SessionGraphRunner(CoordinatorSessions):
         if graph.pending_input_done[chunk.seq] == 0:
             del graph.pending_input_done[chunk.seq]
             graph.drain_wake.set()
-            if chunk.eos and not graph.graph.is_route:
+            if chunk.eos:
                 graph.drain_task = asyncio.create_task(
                     self.drain_graph(graph, name, chunk)
                 )
@@ -1343,12 +1331,7 @@ class SessionGraphRunner(CoordinatorSessions):
             eos=chunk.eos,
             kind="input_done",
         )
-        pacer = graph.playback.pacers.get(name)
-        if graph.graph.is_route and pacer is not None:
-            # note (ratish): A route's confirmation keeps its place among the node's outputs.
-            graph.playback.offer(name, output, pacer, wire_size(output.to_dict()))
-        else:
-            graph.playback.put_input_done(name, chunk, output)
+        graph.playback.put_input_done(name, chunk, output)
         finish_input_wait(graph.input_waiters, chunk.seq)
 
     def take_graph_output(self, graph: SessionGraphRuntime) -> OutputChunk | None:

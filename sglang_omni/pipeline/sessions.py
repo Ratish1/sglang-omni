@@ -279,8 +279,9 @@ class SessionGraphRuntime:
     tentative_barge_in_policy: TentativeBargeInPolicy | None = None
     tentative_barge_in_sources: TentativeBargeInSources | None = None
     client_sequences: dict[str, dict[int, int]] = field(default_factory=dict)
-    # The nodes that read the client's input, by its format, looked up once for each format.
+    # The nodes that read the client's input, by its format, and the chunks each edge holds, by target and source: looked up once each.
     input_readers: dict[str | None, tuple[str, ...]] = field(default_factory=dict)
+    edge_capacities: dict[tuple[str, str], int] = field(default_factory=dict)
     pending_input_done: dict[int, int] = field(default_factory=dict)
     input_waiters: dict[int, asyncio.Future[None]] = field(default_factory=dict)
     # note (ratish): The profiler's readiness of a route's client input, from its append until it enters the node's inbox.
