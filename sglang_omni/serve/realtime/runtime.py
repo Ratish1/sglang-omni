@@ -17,6 +17,7 @@ from sglang_omni.admission import (
     QueueFullError,
     SessionCapacityExhaustedError,
 )
+from sglang_omni.profiler import nvtx_marks as marks
 from sglang_omni.profiler.duplex_events import (
     SessionUnitReadyObservation,
     capture_session_unit_ready,
@@ -262,7 +263,8 @@ class SessionRuntime:
                     "output_modalities", self.capabilities.output_modalities
                 )
             )
-            self.output_buffer.emit(event, unit, modalities)
+            with marks.span("runtime.emit"):
+                self.output_buffer.emit(event, unit, modalities)
             self.mark_activity()
 
     def require_open(self) -> None:
@@ -314,7 +316,7 @@ class SessionRuntime:
                     return
                 else:
                     pass
-                self.output_stream = adapter.outputs()
+                self.output_stream = marks.handed_out(adapter.outputs(), "out.wire")
                 self.state = "OPEN"
                 self.mark_activity()
                 self.pump_task = asyncio.create_task(self.pump())
@@ -793,12 +795,14 @@ class SessionRuntime:
                     pass
                 # note (ratish): A natural finish gives the adapter no empty last unit; its tail follows the drain.
                 is_processed = not (is_natural_finish and not unit.real_samples)
+                unit_span = marks.start("unit.process")
                 try:
                     consumption = (
                         await self.adapter.process(unit) if is_processed else 0
                     )
                 finally:
                     self.is_unit_in_flight = False
+                    marks.stop(unit_span)
                 self.mark_activity()
                 if isinstance(consumption, tuple):
                     consumed_samples, discarded_samples = consumption
