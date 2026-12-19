@@ -457,9 +457,7 @@ async def test_a_node_that_ends_fails_the_graph_to_its_reader(tmp_path):
         outputs = coordinator.session_outputs(identity)
         await coordinator.append_session(identity, chunk(0))
         await collect(outputs, 2)
-        await coordinator.close_session(
-            coordinator.graphs[identity.id].nodes["right"].session_identity
-        )
+        await coordinator.close_node(coordinator.graphs[identity.id].nodes["right"])
         with pytest.raises(RuntimeError, match="session ended"):
             await asyncio.wait_for(anext(outputs), OUTPUT_TIMEOUT_S)
         await wait_until(lambda: not coordinator.sessions and not coordinator.graphs)
@@ -660,13 +658,13 @@ class NodeOutputsRunner(SessionGraphRunner):
             tuple[SessionIdentity, TimedChunk, bool, bool, tuple[str, ...]]
         ] = []
 
-    async def session_outputs(self, session_identity):
+    async def take_node_outputs(self, session):
         for output in self.node_outputs:
             yield output
 
-    async def control_session(
+    async def control_node(
         self,
-        session_identity,
+        session,
         event,
         *,
         stages=None,
@@ -676,7 +674,13 @@ class NodeOutputsRunner(SessionGraphRunner):
     ):
         self.controls.append(event)
         self.control_calls.append(
-            (session_identity, event, should_preempt, is_ordered, preempted_request_ids)
+            (
+                session.session_identity,
+                event,
+                should_preempt,
+                is_ordered,
+                preempted_request_ids,
+            )
         )
 
 
@@ -3536,11 +3540,11 @@ async def test_an_interrupt_drops_the_turns_unsent_fragments(monkeypatch):
     )
     controlled = []
 
-    async def control_session(*args, **kwargs) -> None:
-        controlled.append(args[0])
+    async def control_node(session, *args, **kwargs) -> None:
+        controlled.append(session.session_identity)
 
     # note (luojiaxuan): the reader's node session has no running stages, so the control it forwards is recorded instead.
-    monkeypatch.setattr(sessions, "control_session", control_session)
+    monkeypatch.setattr(sessions, "control_node", control_node)
     reader.inbox.put("writer", blob_unit(1, 5000), None, 0)
     appends = sessions.take_input(reader, reader.inbox.queued[0])
     reader.inbox.queued.popleft()

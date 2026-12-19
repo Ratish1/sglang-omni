@@ -95,24 +95,24 @@ class ScriptedNodes(SessionGraphRunner):
 
     async def open_graph_nodes(self, request, graph, limits, session_id):
         nodes = {
-            name: SessionIdentity(f"{session_id}:{name}") for name in graph.order()
-        }
-        for name, identity in nodes.items():
-            self.sessions[identity.id] = Session(
-                session_identity=identity,
+            name: Session(
+                session_identity=SessionIdentity(f"{session_id}:{name}"),
                 request=request,
                 stages=(name,),
                 bindings={},
                 limits=limits,
-                is_node=True,
             )
+            for name in graph.order()
+        }
+        for node in nodes.values():
+            self.sessions[node.session_identity.id] = node
         return nodes
 
     def start_graph_tasks(self, graph) -> None:
         pass
 
-    async def session_outputs(self, session_identity):
-        for output in self.node_outputs[session_identity.id.split(":")[1]]:
+    async def take_node_outputs(self, session):
+        for output in self.node_outputs[session.name]:
             yield output
 
 

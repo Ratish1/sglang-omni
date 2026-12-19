@@ -371,14 +371,17 @@ async def test_close_fences_queued_outputs(linear_pair):
     first = await asyncio.wait_for(anext(output), 5)
     assert first.kind == "data"
     session = coordinator.sessions[session_identity.id]
+    playback = coordinator.graphs[session_identity.id].playback
+    (pacer,) = playback.pacers.values()
     await coordinator.append_session(session_identity, chunk(1, eos=True))
     for _ in range(500):
-        if session.outputs:
+        if pacer.items:
             break
         await asyncio.sleep(0.01)
-    assert session.outputs
+    assert pacer.items
     await coordinator.close_session(session_identity)
     assert not session.outputs and session.output_bytes == 0
+    assert not pacer.items and playback.output_bytes == 0
     with pytest.raises(StopAsyncIteration):
         await asyncio.wait_for(anext(output), 5)
 

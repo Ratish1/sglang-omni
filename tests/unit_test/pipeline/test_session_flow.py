@@ -456,9 +456,10 @@ async def test_an_append_learns_its_input_is_done_without_a_reader_of_the_output
     done = asyncio.get_running_loop().create_future()
     await coordinator.append_session(identity, chunk(0), done=done)
     await asyncio.wait_for(done, STAGE_REPLY_TIMEOUT_S)
-    session = coordinator.sessions[identity.id]
-    assert [output.kind for output, _ in session.outputs] == ["data", "input_done"]
-    assert not session.input_waiters
+    graph = coordinator.graphs[identity.id]
+    (pacer,) = graph.playback.pacers.values()
+    assert [output.kind for output, _ in pacer.items] == ["data", "input_done"]
+    assert not graph.input_waiters
     await coordinator.close_session(identity)
 
 
