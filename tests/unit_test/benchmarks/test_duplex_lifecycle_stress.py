@@ -190,16 +190,19 @@ def test_a_close_frame_after_many_unread_events_still_closes_in_good_order(
 
 
 @pytest.mark.parametrize(
-    ("chunk_delay_ms", "drops_mid_reply"), [(SLOW_DELTA_MS, 2), (0.0, 0)]
+    ("reply_chunks", "chunk_delay_ms", "drops_mid_reply"),
+    [(5, SLOW_DELTA_MS, 2), (0, 0.0, 0)],
 )
 def test_a_leave_at_the_reply_says_whether_the_reply_was_still_in_progress(
-    tmp_path: Path, chunk_delay_ms: float, drops_mid_reply: int
+    tmp_path: Path, reply_chunks: int, chunk_delay_ms: float, drops_mid_reply: int
 ) -> None:
-    """The mock either spreads the reply over slow deltas, so the client leaves in the middle of it, or sends it at once, so the reply is over when the client goes; turns red if the client stops reading once it has decided to leave, which reports both as mid-reply."""
+    """The mock either spreads the reply over slow deltas, so the client leaves in the middle of it, or ends it with no output, so the reply is over when the client goes; turns red if the client stops reading once the reply has started, which reports both as mid-reply."""
     samples = asyncio.run(
         stress_against_mock(
             MockSettings(
-                max_connections=2, reply_chunks=5, chunk_delay_ms=chunk_delay_ms
+                max_connections=2,
+                reply_chunks=reply_chunks,
+                chunk_delay_ms=chunk_delay_ms,
             ),
             tmp_path,
             scenario="drop",
