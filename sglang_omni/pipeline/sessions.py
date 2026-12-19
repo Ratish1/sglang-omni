@@ -783,21 +783,17 @@ class CoordinatorSessions:
         inbox = session.inbox
         try:
             while not session.is_closing:
-                item = inbox.queued[0] if inbox.queued else None
-                if (
-                    item is not None
-                    and len(inbox.queued) > 1
-                    and self.is_held_input(session, item)
-                ):
-                    inbox.queued.rotate(-1)
-                    continue
-                elif (
-                    item is None
-                    or self.is_held_input(session, item)
-                    or (
-                        session.control_barriers
-                        and item.arrival >= session.control_barriers[0][0]
-                    )
+                item = next(
+                    (
+                        item
+                        for item in inbox.queued
+                        if not self.is_held_input(session, item)
+                    ),
+                    None,
+                )
+                if item is None or (
+                    session.control_barriers
+                    and item.arrival >= session.control_barriers[0][0]
                 ):
                     inbox.wake.clear()
                     try:
@@ -812,7 +808,7 @@ class CoordinatorSessions:
                         continue
                 else:
                     pass
-                inbox.queued.popleft()
+                inbox.queued.remove(item)
                 try:
                     for chunk, continues, request_id in self.take_input(session, item):
                         session.in_flight_append = "accepted"

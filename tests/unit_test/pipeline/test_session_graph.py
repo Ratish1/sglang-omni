@@ -2830,6 +2830,79 @@ async def test_a_control_passes_a_client_eos_held_in_a_node_inbox(monkeypatch):
     assert [item.arrival for item in second.inbox.queued] == [1]
 
 
+@pytest.mark.asyncio
+async def test_two_held_client_eos_wait_without_holding_the_event_loop(monkeypatch):
+    """A node holding two client EOS of different modalities for the node before it rotated them without awaiting, so its pump never let the event loop run; both go, in arrival order, once the hold ends."""
+    runner = SessionGraphRunner()
+    nodes = {
+        "first": SessionNode(("first",), ("input",)),
+        "second": SessionNode(("second",), ("input",)),
+    }
+    identities = {name: SessionIdentity(f"graph:{name}", 1) for name in nodes}
+    for name, identity in identities.items():
+        runner.sessions[identity.id] = Session(
+            session_identity=identity,
+            request=OmniRequest(None),
+            stages=(name,),
+            bindings={},
+            limits=SessionLimits(),
+            is_node=True,
+        )
+    graph = SessionGraphRuntime(
+        session_identity=SessionIdentity("graph", 1),
+        graph=SessionGraph(nodes=nodes, publish={}),
+        nodes=identities,
+        limits=SessionLimits(),
+        inboxes={
+            name: runner.sessions[identity.id].inbox
+            for name, identity in identities.items()
+        },
+        playback=Playback(limits=SessionLimits()),
+        client_sequences={name: {} for name in nodes},
+    )
+    runner.graphs[graph.session_identity.id] = graph
+    for name, identity in identities.items():
+        runner.graph_node_associations[identity] = (graph.session_identity, name)
+    second = runner.sessions[identities["second"].id]
+    second.inbox.put(GRAPH_INPUT, chunk(0, eos=True), 0, 0)
+    second.inbox.put(
+        GRAPH_INPUT, TimedChunk("text", 0, 0, 1, {"text": ""}, "text", eos=True), 1, 0
+    )
+    looks = 0
+    is_held_input = runner.is_held_input
+
+    def counted_is_held_input(session, item) -> bool:
+        nonlocal looks
+        looks += 1
+        if looks > 100:
+            raise RuntimeError("the pump looks at its inbox without awaiting")
+        else:
+            return is_held_input(session, item)
+
+    submitted = []
+
+    async def submit_session_operation(session, operation, **kwargs) -> str:
+        submitted.append(kwargs["chunk"].modality)
+        return kwargs["request_id"]
+
+    async def finish_session_operation(session, operation, request_id) -> None:
+        pass
+
+    monkeypatch.setattr(runner, "is_held_input", counted_is_held_input)
+    monkeypatch.setattr(runner, "submit_session_operation", submit_session_operation)
+    monkeypatch.setattr(runner, "finish_session_operation", finish_session_operation)
+    pump = asyncio.create_task(runner.pump_session(second))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not pump.done() and submitted == []
+    graph.eos_confirmed.add("first")
+    second.inbox.wake.set()
+    await wait_until(lambda: len(submitted) == 2)
+    assert submitted == ["audio", "text"]
+    pump.cancel()
+    await asyncio.gather(pump, return_exceptions=True)
+
+
 @pytest.mark.parametrize("client_input", [False, True])
 @pytest.mark.asyncio
 async def test_interrupt_selects_submitted_reply_request_ids(
