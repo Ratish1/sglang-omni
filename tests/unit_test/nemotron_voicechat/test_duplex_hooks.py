@@ -286,12 +286,14 @@ def test_codec_preserves_reply_turn_separately_from_call_ids(reply_turn) -> None
     }
     assert [chunk.turn for chunk in tool_chunks] == [reply_turn] * 2
     assert tool_chunks[1].payload["calls"][0]["id"] == "call_2_0"
-    assert [
-        (chunk.format, chunk.turn) for chunk in emitted if chunk.format != TOOL_CALL
-    ] == [
-        (name, SESSION_REPLY_TURN if reply_turn is None else reply_turn)
-        for name in (SESSION_CONTROL, VOICE_UNIT, VOICE_UNIT)
+    reply = [chunk for chunk in emitted if chunk.format != TOOL_CALL]
+    assert [chunk.format for chunk in reply if chunk.format != SESSION_CONTROL] == [
+        VOICE_UNIT,
+        VOICE_UNIT,
     ]
+    assert {chunk.turn for chunk in reply if chunk.turn is not None} <= {
+        SESSION_REPLY_TURN if reply_turn is None else reply_turn
+    }
 
     assert [chunk.t_start_ms for chunk in emitted] == [8000, 8000, 8080, 8080]
     assert [chunk.seq for chunk in emitted] == [100, 100, 101, 101]

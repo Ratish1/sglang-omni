@@ -29,7 +29,14 @@ from sglang_omni.proto.session import (
     SessionLimits,
     TimedChunk,
 )
-from sglang_omni.proto.streams import VOICE_UNIT
+from sglang_omni.proto.streams import (
+    CONTROL,
+    SESSION_CONTROL,
+    SESSION_REPLY_TURN,
+    TURN_DONE,
+    TURN_STARTED,
+    VOICE_UNIT,
+)
 from sglang_omni.serve.openai_api import create_app
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.utils.imports import import_string
@@ -113,6 +120,7 @@ class ScriptedPipeline:
         self.opened: list[OmniRequest] = []
         self.appended: list[TimedChunk] = []
         self.outputs: asyncio.Queue[OutputChunk | None] = asyncio.Queue()
+        self.is_turn_open = False
 
     def health(self) -> dict[str, bool]:
         return {"running": True}
@@ -136,6 +144,7 @@ class ScriptedPipeline:
         modality: str,
         payload: ChunkPayload,
         *,
+        output_format: str = VOICE_UNIT,
         eos: bool = False,
         kind: Literal["data", "input_done"] = "data",
     ) -> None:
@@ -148,9 +157,10 @@ class ScriptedPipeline:
                 chunk.t_start_ms,
                 80.0,
                 payload,
-                VOICE_UNIT,
+                output_format,
                 eos=eos,
                 kind=kind,
+                turn=SESSION_REPLY_TURN,
             )
         )
 
@@ -168,7 +178,18 @@ class ScriptedPipeline:
             unit = {"text": f"w{chunk.seq} ", "pcm": b"\1\0" * SAMPLES_PER_FRAME}
         else:
             unit = {"text": "", "pcm": b""}
+        if chunk.payload and not self.is_turn_open:
+            self.is_turn_open = True
+            self.put(
+                chunk, CONTROL, {"type": TURN_STARTED}, output_format=SESSION_CONTROL
+            )
+        else:
+            pass
         self.put(chunk, "audio", unit, eos=chunk.eos)
+        if chunk.eos and self.is_turn_open:
+            self.put(chunk, CONTROL, {"type": TURN_DONE}, output_format=SESSION_CONTROL)
+        else:
+            pass
         self.put(chunk, "audio", None, kind="input_done")
         if done is not None:
             asyncio.get_running_loop().call_soon(done.set_result, None)
