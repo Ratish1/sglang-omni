@@ -189,7 +189,7 @@ def test_deployment_capability_requires_an_audio_reply_without_plugin_streams() 
 
 
 @pytest.mark.asyncio
-async def test_opted_in_playback_control_sink_admits_synchronously_through_runtime() -> (
+async def test_opted_in_playback_notices_reach_the_priority_lane_through_the_runtime() -> (
     None
 ):
     client = FakeSessionClient()
@@ -209,10 +209,8 @@ async def test_opted_in_playback_control_sink_admits_synchronously_through_runti
             },
             "open",
         )
-        assert bridge.playback_control_sink == runtime.enqueue_playback_control
-        assert client.output_control_sink == bridge.on_output_control
-
         client.notify_output_control(YIELD_OUTPUT, turn=9)
+        await settle()
         assert not runtime.output_buffer.priority_envelopes
         assert not runtime.output_buffer.responses
 
@@ -220,9 +218,11 @@ async def test_opted_in_playback_control_sink_admits_synchronously_through_runti
         client.emit(AUDIO, PCM_F32, np.array([0.25], dtype="<f4").tobytes(), turn=9)
         await settle()
         client.notify_output_control(RESUME_OUTPUT, turn=9)
+        await settle()
         assert not runtime.output_buffer.priority_envelopes
 
         client.notify_output_control(YIELD_OUTPUT, turn=9)
+        await settle()
         assert [
             envelope.event for envelope in runtime.output_buffer.priority_envelopes
         ] == [PlaybackControl("resp_0", "yield_output")]
@@ -235,6 +235,7 @@ async def test_opted_in_playback_control_sink_admits_synchronously_through_runti
         client.emit(AUDIO, PCM_F32, np.array([-0.25], dtype="<f4").tobytes(), turn=10)
         await settle()
         client.notify_output_control(INTERRUPT, turn=9)
+        await settle()
         assert runtime.output_buffer.responses["resp_0"].is_terminal
         assert runtime.output_buffer.responses["resp_0"].is_presentation_interrupted
         assert not runtime.output_buffer.responses["resp_1"].is_presentation_interrupted
@@ -273,12 +274,9 @@ async def test_opted_in_playback_control_sink_admits_synchronously_through_runti
     finally:
         await runtime.close("client_closed")
 
-    assert client.output_control_sink is None
-    assert bridge.playback_control_sink is None
-
 
 @pytest.mark.asyncio
-async def test_non_opted_session_does_not_register_output_control_sink() -> None:
+async def test_non_opted_session_gets_no_playback_notices() -> None:
     client = FakeSessionClient()
     bridge = SessionBridge(client, PORTS)
     runtime = SessionRuntime(
@@ -290,32 +288,11 @@ async def test_non_opted_session_does_not_register_output_control_sink() -> None
     runtime.start()
     try:
         await runtime.update({}, "open")
-        assert bridge.playback_control_sink is None
-        assert client.output_control_sink is None
         client.notify_output_control(YIELD_OUTPUT, turn=9)
+        await settle()
         assert not runtime.output_buffer.priority_envelopes
     finally:
         await runtime.close("client_closed")
-
-
-@pytest.mark.asyncio
-async def test_backend_close_before_bridge_close_keeps_sink_cleanup_idempotent() -> (
-    None
-):
-    harness = Harness()
-    harness.bridge.set_playback_control_sink(lambda event: None)
-    await harness.open()
-    session_identity = harness.bridge.session_identity
-    assert session_identity is not None
-    assert harness.client.output_control_sink == harness.bridge.on_output_control
-
-    await harness.client.close_session(session_identity)
-    with pytest.raises(ValueError, match="stale session reference"):
-        harness.client.set_output_control_sink(session_identity, None)
-    await harness.bridge.close()
-
-    assert harness.bridge.playback_control_sink is None
-    assert harness.client.output_control_sink is None
 
 
 @pytest.mark.asyncio

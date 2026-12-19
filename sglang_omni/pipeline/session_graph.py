@@ -300,7 +300,19 @@ class SessionGraphRunner(CoordinatorSessions):
     def notify_output_control(
         self, graph: SessionGraphRuntime, event: TimedChunk
     ) -> None:
-        graph.playback.send_output_control(event)
+        graph.playback.send_output_control(
+            OutputChunk(
+                session_identity=graph.session_identity,
+                seq=0,
+                input_seq=0,
+                modality=CONTROL,
+                t_start_ms=0,
+                duration_ms=0,
+                payload={"type": control_type(event)},
+                format=SESSION_CONTROL,
+                turn=event.turn,
+            )
+        )
         self.queue_reply_admission(graph, event)
 
     def queue_reply_admission(
@@ -521,8 +533,9 @@ class SessionGraphRunner(CoordinatorSessions):
         limits: SessionLimits | None,
         session_id: str | None,
         tentative_barge_in: bool = False,
+        notifies_output_control: bool = False,
     ) -> SessionIdentity:
-        """Open one node session per node, then route between them."""
+        """Open one node session per node, then route between them; with notifies_output_control the client's output carries the pause, resume and stop of its replies as controls."""
         limits = limits or SessionLimits()
         session_id = session_id or str(uuid.uuid4())
         if session_id in self.sessions or session_id in self.graphs:
@@ -583,6 +596,7 @@ class SessionGraphRunner(CoordinatorSessions):
                     if AUDIO_FORMATS & set(graph.publish.get(name, ()))
                 },
                 limits=limits,
+                notifies_output_control=notifies_output_control,
             ),
             client_sequences={name: {} for name in nodes},
             tentative_barge_in_policy=(

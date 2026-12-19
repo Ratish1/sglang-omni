@@ -52,7 +52,6 @@ from sglang_omni.proto.session import (
 )
 from sglang_omni.proto.streams import RESUME_OUTPUT, YIELD_OUTPUT, control_type
 from sglang_omni.scheduling.types import SpecTokensDetailsDict
-from sglang_omni.sglive.playback import OutputControlSink
 
 
 class EncodeAudioOptions(TypedDict, total=False):
@@ -138,6 +137,7 @@ class Client:
         limits: SessionLimits | None = None,
         session_id: str | None = None,
         tentative_barge_in: bool = False,
+        notifies_output_control: bool = False,
     ) -> SessionIdentity:
         """Open the Session the pipeline declares."""
         return await self.coordinator.open_session(
@@ -145,6 +145,7 @@ class Client:
             limits=limits,
             session_id=session_id,
             tentative_barge_in=tentative_barge_in,
+            notifies_output_control=notifies_output_control,
         )
 
     async def append_session(
@@ -192,11 +193,6 @@ class Client:
         else:
             pass
         return self.coordinator.apply_output_control(session_identity, event)
-
-    def set_output_control_sink(
-        self, session_identity: SessionIdentity, sink: OutputControlSink | None
-    ) -> None:
-        self.coordinator.set_output_control_sink(session_identity, sink)
 
     async def close_session(self, session_identity: SessionIdentity) -> None:
         await self.coordinator.close_session(session_identity)

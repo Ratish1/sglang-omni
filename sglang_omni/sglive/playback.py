@@ -5,15 +5,18 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from sglang_omni.pipeline.session_delivery import DeliveryPacer
 from sglang_omni.pipeline.types import SessionOutputBudgetError
-from sglang_omni.proto.session import OutputChunk, SessionLimits, TimedChunk, wire_size
+from sglang_omni.proto.session import (
+    GRAPH_INPUT,
+    OutputChunk,
+    SessionLimits,
+    TimedChunk,
+    wire_size,
+)
 from sglang_omni.proto.streams import is_presentation_chunk
-
-OutputControlSink = Callable[[TimedChunk], None]
 
 
 @dataclass(kw_only=True)
@@ -29,7 +32,9 @@ class Playback:
     active_reply_origin_group_id: int | None = None
     held_turn: int | None = None
     interrupted_output: dict[int, dict[str, float]] = field(default_factory=dict)
-    output_control_sink: OutputControlSink | None = None
+    # note (ratish): The pause, resume and stop notices the client has not taken, kept only when its open asked for them; they leave before any other output.
+    notifies_output_control: bool = False
+    notices: deque[OutputChunk] = field(default_factory=deque)
     is_closed: bool = False
     # note (ratish): A pacer cuts held audio at the horizon of its release, so it releases only when its queue changed or its first held output is due, which lets at least MIN_SLICE_MS more leave.
     changed_pacers: set[str] = field(default_factory=set)
@@ -97,9 +102,10 @@ class Playback:
         self.changed_pacers.update(self.pacers)
         self.output_wake.set()
 
-    def send_output_control(self, event: TimedChunk) -> None:
-        if self.output_control_sink is not None:
-            self.output_control_sink(event)
+    def send_output_control(self, notice: OutputChunk) -> None:
+        if self.notifies_output_control:
+            self.notices.append(notice)
+            self.output_wake.set()
         else:
             pass
 
@@ -132,8 +138,10 @@ class Playback:
         return 0 < self.limits.max_output_chunks <= len(self.unpaced)
 
     def take(self, now: float) -> tuple[OutputChunk, int, str] | None:
-        """The next output for the client and its budgeted bytes and node: unpaced output first, then what a pacer released, in node order; a pacer whose released output is all taken releases at now when its queue changed or its first held output is due; None when nothing may leave."""
-        if self.unpaced:
+        """The next output for the client and its budgeted bytes and node: a notice first, then unpaced output, then what a pacer released, in node order; a pacer whose released output is all taken releases at now when its queue changed or its first held output is due; None when nothing may leave."""
+        if self.notices:
+            return self.notices.popleft(), 0, GRAPH_INPUT
+        elif self.unpaced:
             if self.is_full():
                 # note (ratish): A router waiting for room in unpaced waits on the same wake.
                 self.output_wake.set()
@@ -181,7 +189,7 @@ class Playback:
             pacer.items.clear()
             pacer.unsent.clear()
         self.held_turn = None
-        self.output_control_sink = None
+        self.notices.clear()
         self.output_bytes = 0
         self.is_closed = True
         self.output_wake.set()

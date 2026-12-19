@@ -212,6 +212,8 @@ class SessionRuntime:
             return
         elif isinstance(event, TurnFailure):
             self.fail(event.message, event.code)
+        elif isinstance(event, PlaybackControl):
+            self.enqueue_playback_control(event)
         else:
             producing_unit = unit or self.processing_unit.get()
             modalities = (
@@ -338,10 +340,6 @@ class SessionRuntime:
     ) -> bool:
         """Open the adapter and clean up if admission fails."""
         try:
-            if candidate.get("sglang", {}).get("priority_output_control", False):
-                adapter.set_playback_control_sink(self.enqueue_playback_control)
-            else:
-                pass
             await asyncio.wait_for(
                 adapter.open(self.session_id, candidate, self.emit),
                 self.limits.cleanup_timeout_s,

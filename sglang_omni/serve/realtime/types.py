@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable
 from dataclasses import asdict, dataclass
 from typing import Protocol, get_args
 
@@ -23,7 +23,7 @@ from sglang_omni.serve.realtime.constants import (
     CLOSE_REASON_SESSION_OPEN_TIMEOUT,
 )
 from sglang_omni.serve.realtime.control import ControlEvent
-from sglang_omni.serve.realtime.output import OutputEvent, PlaybackControl
+from sglang_omni.serve.realtime.output import OutputEvent
 from sglang_omni.serve.realtime.schema import (
     GrantedCapabilities,
     Interaction,
@@ -303,16 +303,10 @@ class OutputSink(Protocol):
     ) -> Awaitable[None]: ...
 
 
-PlaybackControlSink = Callable[[PlaybackControl], None]
-
-
 class InteractionAdapter:
     """Adapters override what they support; the runtime never probes for methods."""
 
     def set_limits(self, limits: RuntimeLimits) -> None:
-        pass
-
-    def set_playback_control_sink(self, sink: PlaybackControlSink | None) -> None:
         pass
 
     async def open(
