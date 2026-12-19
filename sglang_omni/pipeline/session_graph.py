@@ -74,7 +74,7 @@ from sglang_omni.sglive.recovery import OutputControlDecision, TentativeBargeInP
 
 logger = logging.getLogger(__name__)
 
-# Note (Junnan Li): A node's pending budget is a few units; a retry this short adds no audible latency.
+# How often the drain after the client's EOS looks again at what the graph still holds.
 FULL_QUEUE_RETRY_S = 0.005
 
 
@@ -408,12 +408,7 @@ class SessionGraphRunner(CoordinatorSessions):
     ) -> bool:
         """An interrupt naming a turn first drops what the Session still holds of that turn on its way to the target and from it; returns whether the event still goes to the target's owners.
 
-        The target's inbox loses the turn's chunks from other nodes other
-        than the controls about the interruption, and a later chunk of the
-        turn no longer enters the inbox; the target's pacer drops the turn's output, the client's queue
-        drops the turn's unread reply data, and the target's readers are told
-        how much of the turn's audio the connection took. The client's own
-        input stays.
+        The target's inbox loses the turn's chunks from other nodes other than the controls about the interruption, and a later chunk of the turn no longer enters the inbox; the playback drops the turn's output the client has not taken, and the target's readers are told how much of the turn's audio the client took. The client's own input stays.
         """
         if control_type(event) == INTERRUPT and event.turn is not None:
             graph.interrupted_turns.setdefault(target, set()).add(event.turn)
@@ -748,7 +743,7 @@ class SessionGraphRunner(CoordinatorSessions):
         }
         # Note (Junnan Li): Every input the append confirms, its own or a dropped one, needs an output slot before anything changes.
         dropped_inputs = Counter(
-            item.client_seq for item in oldest_inputs.values() if item is not None
+            item.client_sequence for item in oldest_inputs.values() if item is not None
         )
         confirmations = sum(
             count == graph.pending_input_done[seq]
@@ -828,13 +823,13 @@ class SessionGraphRunner(CoordinatorSessions):
             ):
                 pass
             else:
-                del graph.eos_waiting[name]
+                graph.eos_waiting.pop(name)
                 graph.inboxes[name].put(GRAPH_INPUT, eos, eos.seq, encoded_bytes)
 
     def edge_capacity(
         self, graph: SessionGraphRuntime, target: str, source: str
     ) -> int:
-        """The chunks an edge holds that the target's pump has not taken: the edge's bound and the node session's max_pending_chunks, the two bounds of its inbox and its node session's queue in series."""
+        """The chunks an edge holds that the target's pump has not taken: the edge's bound plus max_pending_chunks."""
         capacity = graph.graph.nodes[target].bound(source).capacity
         if capacity is None:
             return 2 * graph.limits.max_pending_chunks

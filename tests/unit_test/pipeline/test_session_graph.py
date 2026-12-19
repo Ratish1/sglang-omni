@@ -1181,7 +1181,7 @@ def test_a_drop_oldest_append_that_cannot_confirm_the_dropped_input_changes_noth
     assert graph.next_input == 1
     assert graph.pending_input_done == {0: 2}
     assert [
-        [item.client_seq for item in graph.inboxes[name].queued] for name in NODES
+        [item.client_sequence for item in graph.inboxes[name].queued] for name in NODES
     ] == [
         [0],
         [0],

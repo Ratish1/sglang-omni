@@ -156,9 +156,11 @@ def end_input_waits(
     waiters.clear()
 
 
-def finish_input_wait(waiters: dict[int, asyncio.Future[None]], seq: int) -> None:
+def finish_input_wait(
+    waiters: dict[int, asyncio.Future[None]], input_sequence: int
+) -> None:
     """The input's input_done entered the output: resolve the wait its append gave for it."""
-    waiter = waiters.pop(seq, None)
+    waiter = waiters.pop(input_sequence, None)
     if waiter is not None and not waiter.done():
         waiter.set_result(None)
     else:
@@ -171,7 +173,7 @@ class InboxItem:
 
     source: str
     chunk: TimedChunk
-    client_seq: int | None
+    client_sequence: int | None
     request_id: str
     encoded_bytes: int
     arrival: int
@@ -188,13 +190,17 @@ class NodeInbox:
     wake: asyncio.Event = field(default_factory=asyncio.Event)
 
     def put(
-        self, source: str, chunk: TimedChunk, client_seq: int | None, encoded_bytes: int
+        self,
+        source: str,
+        chunk: TimedChunk,
+        client_sequence: int | None,
+        encoded_bytes: int,
     ) -> None:
         self.queued.append(
             InboxItem(
                 source=source,
                 chunk=chunk,
-                client_seq=client_seq,
+                client_sequence=client_sequence,
                 request_id=f"session-{uuid.uuid4()}",
                 encoded_bytes=encoded_bytes,
                 arrival=self.next_arrival,
@@ -871,7 +877,7 @@ class CoordinatorSessions:
                         )
                 finally:
                     session.in_flight_append = None
-                    # note (ratish): An edge's count holds the item until its appends finish, as the node session's queue counted the append in flight.
+                    # note (ratish): An edge's count holds the item until its appends finish.
                     inbox.counts[item.source] -= 1
                     inbox.held_bytes -= item.encoded_bytes
                     inbox.wake.set()
@@ -902,7 +908,7 @@ class CoordinatorSessions:
             item.chunk.t_start_ms + item.chunk.duration_ms
         )
         if (
-            item.client_seq is None
+            item.client_sequence is None
             and wire_size(replace(item.chunk, seq=seq).to_dict()) > max_chunk_bytes
         ):
             for fragment, continues in fragment_chunk(item.chunk, seq, max_chunk_bytes):
@@ -919,8 +925,8 @@ class CoordinatorSessions:
         else:
             chunk = replace(item.chunk, seq=seq)
             session.next_input = seq + 1
-            if item.client_seq is not None:
-                graph.client_sequences[name][seq] = item.client_seq
+            if item.client_sequence is not None:
+                graph.client_sequences[name][seq] = item.client_sequence
             else:
                 pass
             self.emit_input_events(session, item.request_id, chunk, None, None)
