@@ -1158,17 +1158,8 @@ class CoordinatorSessions:
         session.inbox.wake.set()
         session.output_wake.set()
         graph = session.conversation
-        if graph is not None and not graph.is_closing:
-            # note (ratish): A node does not close alone: its conversation takes no more input from here on and ends with the node's error; a graph of several nodes ends as failed when one of them just ends.
-            graph.error = (
-                graph.error
-                or session.error
-                or (
-                    None
-                    if graph.graph.is_route
-                    else RuntimeError(f"graph node {session.name!r} session ended")
-                )
-            )
+        if graph is not None and graph.graph.is_route:
+            # note (ratish): A route closes with its node, so the conversation takes no more input from here on; a larger graph learns of a node's end from the node's router.
             self.begin_graph_close(graph)
         else:
             pass
