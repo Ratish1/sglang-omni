@@ -798,10 +798,6 @@ class SessionGraphRunner(CoordinatorSessions):
             pass
         if reading_nodes:
             graph.pending_input_done[chunk.seq] = len(reading_nodes)
-            if graph.graph.is_route:
-                graph.unit_readiness[chunk.seq] = (ready_timestamp_ns, ready_run_id)
-            else:
-                pass
         else:
             self.emit_graph_input_done(graph, GRAPH_INPUT, chunk)
         for name, dropped in oldest_inputs.items():
@@ -835,7 +831,9 @@ class SessionGraphRunner(CoordinatorSessions):
             graph.playback.stop_pacing()
         else:
             for name in reading_nodes:
-                self.put_client_input(graph, name, chunk, encoded_bytes)
+                self.put_client_input(
+                    graph, name, chunk, encoded_bytes, ready_timestamp_ns, ready_run_id
+                )
             if chunk.eos:
                 # note (ratish): A route's input ends by modality, and its first EOS ends the pacing of what the client has yet to take.
                 graph.playback.stop_pacing()
@@ -876,16 +874,15 @@ class SessionGraphRunner(CoordinatorSessions):
         name: str,
         chunk: TimedChunk,
         encoded_bytes: int,
+        ready_timestamp_ns: int | None = None,
+        ready_run_id: str | None = None,
     ) -> None:
-        """Give a client input to a node's inbox. A route's node numbers its input as the client does, so the unit is admitted here; a node of a larger graph admits it at its own seq when its pump takes it."""
+        """Give a client input to a node's inbox. A route's node numbers its input as the client does, so the unit is admitted here, with the readiness its append carried; a node of a larger graph admits it at its own seq when its pump takes it."""
         node = graph.nodes[name]
         item = node.inbox.put(GRAPH_INPUT, chunk, chunk.seq, encoded_bytes)
         if graph.graph.is_route:
             self.emit_input_events(
-                node,
-                item.request_id,
-                chunk,
-                *graph.unit_readiness.pop(chunk.seq, (None, None)),
+                node, item.request_id, chunk, ready_timestamp_ns, ready_run_id
             )
         else:
             pass

@@ -284,10 +284,6 @@ class SessionGraphRuntime:
     edge_capacities: dict[tuple[str, str], int] = field(default_factory=dict)
     pending_input_done: dict[int, int] = field(default_factory=dict)
     input_waiters: dict[int, asyncio.Future[None]] = field(default_factory=dict)
-    # note (ratish): The profiler's readiness of a route's client input, from its append until it enters the node's inbox.
-    unit_readiness: dict[int, tuple[int | None, str | None]] = field(
-        default_factory=dict
-    )
     output_end_ms: float = 0.0
     reply_start_ms: float = 0.0
     open_turns: set[int] = field(default_factory=set)
