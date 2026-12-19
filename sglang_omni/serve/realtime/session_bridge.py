@@ -14,6 +14,7 @@ import numpy as np
 
 from sglang_omni.admission import ContextExhaustedError, SessionCapacityExhaustedError
 from sglang_omni.client.client import Client
+from sglang_omni.profiler import nvtx_marks as marks
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import (
     DEFAULT_IDLE_TIMEOUT_S,
@@ -342,13 +343,17 @@ class SessionBridge(InteractionAdapter):
         """Append the next input; a unit's audio carries the unit's readiness for the profiler and the future the unit's process waits on."""
         assert self.session_identity is not None
         ready = unit.ready_observation if unit is not None else None
-        await self.client.append_session(
-            self.session_identity,
-            chunk,
-            ready_timestamp_ns=ready.timestamp_ns if ready is not None else None,
-            ready_run_id=ready.run_id if ready is not None else None,
-            done=self.input_done if unit is not None else None,
-        )
+        append_span = marks.start("unit.append")
+        try:
+            await self.client.append_session(
+                self.session_identity,
+                chunk,
+                ready_timestamp_ns=ready.timestamp_ns if ready is not None else None,
+                ready_run_id=ready.run_id if ready is not None else None,
+                done=self.input_done if unit is not None else None,
+            )
+        finally:
+            marks.stop(append_span)
         self.next_input_sequence += 1
 
     async def process(self, unit: Unit) -> int:
@@ -470,6 +475,11 @@ class SessionBridge(InteractionAdapter):
                 return None
             try:
                 output = self.take_session_output()
+                if output is not None:
+                    marks.end("out.transit", id(output.payload))
+                    marks.end("transit.client", id(output.payload))
+                else:
+                    pass
                 if output is None:
                     return None
                 elif output.kind != "input_done":
@@ -508,6 +518,7 @@ class SessionBridge(InteractionAdapter):
                     return TurnFailure("server_error", code, str(exc)), None
         return self.ready_outputs.popleft()
 
+    @marks.traced("adapter.project")
     def project(self, output: OutputChunk) -> list[OutputEvent]:
         projection = self.projections.get((output.modality, output.format))
         if projection is None:

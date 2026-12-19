@@ -17,6 +17,7 @@ import msgpack
 from sglang_omni.admission import QueueFullError
 from sglang_omni.pipeline.replicas import assign_replica_bindings
 from sglang_omni.pipeline.types import SessionIdleTimeoutError, SessionOutputBudgetError
+from sglang_omni.profiler import nvtx_marks as marks
 from sglang_omni.profiler.duplex_events import (
     emit_session_output_event,
     emit_session_unit_event,
@@ -213,6 +214,7 @@ class NodeInbox:
             arrival=self.next_arrival,
         )
         self.queued.append(item)
+        marks.begin("coord.inbox_wait", item.request_id)
         self.next_arrival += 1
         self.counts[source] += 1
         self.held_bytes += encoded_bytes
@@ -551,6 +553,7 @@ class CoordinatorSessions:
         else:
             return bindings, owners
 
+    @marks.traced("coord.append")
     async def append_session(
         self,
         session_identity: SessionIdentity,
@@ -638,6 +641,7 @@ class CoordinatorSessions:
                 self.owned_session_task(self.close_session_state(session))
             )
 
+    @marks.traced("coord.emit_output")
     def emit_session_output(
         self,
         session: Session,
@@ -649,6 +653,10 @@ class CoordinatorSessions:
     ) -> None:
         if session.is_closing:
             return
+        else:
+            pass
+        if kind == "data" and chunk.payload:
+            marks.begin("out.transit", id(chunk.payload))
         else:
             pass
         output = OutputChunk(
@@ -757,6 +765,8 @@ class CoordinatorSessions:
                 else:
                     pass
                 inbox.queued.popleft()
+                marks.end("coord.inbox_wait", item.request_id)
+                pump_span = marks.start("coord.pump.append")
                 try:
                     for chunk, continues, request_id in self.take_input(session, item):
                         session.in_flight_append = "accepted"
@@ -786,6 +796,7 @@ class CoordinatorSessions:
                             kind="input_done",
                         )
                 finally:
+                    marks.stop(pump_span)
                     session.in_flight_append = None
                     # note (ratish): An edge's count holds the item until its appends finish.
                     inbox.counts[item.source] -= 1
