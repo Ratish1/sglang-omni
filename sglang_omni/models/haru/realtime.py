@@ -131,8 +131,19 @@ class HaruRealtimeAdapter(SessionBridge):
         for event in self.initial_events:
             yield event, None
         self.initial_events.clear()
-        async for produced in self.output_stream:
-            yield produced
+        async for event, unit in self.output_stream:
+            if (
+                isinstance(event, UnitRead)
+                and unit is not None
+                and unit.eos
+                and self.response.response_id is not None
+            ):
+                # The model's stream has no end of its own, so the reply open at the input's end ends here.
+                for finished in self.response.finish("completed", "stop"):
+                    yield finished, unit
+            else:
+                pass
+            yield event, unit
 
     async def process(self, unit: Unit) -> int:
         self.first_unit_appended.set()
