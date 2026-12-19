@@ -85,6 +85,71 @@ class HaruSessionState:
     has_spoken: bool = False
     quiet_frames: int = 0
 
+    def voice_frame(
+        self, text: str, pcm: np.ndarray, frame_duration_ms: float
+    ) -> tuple[TimedChunk, ...]:
+        """The chunks of the output frame at frame_index: the start of a reply when none is open, the frame, and the end of the reply once the audio has been quiet for 2 s after speech."""
+        t_start_ms = self.frame_index * frame_duration_ms
+        frames: list[TimedChunk] = []
+        if not self.is_turn_open:
+            self.turn += 1
+            self.is_turn_open = True
+            frames.append(
+                TimedChunk(
+                    CONTROL,
+                    t_start_ms,
+                    0,
+                    self.frame_index,
+                    {"type": TURN_STARTED},
+                    format=SESSION_CONTROL,
+                    turn=self.turn,
+                )
+            )
+        else:
+            pass
+        frames.append(
+            TimedChunk(
+                modality="audio",
+                t_start_ms=t_start_ms,
+                duration_ms=frame_duration_ms,
+                seq=self.frame_index,
+                payload={"text": text, "pcm": pcm.tobytes()},
+                format=VOICE_UNIT,
+                turn=self.turn,
+            )
+        )
+        if text:
+            self.has_spoken = True
+            self.quiet_frames = 0
+        elif (
+            float(np.sqrt(np.mean(np.square(pcm.astype(np.float32)))))
+            >= QUIET_FRAME_RMS
+        ):
+            self.quiet_frames = 0
+        elif self.has_spoken:
+            self.quiet_frames += 1
+        else:
+            pass
+        if self.quiet_frames == TURN_END_QUIET_FRAMES:
+            # note (Haoling Pu): The audio stream goes on in the next reply, so the pause reason tells a client to keep playing what it has buffered.
+            frames.append(
+                TimedChunk(
+                    CONTROL,
+                    t_start_ms + frame_duration_ms,
+                    0,
+                    self.frame_index,
+                    {"type": TURN_DONE, TURN_END_REASON: "pause"},
+                    format=SESSION_CONTROL,
+                    turn=self.turn,
+                )
+            )
+            self.is_turn_open = False
+            self.has_spoken = False
+            self.quiet_frames = 0
+        else:
+            pass
+        return tuple(frames)
+
 
 @dataclass(kw_only=True)
 class HaruRequestData(SGLangARRequestData):
@@ -279,67 +344,9 @@ class HaruModelRunner(ModelRunner):
                 state.dry_state.update(token_id)
             else:
                 pass
-            text = state.detokenizer.push(token_id)
-            t_start_ms = state.frame_index * frame_duration_ms
-            frames: list[TimedChunk] = []
-            if not state.is_turn_open:
-                state.turn += 1
-                state.is_turn_open = True
-                frames.append(
-                    TimedChunk(
-                        CONTROL,
-                        t_start_ms,
-                        0,
-                        state.frame_index,
-                        {"type": TURN_STARTED},
-                        format=SESSION_CONTROL,
-                        turn=state.turn,
-                    )
-                )
-            else:
-                pass
-            frames.append(
-                TimedChunk(
-                    modality="audio",
-                    t_start_ms=t_start_ms,
-                    duration_ms=frame_duration_ms,
-                    seq=state.frame_index,
-                    payload={"text": text, "pcm": pcm.tobytes()},
-                    format=VOICE_UNIT,
-                    turn=state.turn,
-                )
+            request.data.frames = state.voice_frame(
+                state.detokenizer.push(token_id), pcm, frame_duration_ms
             )
-            if text:
-                state.has_spoken = True
-                state.quiet_frames = 0
-            elif (
-                float(np.sqrt(np.mean(np.square(pcm.astype(np.float32)))))
-                >= QUIET_FRAME_RMS
-            ):
-                state.quiet_frames = 0
-            elif state.has_spoken:
-                state.quiet_frames += 1
-            else:
-                pass
-            if state.quiet_frames == TURN_END_QUIET_FRAMES:
-                # note (Haoling Pu): The audio stream goes on in the next reply, so the pause reason tells a client to keep playing what it has buffered.
-                frames.append(
-                    TimedChunk(
-                        CONTROL,
-                        t_start_ms + frame_duration_ms,
-                        0,
-                        state.frame_index,
-                        {"type": TURN_DONE, TURN_END_REASON: "pause"},
-                        format=SESSION_CONTROL,
-                        turn=state.turn,
-                    )
-                )
-                state.is_turn_open = False
-                state.has_spoken = False
-                state.quiet_frames = 0
-            else:
-                pass
-            request.data.frames = tuple(frames)
             state.frame_index += 1
         result.next_token_ids = torch.cat(tokens)
 
