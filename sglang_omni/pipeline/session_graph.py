@@ -352,9 +352,9 @@ class SessionGraphRunner(CoordinatorSessions):
         targets = graph.graph.control_targets(GRAPH_INPUT, control_type(event))
         if graph.is_closing:
             raise RuntimeError("session is closing")
-        elif stages is not None:
+        elif stages is not None and len(graph.graph.nodes) > 1:
             raise ValueError("a graph delivers a control along its control edges")
-        elif not targets:
+        elif stages is None and not targets:
             raise ValueError(
                 f"no node takes the control {control_type(event)!r} from {GRAPH_INPUT!r}"
             )
@@ -368,23 +368,49 @@ class SessionGraphRunner(CoordinatorSessions):
             self.apply_output_control(graph.session_identity, event)
         else:
             pass
-        for target, edge in targets:
-            if (
-                control_type(event) == INTERRUPT
-                and target == graph.graph.reply_owner
-                and edge.source == GRAPH_INPUT
+        if len(graph.graph.nodes) == 1:
+            # note (ratish): A graph of one node is a route, so a client control follows the input accepted before it, which may still wait in the inbox.
+            (inbox,) = graph.inboxes.values()
+            next_input = graph.next_input
+            while any(
+                item.client_sequence is not None and item.client_sequence < next_input
+                for item in inbox.queued
             ):
-                await self.control_session(
-                    graph.nodes[target],
-                    event,
-                    should_preempt=False,
-                    is_ordered=True,
-                    preempted_request_ids=(),
-                )
-            else:
-                await self.control_edge(
-                    graph, target, edge, event, should_preempt=should_preempt
-                )
+                if graph.is_closing:
+                    raise RuntimeError("session is closing")
+                else:
+                    inbox.wake.clear()
+                    await inbox.wake.wait()
+        else:
+            pass
+        if stages is not None:
+            # note (ratish): A graph of one node is a route, so a control for named stages reaches them on its node.
+            (node,) = graph.nodes.values()
+            await self.control_session(
+                node,
+                event,
+                stages=stages,
+                should_preempt=should_preempt,
+                is_ordered=True,
+            )
+        else:
+            for target, edge in targets:
+                if (
+                    control_type(event) == INTERRUPT
+                    and target == graph.graph.reply_owner
+                    and edge.source == GRAPH_INPUT
+                ):
+                    await self.control_session(
+                        graph.nodes[target],
+                        event,
+                        should_preempt=False,
+                        is_ordered=True,
+                        preempted_request_ids=(),
+                    )
+                else:
+                    await self.control_edge(
+                        graph, target, edge, event, should_preempt=should_preempt
+                    )
 
     async def control_edge(
         self,
@@ -702,6 +728,9 @@ class SessionGraphRunner(CoordinatorSessions):
         self,
         graph: SessionGraphRuntime,
         chunk: TimedChunk,
+        *,
+        ready_timestamp_ns: int | None = None,
+        ready_run_id: str | None = None,
         done: asyncio.Future[None] | None = None,
     ) -> int:
         """Hand client input to every node reading it; rejected input keeps its seq, and done waits for an accepted input as append_session says."""
@@ -764,6 +793,10 @@ class SessionGraphRunner(CoordinatorSessions):
             pass
         if reading_nodes:
             graph.pending_input_done[chunk.seq] = len(reading_nodes)
+            if len(graph.graph.nodes) == 1:
+                graph.unit_readiness[chunk.seq] = (ready_timestamp_ns, ready_run_id)
+            else:
+                pass
         else:
             self.emit_graph_input_done(graph, GRAPH_INPUT, chunk)
         for name, dropped in oldest_inputs.items():
@@ -924,6 +957,14 @@ class SessionGraphRunner(CoordinatorSessions):
                         ),
                     )
                 continue
+            elif len(graph.graph.nodes) == 1:
+                # note (ratish): A graph of one node is a route, so its output keeps the client input that produced it.
+                output = replace(
+                    output,
+                    input_seq=graph.client_sequences[name].get(
+                        output.input_seq, max(graph.next_input - 1, 0)
+                    ),
+                )
             else:
                 pass
             chunk = output_chunk(output)
@@ -1100,7 +1141,11 @@ class SessionGraphRunner(CoordinatorSessions):
         return replace(
             output,
             session_identity=graph.session_identity,
-            input_seq=max(graph.next_input - 1, 0),
+            input_seq=(
+                output.input_seq
+                if len(graph.graph.nodes) == 1
+                else max(graph.next_input - 1, 0)
+            ),
         )
 
     def filter_tentative_barge_in_metadata(
@@ -1163,6 +1208,7 @@ class SessionGraphRunner(CoordinatorSessions):
         graph.pending_input_done[chunk.seq] -= 1
         if graph.pending_input_done[chunk.seq] == 0:
             del graph.pending_input_done[chunk.seq]
+            graph.unit_readiness.pop(chunk.seq, None)
             if chunk.eos:
                 graph.drain_task = asyncio.create_task(
                     self.drain_graph(graph, name, chunk)

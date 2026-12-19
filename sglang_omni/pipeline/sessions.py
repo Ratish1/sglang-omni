@@ -286,6 +286,10 @@ class SessionGraphRuntime:
     client_sequences: dict[str, dict[int, int]] = field(default_factory=dict)
     pending_input_done: dict[int, int] = field(default_factory=dict)
     input_waiters: dict[int, asyncio.Future[None]] = field(default_factory=dict)
+    # note (ratish): The profiler's readiness of each client input of a graph of one node, until the input is confirmed.
+    unit_readiness: dict[int, tuple[int | None, str | None]] = field(
+        default_factory=dict
+    )
     output_end_ms: float = 0.0
     reply_start_ms: float = 0.0
     open_turns: set[int] = field(default_factory=set)
@@ -588,7 +592,13 @@ class CoordinatorSessions:
         """
         graph = self.graphs.get(session_identity.id)
         if graph is not None and graph.session_identity == session_identity:
-            return self.append_graph(graph, chunk, done=done)
+            return self.append_graph(
+                graph,
+                chunk,
+                ready_timestamp_ns=ready_timestamp_ns,
+                ready_run_id=ready_run_id,
+                done=done,
+            )
         else:
             pass
         session = self.get_session(session_identity)
@@ -925,11 +935,16 @@ class CoordinatorSessions:
         else:
             chunk = replace(item.chunk, seq=seq)
             session.next_input = seq + 1
-            if item.client_sequence is not None:
-                graph.client_sequences[name][seq] = item.client_sequence
+            if item.client_sequence is None:
+                ready_timestamp_ns, ready_run_id = None, None
             else:
-                pass
-            self.emit_input_events(session, item.request_id, chunk, None, None)
+                graph.client_sequences[name][seq] = item.client_sequence
+                ready_timestamp_ns, ready_run_id = graph.unit_readiness.get(
+                    item.client_sequence, (None, None)
+                )
+            self.emit_input_events(
+                session, item.request_id, chunk, ready_timestamp_ns, ready_run_id
+            )
             yield chunk, False, item.request_id
 
     def fail_session(self, session: Session, error: BaseException) -> None:
