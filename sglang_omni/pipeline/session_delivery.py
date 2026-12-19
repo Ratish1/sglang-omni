@@ -60,8 +60,7 @@ class DeliveryPacer:
     offer queues an output and release returns what may leave now, in
     order, contiguous audio of one turn joined into chunks of at most the
     lead; the deliverer keeps what it has not yet handed on in unsent.
-    wake is set whenever the queue changes, and wait returns on it or
-    once the first held chunk may leave.
+    wake is set whenever the queue changes.
     """
 
     def __init__(self, lead_ms: float, wake: asyncio.Event) -> None:
@@ -281,13 +280,3 @@ class DeliveryPacer:
             - now,
             0,
         )
-
-    async def wait(self) -> None:
-        loop = asyncio.get_running_loop()
-        delay_s = self.delay_s(loop.time())
-        if delay_s is not None and not self.wake.is_set():
-            timer = loop.call_later(delay_s, self.wake.set)
-            await self.wake.wait()
-            timer.cancel()
-        else:
-            await self.wake.wait()

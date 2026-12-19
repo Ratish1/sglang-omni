@@ -63,6 +63,9 @@ from sglang_omni.sglive.recovery import TentativeBargeInPolicy
 
 logger = logging.getLogger(__name__)
 
+# The name of a route's one pacer in its playback.
+ROUTE = "route"
+
 
 class SessionStreamHandler(Protocol):
     def __call__(self, message: StreamMessage) -> None: ...
@@ -227,7 +230,8 @@ class Session:
     submitted_appends: dict[str, TimedChunk] = field(default_factory=dict)
     outputs: deque[tuple[OutputChunk, int]] = field(default_factory=deque)
     output_bytes: int = 0
-    pacer: DeliveryPacer | None = None
+    # note (ratish): What the client of a route takes; a node of a graph publishes through its graph's playback.
+    playback: Playback | None = None
     next_input: int = 0
     next_output: int = 0
     next_delivered: int = 0
@@ -430,12 +434,7 @@ class CoordinatorSessions:
                         limits=(
                             limits
                             if client_output_bytes is None
-                            # note (ratish): No count bounds what waits for such a client; an output is at least a byte, so the byte budget is the count's bound too.
-                            else replace(
-                                limits,
-                                max_output_chunks=client_output_bytes,
-                                max_output_bytes=client_output_bytes,
-                            )
+                            else replace(limits, max_output_bytes=client_output_bytes)
                         ),
                         session_id=session_id,
                     )
@@ -482,7 +481,13 @@ class CoordinatorSessions:
             is_node=is_node,
         )
         if not is_node:
-            session.pacer = DeliveryPacer(self.max_output_lead_ms, session.output_wake)
+            session.playback = Playback(
+                limits=session.limits,
+                output_wake=session.output_wake,
+                pacers={
+                    ROUTE: DeliveryPacer(self.max_output_lead_ms, session.output_wake)
+                },
+            )
         else:
             pass
         self.next_open_index += 1
@@ -620,8 +625,8 @@ class CoordinatorSessions:
             ready_timestamp_ns,
             ready_run_id,
         )
-        if chunk.eos and session.pacer is not None:
-            session.pacer.end_input()
+        if chunk.eos and session.playback is not None:
+            session.playback.stop_pacing()
         else:
             pass
         return chunk.seq
@@ -671,35 +676,32 @@ class CoordinatorSessions:
         session.has_output_consumer = True
         loop = asyncio.get_running_loop()
         try:
-            while True:
-                session.output_wake.clear()
-                if session.pacer is None:
+            while not session.is_closed:
+                if session.playback is None:
+                    session.output_wake.clear()
                     while session.outputs and not session.is_closing:
                         output, size = session.outputs.popleft()
                         session.output_bytes -= size
                         yield output
-                else:
-                    while session.outputs and not session.is_closing:
-                        output, size = session.outputs.popleft()
-                        session.output_bytes -= session.pacer.offer(output, size)
-                    session.pacer.unsent.extend(session.pacer.release(loop.time()))
-                    while session.pacer.unsent and not session.is_closing:
-                        output, size = session.pacer.unsent.popleft()
-                        session.output_bytes -= size
-                        self.return_turn_end(session.session_identity, output)
-                        seq = session.next_delivered
-                        session.next_delivered += 1
-                        yield replace(output, seq=seq)
-                if session.is_closed:
-                    if session.error is not None:
-                        raise session.error
+                    if not session.is_closed:
+                        await session.output_wake.wait()
                     else:
                         pass
-                    return
-                elif session.pacer is None or session.is_closing:
+                elif session.is_closing:
+                    session.output_wake.clear()
                     await session.output_wake.wait()
+                elif (item := session.playback.take(loop.time())) is None:
+                    await session.playback.wait()
                 else:
-                    await session.pacer.wait()
+                    output, size, name = item
+                    session.playback.sent(name, output, size)
+                    self.return_turn_end(session.session_identity, output)
+                    yield replace(output, seq=session.next_delivered)
+                    session.next_delivered += 1
+            if session.error is not None:
+                raise session.error
+            else:
+                return
         finally:
             session.has_output_consumer = False
             await asyncio.shield(
@@ -779,10 +781,18 @@ class CoordinatorSessions:
         else:
             pass
         size = wire_size(output.to_dict())
-        if (
-            len(session.outputs) >= session.limits.max_output_chunks
-            or session.output_bytes + size > session.limits.max_output_bytes
-        ):
+        playback = session.playback
+        if playback is None:
+            is_over_budget = (
+                len(session.outputs) >= session.limits.max_output_chunks
+                or session.output_bytes + size > session.limits.max_output_bytes
+            )
+        else:
+            # note (ratish): A route's outputs wait in its pacer, which holds a reply's audio for its real time, so their bytes are bounded and their count is not.
+            is_over_budget = (
+                playback.output_bytes + size > session.limits.max_output_bytes
+            )
+        if is_over_budget:
             raise SessionOutputBudgetError()
         else:
             pass
@@ -795,10 +805,13 @@ class CoordinatorSessions:
                 session_identity=session.session_identity,
                 input_chunk=chunk,
             )
-        session.outputs.append((output, size))
-        session.output_bytes += size
+        if playback is None:
+            session.outputs.append((output, size))
+            session.output_bytes += size
+            session.output_wake.set()
+        else:
+            playback.offer(ROUTE, output, playback.pacers[ROUTE], size)
         session.next_output += 1
-        session.output_wake.set()
         if kind == "input_done":
             finish_input_wait(session.input_waiters, input_seq)
         else:
@@ -974,8 +987,8 @@ class CoordinatorSessions:
         session = self.get_session(session_identity)
         if session.is_closing or session.is_closed:
             raise RuntimeError("session is closing")
-        elif control_type(event) == INTERRUPT and session.pacer is not None:
-            session.output_bytes -= session.pacer.purge(event.turn)
+        elif control_type(event) == INTERRUPT and session.playback is not None:
+            session.playback.clear_turn(ROUTE, event)
         else:
             pass
         owners = [
@@ -1229,12 +1242,11 @@ class CoordinatorSessions:
         session.is_closing = True
         # Note (Junnan Li): Close fences output like cancel; queued data is dropped, not drained.
         session.outputs.clear()
-        if session.pacer is not None:
-            session.pacer.items.clear()
-            session.pacer.unsent.clear()
+        session.output_bytes = 0
+        if session.playback is not None:
+            session.playback.close()
         else:
             pass
-        session.output_bytes = 0
         session.inbox.wake.set()
         session.output_wake.set()
 

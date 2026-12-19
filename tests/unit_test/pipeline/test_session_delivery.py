@@ -18,6 +18,7 @@ from sglang_omni.proto.session import (
     OutputChunk,
     SessionGraph,
     SessionIdentity,
+    SessionLimits,
     SessionNode,
     TimedChunk,
 )
@@ -25,6 +26,7 @@ from sglang_omni.proto.streams import PCM_F32, control_type
 from sglang_omni.serve.realtime.output_buffer import OutputBuffer
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import RuntimeLimits
+from sglang_omni.sglive.playback import Playback
 from tests.unit_test.fixtures.session_client import FakeSessionClient
 from tests.unit_test.fixtures.session_outputs import control_chunk
 from tests.unit_test.fixtures.session_pipeline import (
@@ -79,6 +81,12 @@ def confirmation(seq: int, t_start_ms: float) -> OutputChunk:
 @pytest.fixture
 def pacer() -> DeliveryPacer:
     return DeliveryPacer(LEAD_MS, asyncio.Event())
+
+
+def playback_of(pacer: DeliveryPacer) -> Playback:
+    return Playback(
+        limits=SessionLimits(), output_wake=pacer.wake, pacers={"node": pacer}
+    )
 
 
 def offer_reply(
@@ -217,7 +225,7 @@ async def test_a_held_only_pacer_waits_for_resume_without_repeating_its_timer(pa
     pacer.offer(audio(0), 3300)
     assert pacer.release(100.0) == []
 
-    waiting = asyncio.create_task(pacer.wait())
+    waiting = asyncio.create_task(playback_of(pacer).wait())
     await asyncio.sleep(0)
     assert not waiting.done()
     pacer.resume(1, 101.0)
@@ -313,7 +321,7 @@ async def test_the_pacer_wakes_when_the_held_audio_may_leave():
     pacer.offer(output(0, 200, bytes(6400), "pcm16"), 6600)
     started_at = loop.time()
     assert labels(pacer.release(started_at)) == ["turn.started", "pcm16"]
-    await asyncio.wait_for(pacer.wait(), 1)
+    await asyncio.wait_for(playback_of(pacer).wait(), 1)
     waited_s = loop.time() - started_at
     assert 0.03 <= waited_s < 0.5
     (slice_,) = pacer.release(loop.time())
