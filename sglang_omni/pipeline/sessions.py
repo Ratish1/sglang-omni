@@ -175,7 +175,7 @@ def finish_input_wait(
         pass
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(kw_only=True, slots=True)
 class InboxItem:
     """An input a session has not taken: its source, the client seq it carries, its request id, its wire bytes against max_pending_bytes, and its arrival number, which places it against the session's waiting controls."""
 
