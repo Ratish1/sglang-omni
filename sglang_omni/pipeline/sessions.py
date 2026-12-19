@@ -626,6 +626,8 @@ class CoordinatorSessions:
                 while session.outputs and not session.is_closing:
                     output, size = session.outputs.popleft()
                     session.output_bytes -= size
+                    marks.end("transit.node_queue", id(output.payload))
+                    marks.begin("transit.route", id(output.payload))
                     yield output
                 if not session.is_closed:
                     await session.output_wake.wait()
@@ -657,6 +659,7 @@ class CoordinatorSessions:
             pass
         if kind == "data" and chunk.payload:
             marks.begin("out.transit", id(chunk.payload))
+            marks.begin("transit.node_queue", id(chunk.payload))
         else:
             pass
         output = OutputChunk(
