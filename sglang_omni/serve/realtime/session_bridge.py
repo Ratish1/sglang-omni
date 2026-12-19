@@ -475,7 +475,7 @@ class SessionBridge(InteractionAdapter):
                             yield event, unit
                     else:
                         pass
-                    yield UnitRead(), None
+                    yield UnitRead(), unit
                 else:
                     pass
             if not self.is_closing:

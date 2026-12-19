@@ -15,6 +15,8 @@ DECODE_STAGE = "decode"
 TALKER_STAGE = "talker"
 CODE2WAV_STAGE = "code2wav"
 REFERENCE_STAGE = "reference"
+# The one function the duplex model calls: it hands a task to the client.
+DELEGATE_FUNCTION_NAME = "delegate"
 
 
 def output_modalities(request: OmniRequest) -> set[str] | None:

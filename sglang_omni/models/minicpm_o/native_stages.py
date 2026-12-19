@@ -55,13 +55,26 @@ from sglang_omni.models.minicpm_o.native_config import (
     DEFAULT_WINDOW_SETTINGS,
     MiniCPMODuplexWindow,
 )
+from sglang_omni.models.minicpm_o.routing import DELEGATE_FUNCTION_NAME
 from sglang_omni.models.weight_loader import resolve_model_path
 from sglang_omni.platforms.npu import validate_npu_graph_environment
 from sglang_omni.preprocessing.audio import AudioMediaIO
 from sglang_omni.preprocessing.cache_key import hash_bytes
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import ResourceUsage, SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import PCM16_BYTES_PER_SAMPLE
+from sglang_omni.proto.streams import (
+    AUDIO,
+    CONTROL,
+    PCM16_BYTES_PER_SAMPLE,
+    REPLY_TRUNCATED,
+    SESSION_CONTROL,
+    TOOL,
+    TOOL_CALL,
+    TURN_DONE,
+    TURN_END_REASON,
+    TURN_STARTED,
+    VOICE_UNIT,
+)
 from sglang_omni.scheduling.omni_scheduler import OmniScheduler
 from sglang_omni.scheduling.session import (
     BatchedSessionHooks,
@@ -313,6 +326,9 @@ class SpeechState:
     session_id: str
     clock_ms: float = 0
     turn: int = 0
+    # A turn opens at its first unit that says or hands off something.
+    is_turn_open: bool = False
+    call_count: int = 0
 
 
 def vocoder_runs_unit(payload: StagePayload, chunk: TimedChunk) -> bool:
@@ -369,7 +385,6 @@ class SpeechHooks(BatchedSessionHooks):
     ) -> None:
         chunk, context = append.chunk, append.context
         state = self.states[context.session_identity]
-        talker_result = append.payload.data
         pcm = b""
         if isinstance(waveform, bytes):
             pcm = waveform
@@ -379,35 +394,85 @@ class SpeechHooks(BatchedSessionHooks):
         else:
             pass
         duration_ms = (len(pcm) // PCM16_BYTES_PER_SAMPLE) * 1000 / OUTPUT_SAMPLE_RATE
+        if (text or pcm or delegates) and not state.is_turn_open:
+            state.is_turn_open = True
+            context.emit(
+                TimedChunk(
+                    CONTROL,
+                    state.clock_ms,
+                    0,
+                    chunk.seq,
+                    {"type": TURN_STARTED},
+                    format=SESSION_CONTROL,
+                    turn=state.turn,
+                )
+            )
+        else:
+            pass
         context.emit(
             TimedChunk(
-                "voice",
+                AUDIO,
                 state.clock_ms,
                 duration_ms,
                 chunk.seq,
-                dict(
-                    text=text,
-                    pcm=pcm,
-                    end_of_turn=end_of_turn,
-                    is_listen=(
-                        None
-                        if chunk.eos and chunk.duration_ms == 0
-                        else talker_result["is_listen"]
-                    ),
-                    model_end_of_turn=end_of_turn,
-                    is_speech_cut=is_speech_cut,
-                    is_partial_unit=is_partial_unit,
-                    delegates=delegates,
-                ),
+                {"text": text, "pcm": pcm, "is_partial": is_partial_unit},
+                format=VOICE_UNIT,
                 eos=eos,
                 turn=state.turn,
             )
         )
         state.clock_ms += duration_ms
-        if end_of_turn:
-            state.turn += 1
+        if delegates:
+            calls = []
+            for task in delegates:
+                calls.append(
+                    {
+                        "id": f"{state.session_id}-call-{state.call_count}",
+                        "name": DELEGATE_FUNCTION_NAME,
+                        "arguments": {"task": task},
+                    }
+                )
+                state.call_count += 1
+            context.emit(
+                TimedChunk(
+                    TOOL,
+                    state.clock_ms,
+                    0,
+                    chunk.seq,
+                    {"calls": calls},
+                    format=TOOL_CALL,
+                    turn=state.turn,
+                )
+            )
         else:
             pass
+        if not end_of_turn:
+            return
+        else:
+            pass
+        if state.is_turn_open:
+            state.is_turn_open = False
+            # A reply whose speech the talker's budget or the input's end cut is truncated.
+            if not is_speech_cut:
+                end_fields = {}
+            elif eos:
+                end_fields = {REPLY_TRUNCATED: True, TURN_END_REASON: "input_end"}
+            else:
+                end_fields = {REPLY_TRUNCATED: True}
+            context.emit(
+                TimedChunk(
+                    CONTROL,
+                    state.clock_ms,
+                    0,
+                    chunk.seq,
+                    {"type": TURN_DONE, **end_fields},
+                    format=SESSION_CONTROL,
+                    turn=state.turn,
+                )
+            )
+        else:
+            pass
+        state.turn += 1
 
     def append_batch(self, appends: list[SessionAppend]) -> list[StagePayload]:
         for append in appends:
