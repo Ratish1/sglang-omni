@@ -1436,7 +1436,7 @@ def paced_speaker_runtime(
         ),
         client_sequences={name: {} for name in nodes},
     )
-    register_nodes(runner, graph, "speaker")
+    register_nodes(runner, graph)
     return graph
 
 
@@ -1464,9 +1464,7 @@ def output_control_runtime(
     graph.graph = replace(graph.graph, nodes=nodes, reply_owner="dialog")
     graph.playback.limits = SessionLimits(max_output_chunks=max_output_chunks)
     runner.graphs[graph.session_identity.id] = graph
-    dialog = graph.nodes["dialog"]
-    register_nodes(runner, graph, "dialog")
-    return graph, dialog
+    return graph, graph.nodes["dialog"]
 
 
 def attach_tentative_barge_in_sources(
