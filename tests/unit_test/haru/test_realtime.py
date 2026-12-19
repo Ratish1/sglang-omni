@@ -102,8 +102,8 @@ async def test_prompt_is_prefilled_before_session_updated(speak_first: bool) -> 
                 pass
             async with asyncio.timeout(5):
                 assert isinstance((await anext(outputs)).event, ResponseStarted)
-                assert isinstance((await anext(outputs)).event, AudioDelta)
                 transcript = (await anext(outputs)).event
+                assert isinstance((await anext(outputs)).event, AudioDelta)
             assert isinstance(transcript, TextDelta) and transcript.text == "hello"
             if speak_first:
                 assert len(coordinator.appended) == 1
@@ -134,8 +134,8 @@ async def test_cancelling_an_in_flight_frame_only_ends_the_current_reply() -> No
             assert isinstance((await anext(outputs)).event, Updated)
             first_response = (await anext(outputs)).event
             assert isinstance(first_response, ResponseStarted)
-            assert isinstance((await anext(outputs)).event, AudioDelta)
             assert isinstance((await anext(outputs)).event, TextDelta)
+            assert isinstance((await anext(outputs)).event, AudioDelta)
 
             await runtime.append(FRAME_PCM, 0, None, "first_input")
             await coordinator.delayed_output.wait()
@@ -202,8 +202,8 @@ async def test_a_response_past_the_default_text_limit_keeps_the_session_open() -
             )
             assert isinstance((await anext(outputs)).event, Updated)
             assert isinstance((await anext(outputs)).event, ResponseStarted)
-            assert isinstance((await anext(outputs)).event, AudioDelta)
             transcript = (await anext(outputs)).event
+            assert isinstance((await anext(outputs)).event, AudioDelta)
             assert isinstance(transcript, TextDelta) and transcript.text == text
 
             await runtime.append(FRAME_PCM, 0, None, "next_input")
