@@ -168,10 +168,14 @@ async def warm_up(
     max_sessions = pipeline_config.max_sessions
 
     async def discard_output(event: OutputEvent, unit: Unit | None = None) -> None:
-        if isinstance(event, TurnFailure):
-            raise RuntimeError(event.message)
-        else:
-            pass
+        pass
+
+    async def read_output(adapter: MagentaRT3RealtimeAdapter) -> None:
+        async for event, _ in adapter.outputs():
+            if isinstance(event, TurnFailure):
+                raise RuntimeError(event.message)
+            else:
+                pass
 
     session: SessionConfiguration = {
         "audio": {
@@ -187,6 +191,7 @@ async def warm_up(
         for _ in range(max_sessions)
     ]
     unit_counts = [0] * max_sessions
+    readers: list[asyncio.Task[None]] = []
 
     async def step_unit(index: int) -> None:
         unit_index = unit_counts[index]
@@ -203,12 +208,14 @@ async def warm_up(
     try:
         for index, adapter in enumerate(adapters):
             await adapter.open(f"magenta-rt3-warmup-{index}", session, discard_output)
+            readers.append(asyncio.create_task(read_output(adapter)))
         for batch_size in range(1, max_sessions + 1):
             for _ in range(WARMUP_UNITS_PER_STREAM):
                 await asyncio.gather(*(step_unit(index) for index in range(batch_size)))
     finally:
         for adapter in adapters:
             await adapter.close()
+        await asyncio.gather(*readers)
 
 
 def create_realtime_deployment(

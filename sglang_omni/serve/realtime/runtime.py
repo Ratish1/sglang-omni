@@ -348,11 +348,6 @@ class SessionRuntime:
                     copy.deepcopy(public_config),
                 )
             )
-            if is_opening:
-                for event in self.adapter.startup_output():
-                    await self.emit(event)
-            else:
-                pass
 
     async def open_adapter(
         self,

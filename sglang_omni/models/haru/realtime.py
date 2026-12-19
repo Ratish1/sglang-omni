@@ -19,7 +19,7 @@ from sglang_omni.models.haru.config import (
     HaruSampling,
 )
 from sglang_omni.proto.request import OmniRequest
-from sglang_omni.proto.session import SessionLimits
+from sglang_omni.proto.session import OutputChunk, SessionLimits
 from sglang_omni.proto.streams import PCM16, AudioPort, SessionPorts
 from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
@@ -84,7 +84,7 @@ PORTS = SessionPorts(
 
 
 class HaruRealtimeAdapter(SessionBridge):
-    """Haru speaks its first frame from the prompt, before any caller audio; its stream never stops, so a reply ends at a pause, and a cancel ends the reply here, the model having no stop."""
+    """Haru speaks its first frame from the prompt, before any caller audio, and a cancel ends the reply here, the model having no stop."""
 
     def __init__(
         self,
@@ -95,7 +95,8 @@ class HaruRealtimeAdapter(SessionBridge):
     ) -> None:
         self.publish_first_frame = pipeline_config.sampling.speak_first
         self.initial_events: list[OutputEvent] = []
-        self.response_lock = asyncio.Lock()
+        self.first_unit_appended = asyncio.Event()
+        self.is_cancel_pending = False
         super().__init__(
             client,
             PORTS,
@@ -121,38 +122,33 @@ class HaruRealtimeAdapter(SessionBridge):
             else:
                 self.initial_events.append(event)
 
-    def outputs(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
-        """The stream that open read frame zero from."""
-        return self.output_stream
-
-    def startup_output(self) -> tuple[OutputEvent, ...]:
-        if self.publish_first_frame:
-            events = tuple(self.initial_events)
-            self.initial_events.clear()
-            return events
+    async def outputs(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
+        """Frame zero first, at once when the model speaks first and otherwise with the first caller unit, then the stream open read it from."""
+        if not self.publish_first_frame:
+            await self.first_unit_appended.wait()
         else:
-            return ()
+            pass
+        for event in self.initial_events:
+            yield event, None
+        self.initial_events.clear()
+        async for produced in self.output_stream:
+            yield produced
 
     async def process(self, unit: Unit) -> int:
-        assert self.output_sink is not None
-        async with self.response_lock:
-            for event in self.initial_events:
-                await self.output_sink(event, unit)
-            self.initial_events.clear()
-            return await super().process(unit)
+        self.first_unit_appended.set()
+        return await super().process(unit)
+
+    def project(self, output: OutputChunk) -> list[OutputEvent]:
+        if self.is_cancel_pending and self.response.response_id is not None:
+            cancelled = self.response.finish("cancelled", "cancelled")
+        else:
+            cancelled = []
+        self.is_cancel_pending = False
+        return cancelled + super().project(output)
 
     async def cancel(self) -> None:
-        assert self.output_sink is not None
-        async with self.response_lock:
-            if self.initial_events:
-                return
-            else:
-                for event in (
-                    []
-                    if self.response.response_id is None
-                    else self.response.finish("cancelled", "cancelled")
-                ):
-                    await self.output_sink(event)
+        """The reply ends with the next frame the sender takes; before frame zero is sent there is none to end."""
+        self.is_cancel_pending = not self.initial_events
 
 
 async def warm_up(
@@ -162,10 +158,14 @@ async def warm_up(
     max_sessions = pipeline_config.max_sessions
 
     async def discard_output(event: OutputEvent, unit: Unit | None = None) -> None:
-        if isinstance(event, TurnFailure):
-            raise RuntimeError(event.message)
-        else:
-            pass
+        pass
+
+    async def read_output(adapter: HaruRealtimeAdapter) -> None:
+        async for event, _ in adapter.outputs():
+            if isinstance(event, TurnFailure):
+                raise RuntimeError(event.message)
+            else:
+                pass
 
     # Note (Junnan Li): One second of a full-band tone. Silence is trimmed off a voice reference, which would leave the prompt no reference to encode.
     reference = io.BytesIO()
@@ -194,6 +194,7 @@ async def warm_up(
     ]
     frame_counts = [0] * max_sessions
     joined: list[asyncio.Task[None]] = []
+    readers: list[asyncio.Task[None]] = []
 
     async def step_frame(index: int) -> None:
         frame_index = frame_counts[index]
@@ -214,6 +215,7 @@ async def warm_up(
     try:
         for index, adapter in enumerate(adapters):
             await adapter.open(f"haru-warmup-{index}", session, discard_output)
+            readers.append(asyncio.create_task(read_output(adapter)))
             joined.append(asyncio.create_task(step_until_all_joined(index)))
         await asyncio.gather(*joined)
         for batch_size in range(1, max_sessions + 1):
@@ -224,6 +226,7 @@ async def warm_up(
         await asyncio.gather(*joined, return_exceptions=True)
         for adapter in adapters:
             await adapter.close()
+        await asyncio.gather(*readers)
 
 
 def create_realtime_deployment(
