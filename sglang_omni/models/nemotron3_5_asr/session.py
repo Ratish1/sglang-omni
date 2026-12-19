@@ -10,7 +10,15 @@ from sglang_omni.models.nemotron3_5_asr.batch_engine import NemotronBatchEngine
 from sglang_omni.models.nemotron3_5_asr.streaming import AppendResult
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import ResourceUsage, SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import RUNNING_TEXT, TEXT
+from sglang_omni.proto.streams import (
+    CONTROL,
+    RUNNING_TEXT,
+    SESSION_CONTROL,
+    SESSION_REPLY_TURN,
+    TEXT,
+    TURN_DONE,
+    TURN_STARTED,
+)
 from sglang_omni.scheduling.session import (
     SessionContext,
     SessionHooks,
@@ -36,6 +44,21 @@ class NemotronSessionHooks(SessionHooks):
             if context.cancelled.is_set():
                 raise RuntimeError("Nemotron append cancelled")
             elif result.text or result.is_final:
+                # The session is one reply: its turn opens with the first text, or with the input's end when nothing was heard, and ends with the input.
+                if result.is_first_output:
+                    context.emit(
+                        TimedChunk(
+                            CONTROL,
+                            chunk.t_start_ms,
+                            0,
+                            chunk.seq,
+                            {"type": TURN_STARTED},
+                            format=SESSION_CONTROL,
+                            turn=SESSION_REPLY_TURN,
+                        )
+                    )
+                else:
+                    pass
                 context.emit(
                     TimedChunk(
                         modality=TEXT,
@@ -49,8 +72,23 @@ class NemotronSessionHooks(SessionHooks):
                             "full_text": result.full_text,
                             "is_first_output": result.is_first_output,
                         },
+                        turn=SESSION_REPLY_TURN,
                     )
                 )
+                if result.is_final:
+                    context.emit(
+                        TimedChunk(
+                            CONTROL,
+                            chunk.t_start_ms + chunk.duration_ms,
+                            0,
+                            chunk.seq,
+                            {"type": TURN_DONE},
+                            format=SESSION_CONTROL,
+                            turn=SESSION_REPLY_TURN,
+                        )
+                    )
+                else:
+                    pass
             else:
                 pass
             if result.final_payload is not None:

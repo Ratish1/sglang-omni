@@ -32,9 +32,14 @@ from sglang_omni.proto.session import SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import (
     AUDIO,
     CONFIGURE,
+    CONTROL,
     PCM16,
     PCM16_BYTES_PER_SAMPLE,
     PCM16_STEREO,
+    SESSION_CONTROL,
+    SESSION_REPLY_TURN,
+    TURN_DONE,
+    TURN_STARTED,
 )
 from sglang_omni.scheduling.session import (
     BatchedSessionHooks,
@@ -200,6 +205,8 @@ class GenerationState:
     output_channels: int
     emitted_samples: int = 0
     frames_stepped: int = 0
+    # The session is one reply: its turn opens with the first audio and ends with the input. The audio carries no turn, since the pacer times a spoken reply and this music leaves as it is made.
+    is_turn_open: bool = False
 
 
 class MagentaRT3Hooks(BatchedSessionHooks):
@@ -316,6 +323,21 @@ class MagentaRT3Hooks(BatchedSessionHooks):
             else:
                 samples = mono_samples[sample_offset : sample_offset + sample_count]
                 chunk_format = PCM16
+            if not state.is_turn_open and sample_count:
+                state.is_turn_open = True
+                append.context.emit(
+                    TimedChunk(
+                        CONTROL,
+                        start_ms,
+                        0,
+                        append.chunk.seq,
+                        {"type": TURN_STARTED},
+                        format=SESSION_CONTROL,
+                        turn=SESSION_REPLY_TURN,
+                    )
+                )
+            else:
+                pass
             append.context.emit(
                 TimedChunk(
                     AUDIO,
@@ -327,6 +349,21 @@ class MagentaRT3Hooks(BatchedSessionHooks):
                     eos=append.chunk.eos,
                 )
             )
+            if append.chunk.eos and state.is_turn_open:
+                state.is_turn_open = False
+                append.context.emit(
+                    TimedChunk(
+                        CONTROL,
+                        start_ms + duration_ms,
+                        0,
+                        append.chunk.seq,
+                        {"type": TURN_DONE},
+                        format=SESSION_CONTROL,
+                        turn=SESSION_REPLY_TURN,
+                    )
+                )
+            else:
+                pass
             state.emitted_samples += sample_count
             sample_offset += sample_count
             append.payload.data = {}

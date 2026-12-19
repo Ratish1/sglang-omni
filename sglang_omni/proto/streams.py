@@ -231,7 +231,7 @@ class SessionPorts:
     skips_screen_blocks: bool = False
     # Note (Junnan Li): Ports of the formats a model package defines and publishes, which the realtime protocol forwards as they are beside its audio.
     plugin_output: tuple[PluginPort, ...] = ()
-    # note (ratish): A native model: every output answers one input unit and carries its seq, and the reply ends with the input.
+    # note (ratish): A native model: every output answers one input unit and carries its seq, and a unit's camera frames ride in its chunk.
     answers_units: bool = False
 
     def __post_init__(self) -> None:

@@ -465,16 +465,6 @@ class SessionBridge(InteractionAdapter):
                         yield event, unit
                 elif (unit := self.units.pop(output.input_seq, None)) is not None:
                     self.unit_read.set()
-                    if (
-                        unit.eos
-                        and self.ports.answers_units
-                        and self.response.response_id is not None
-                    ):
-                        # note (ratish): A native reply ends with its input; the client's end of input is what the reason "stop" names in benchmarks/duplex/oracle.py.
-                        for event in self.response.finish("completed", "stop"):
-                            yield event, unit
-                    else:
-                        pass
                     yield UnitRead(), unit
                 else:
                     pass
