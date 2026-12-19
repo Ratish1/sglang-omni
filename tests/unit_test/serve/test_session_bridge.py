@@ -391,7 +391,7 @@ async def test_every_vocabulary_item_projects_through_the_table():
         ResponseStarted("resp_1"),
         ResponseFinished("resp_1", "item_1", "", False, "completed", "empty_turn"),
     ]
-    h.client.emit(TEXT, "text", {"text": "whole"})
+    h.client.emit(TEXT, "whole_text", {"text": "whole"})
     await settle()
     assert isinstance(h.published[-1], TurnFailure)
     assert "unsupported session output" in h.published[-1].message
@@ -713,7 +713,7 @@ async def test_a_rejected_configure_is_sent_again_when_the_update_is_retried():
     await h.open()
     append_session = h.client.append_session
 
-    async def reject_once(session_identity, chunk, done=None):
+    async def reject_once(session_identity, chunk, **waits):
         h.client.append_session = append_session
         raise QueueFullError()
 

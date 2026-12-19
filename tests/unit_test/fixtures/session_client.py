@@ -72,6 +72,9 @@ class FakeSessionClient:
         session_identity: SessionIdentity,
         chunk: TimedChunk,
         done: asyncio.Future[None] | None = None,
+        *,
+        ready_timestamp_ns: int | None = None,
+        ready_run_id: str | None = None,
     ) -> int:
         assert session_identity == self.identity
         if done is not None:
