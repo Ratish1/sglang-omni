@@ -30,6 +30,8 @@ TEXT_DELTA = "text_delta"
 MESSAGES = "messages"
 # {"text": str, "full_text": str, "is_first_output": bool}; an ASR stage's one running text
 RUNNING_TEXT = "text"
+# {"text": str, "pcm": bytes}; what a native model says in one input unit, its words and their PCM16 at the output rate, either of which may be empty
+VOICE_UNIT = "voice_unit"
 # {"text": str, "is_final": bool, "language"?: str, "image"?: bytes, "segments"?: [{"speaker": str, "start_ms": float, "end_ms": float, "text": str}, ...]}; a final one may carry its utterance's camera frame; segments are on the session clock
 TRANSCRIPT_FORMAT = "transcript"
 # {"calls": [{"id": str, "name": str, "arguments": object}, ...], "language"?: str}
@@ -225,8 +227,8 @@ class SessionPorts:
     skips_screen_blocks: bool = False
     # Note (Junnan Li): Ports of the formats a model package defines and publishes, which the realtime protocol forwards as they are beside its audio.
     plugin_output: tuple[PluginPort, ...] = ()
-    # note (ratish): Every output carries the seq of the input unit it answers, as a native model's does, so the realtime protocol stamps its events with that unit.
-    stamps_units: bool = False
+    # note (ratish): A native model: every output answers one input unit and carries its seq, and the reply ends with the input.
+    answers_units: bool = False
 
     def __post_init__(self) -> None:
         audio_ports = [port for port in self.input if isinstance(port, AudioPort)]

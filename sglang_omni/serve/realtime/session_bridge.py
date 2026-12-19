@@ -50,6 +50,7 @@ from sglang_omni.proto.streams import (
     TURN_INTERRUPTED,
     TURN_QUEUED,
     TURN_STARTED,
+    VOICE_UNIT,
     YIELD_OUTPUT,
     ImagePort,
     SessionPorts,
@@ -215,6 +216,7 @@ class SessionBridge(InteractionAdapter):
             (TRANSCRIPT, TRANSCRIPT_FORMAT): self.on_transcript,
             (TEXT, TEXT_DELTA): self.on_text_delta,
             (TEXT, RUNNING_TEXT): self.on_running_text,
+            (AUDIO, VOICE_UNIT): self.on_voice_unit,
             (CONTROL, SESSION_CONTROL): self.on_control,
         }
         if ports.output is not None:
@@ -422,12 +424,23 @@ class SessionBridge(InteractionAdapter):
                 if output.kind != "input_done":
                     unit = (
                         self.units.get(output.input_seq)
-                        if self.ports.stamps_units
+                        if self.ports.answers_units
                         else None
                     )
                     for event in self.project(output):
                         await self.output_sink(event, unit)
-                elif self.units.pop(output.input_seq, None) is not None:
+                elif (unit := self.units.pop(output.input_seq, None)) is not None:
+                    if (
+                        unit.eos
+                        and self.ports.answers_units
+                        and self.response.response_id is not None
+                    ):
+                        for event in self.response.finish(
+                            "completed", "input_audio_ended"
+                        ):
+                            await self.output_sink(event, unit)
+                    else:
+                        pass
                     await self.output_sink(UnitRead())
                 else:
                     pass
@@ -478,7 +491,10 @@ class SessionBridge(InteractionAdapter):
 
     def on_plugin_chunk(self, output: OutputChunk) -> list[OutputEvent]:
         """A chunk of a format the protocol does not interpret goes out as it is, with the response id of its turn's reply, or none; a cancelled reply's chunks are dropped."""
-        if output.turn is None:
+        if not output.payload and output.eos:
+            # Note (Junnan Li): An empty eos chunk only ends its stream, which sglang.output_chunk cannot carry.
+            return []
+        elif output.turn is None:
             return [PluginChunk.from_output(output, None)]
         elif output.turn in self.cancelled_turns:
             return []
@@ -528,15 +544,25 @@ class SessionBridge(InteractionAdapter):
         return events
 
     def on_running_text(self, output: OutputChunk) -> list[OutputEvent]:
-        """A streaming recognizer's text is one response for its whole input: every chunk adds its new text, and the input's end closes the response with the recognizer's whole text."""
+        """A streaming recognizer's text is one response for its whole input: every chunk adds its new text, and the response closes with the recognizer's whole text."""
         events = self.start_response(output.turn)
         if output.payload["text"]:
             events.append(self.response.write_text(output.payload["text"]))
         else:
             pass
-        if output.eos:
-            self.response.text = output.payload["full_text"]
-            events.extend(self.response.finish("completed", "audio_end"))
+        self.response.text = output.payload["full_text"]
+        return events
+
+    def on_voice_unit(self, output: OutputChunk) -> list[OutputEvent]:
+        """What a native model says in one unit: its words, then their audio; a silent unit says nothing."""
+        text, pcm = output.payload["text"], output.payload["pcm"]
+        events = self.start_response(output.turn) if text or pcm else []
+        if text:
+            events.append(self.response.write_text(text))
+        else:
+            pass
+        if pcm:
+            events.append(self.response.write_audio(pcm))
         else:
             pass
         return events

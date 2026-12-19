@@ -53,7 +53,7 @@ def create_realtime_deployment(
         input=(AudioPort(PCM16, INPUT_SAMPLE_RATE_HZ),),
         output=None,
         unit_ms=native_unit_ms,
-        stamps_units=True,
+        answers_units=True,
     )
 
     def create_adapter() -> SessionBridge:

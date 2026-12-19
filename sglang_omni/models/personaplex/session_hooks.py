@@ -22,7 +22,7 @@ from sglang_omni.models.personaplex.payload_types import PersonaPlexState
 from sglang_omni.models.personaplex.timeline import no_codes
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import AUDIO, PCM16, PCM16_BYTES_PER_SAMPLE
+from sglang_omni.proto.streams import AUDIO, PCM16, PCM16_BYTES_PER_SAMPLE, VOICE_UNIT
 from sglang_omni.scheduling.session import (
     BatchedSessionHooks,
     SessionAppend,
@@ -36,7 +36,6 @@ PCM16_BYTES_PER_FRAME = SAMPLES_PER_FRAME * PCM16_BYTES_PER_SAMPLE
 # Note (wilsonzheng0327): A session's first unit returns two agent frames, the
 # prompt's last among them, and every later unit one.
 FRAMES_PER_UNIT = (2, 1)
-PERSONAPLEX_REPLY = "personaplex_reply"
 SPEECH_TOKENS = "speech_tokens"
 # Note (Junnan Li): Per agent frame of a unit, its text token, its Mimi codes and the sum of squares of its decoded samples.
 AGENT_FRAMES = "personaplex_agent_frames"
@@ -240,7 +239,7 @@ class Code2WavHooks(BatchedSessionHooks):
                     duration_ms,
                     append.chunk.seq,
                     {"text": unit.text, "pcm": unit_pcm},
-                    format=PERSONAPLEX_REPLY,
+                    format=VOICE_UNIT,
                     eos=append.chunk.eos,
                 )
             )
@@ -272,7 +271,6 @@ class Code2WavHooks(BatchedSessionHooks):
 
 __all__ = [
     "AGENT_FRAMES",
-    "PERSONAPLEX_REPLY",
     "SPEECH_TOKENS",
     "Code2WavHooks",
     "MimiEncodeHooks",

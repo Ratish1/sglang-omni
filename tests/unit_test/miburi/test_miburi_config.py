@@ -27,7 +27,7 @@ from sglang_omni.models.miburi.formats import MOTION, SMPLX_MOTION, SMPLX_MOTION
 from sglang_omni.models.personaplex.architecture import SAMPLES_PER_FRAME
 from sglang_omni.models.personaplex.config import PersonaPlexSessionPipelineConfig
 from sglang_omni.models.personaplex.realtime import build_session_request
-from sglang_omni.models.personaplex.session_hooks import AGENT_FRAMES, PERSONAPLEX_REPLY
+from sglang_omni.models.personaplex.session_hooks import AGENT_FRAMES
 from sglang_omni.pipeline.session_graph import SessionGraphRunner
 from sglang_omni.pipeline.sessions import Session
 from sglang_omni.proto.request import OmniRequest
@@ -38,6 +38,7 @@ from sglang_omni.proto.session import (
     SessionLimits,
     TimedChunk,
 )
+from sglang_omni.proto.streams import VOICE_UNIT
 from sglang_omni.serve.openai_api import create_app
 from sglang_omni.utils.hf import try_resolve_arch_from_miburi_layout
 from sglang_omni.utils.imports import import_string
@@ -81,7 +82,7 @@ def test_both_backbones_build_the_speech_route_and_the_gesture_node(config_cls):
     assert [stage.name for stage in config.stages] == [*SPEECH_STAGES, GESTURE_STAGE]
     assert graph.reading_nodes("speech", AGENT_FRAMES) == ("gesture",)
     assert not graph.is_published("speech", AGENT_FRAMES)
-    assert graph.is_published("speech", PERSONAPLEX_REPLY)
+    assert graph.is_published("speech", VOICE_UNIT)
     assert graph.is_published("gesture", SMPLX_MOTION)
     assert config.plugin_output_ports() == (SMPLX_MOTION_PORT,)
     assert config.stage_factory_kwargs("code2wav")["relays_agent_frames"]
@@ -283,12 +284,16 @@ class ScriptedPipeline:
     ) -> int:
         if chunk.payload:
             reply = {"text": f"w{chunk.seq} ", "pcm": b"\1\0" * SAMPLES_PER_FRAME}
-            self.put(chunk, "audio", reply, PERSONAPLEX_REPLY, eos=chunk.eos)
+            self.put(chunk, "audio", reply, VOICE_UNIT, eos=chunk.eos)
             self.put(chunk, MOTION, b"\0" * 16, SMPLX_MOTION)
         else:
             reply = {"text": "", "pcm": b""}
-            self.put(chunk, "audio", reply, PERSONAPLEX_REPLY, eos=chunk.eos)
-        self.put(chunk, "audio", None, PERSONAPLEX_REPLY, kind="input_done")
+            self.put(chunk, "audio", reply, VOICE_UNIT, eos=chunk.eos)
+        self.put(chunk, "audio", None, VOICE_UNIT, kind="input_done")
+        if done is not None:
+            asyncio.get_running_loop().call_soon(done.set_result, None)
+        else:
+            pass
         return chunk.seq
 
     async def session_outputs(

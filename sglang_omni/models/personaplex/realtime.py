@@ -12,14 +12,13 @@ from sglang_omni.models.personaplex.config import (
 from sglang_omni.models.personaplex.prompts import packaged_voices
 from sglang_omni.models.weight_loader import resolve_model_path
 from sglang_omni.proto.request import OmniRequest
-from sglang_omni.proto.session import OutputChunk
-from sglang_omni.serve.realtime.adapters import CoordinatorAdapter
+from sglang_omni.proto.streams import PCM16, AudioPort, SessionPorts
 from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
-from sglang_omni.serve.realtime.output import OutputEvent, ResponseWriter
 from sglang_omni.serve.realtime.schema import SessionConfiguration
+from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import MS_PER_SECOND, Capabilities
 
 
@@ -44,78 +43,42 @@ def build_session_request(
     return OmniRequest(inputs=None, params=params)
 
 
-class PersonaPlexOutputConverter:
-    """The agent's side of a session is one response: its audio every frame and the
-    words it speaks as it speaks them, finished when the caller's input ends."""
-
-    def __init__(self) -> None:
-        self.response = ResponseWriter()
-
-    def __call__(self, output: OutputChunk) -> list[OutputEvent]:
-        value = output.payload
-        events: list[OutputEvent] = []
-        if value["text"] or value["pcm"]:
-            if self.response.response_id is None:
-                session_identity = output.session_identity
-                response_id = f"{session_identity.id}-o{session_identity.open_index}"
-                events.append(
-                    self.response.start(response_id, response_id + "-message")
-                )
-            else:
-                pass
-            if value["text"]:
-                events.append(self.response.write_text(value["text"]))
-            else:
-                pass
-            if value["pcm"]:
-                events.append(self.response.write_audio(value["pcm"]))
-            else:
-                pass
-        else:
-            pass
-        if output.eos and self.response.response_id is not None:
-            events.extend(self.response.finish("completed", "input_audio_ended"))
-        else:
-            pass
-        return events
-
-
 def create_realtime_deployment(
     client: Client, pipeline_config: PersonaPlexSessionPipelineConfig
 ) -> RealtimeDeployment:
-    capabilities = Capabilities(
-        input_sample_rate_hz=SAMPLE_RATE,
-        output_sample_rate_hz=SAMPLE_RATE,
-        output_modalities=("audio", "text"),
-        native_unit_ms=SAMPLES_PER_FRAME * MS_PER_SECOND // SAMPLE_RATE,
-        tail_policy="pad",
-        sampling_parameters=tuple(PersonaPlexSessionSampling.model_fields),
-        voices=packaged_voices(resolve_model_path(pipeline_config.model_path)),
-        plugin_output_ports=pipeline_config.plugin_output_ports(),
+    unit_ms = SAMPLES_PER_FRAME * MS_PER_SECOND // SAMPLE_RATE
+    ports = SessionPorts(
+        input=(AudioPort(PCM16, SAMPLE_RATE),),
+        output=AudioPort(PCM16, SAMPLE_RATE),
+        unit_ms=unit_ms,
+        plugin_output=pipeline_config.plugin_output_ports(),
+        answers_units=True,
     )
 
-    def create_adapter() -> CoordinatorAdapter:
-        return CoordinatorAdapter(
+    def create_adapter() -> SessionBridge:
+        return SessionBridge(
             client,
+            ports,
             request_builder=lambda session: build_session_request(
                 pipeline_config, session
             ),
-            output_converter=PersonaPlexOutputConverter(),
-            input_sample_rate_hz=SAMPLE_RATE,
-            atomic_consumption=True,
-            plugin_output_ports=capabilities.plugin_output_ports,
         )
 
     return RealtimeDeployment(
-        capabilities=capabilities,
+        capabilities=Capabilities(
+            input_sample_rate_hz=SAMPLE_RATE,
+            output_sample_rate_hz=SAMPLE_RATE,
+            output_modalities=("audio", "text"),
+            native_unit_ms=unit_ms,
+            tail_policy="pad",
+            sampling_parameters=tuple(PersonaPlexSessionSampling.model_fields),
+            voices=packaged_voices(resolve_model_path(pipeline_config.model_path)),
+            plugin_output_ports=ports.plugin_output,
+        ),
         adapter_factory=create_adapter,
         limits=runtime_limits_for_pipeline(pipeline_config),
         max_connections=pipeline_config.max_sessions,
     )
 
 
-__all__ = [
-    "PersonaPlexOutputConverter",
-    "build_session_request",
-    "create_realtime_deployment",
-]
+__all__ = ["build_session_request", "create_realtime_deployment"]

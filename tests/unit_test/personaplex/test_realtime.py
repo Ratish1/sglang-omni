@@ -18,7 +18,6 @@ from sglang_omni.models.personaplex.config import (
     Variants,
 )
 from sglang_omni.models.personaplex.realtime import (
-    PersonaPlexOutputConverter,
     build_session_request,
     create_realtime_deployment,
 )
@@ -30,66 +29,13 @@ from sglang_omni.proto.session import (
     SessionLimits,
     TimedChunk,
 )
+from sglang_omni.proto.streams import VOICE_UNIT
 from sglang_omni.serve.openai_api import create_app
-from sglang_omni.serve.realtime.adapters import CoordinatorAdapter
-from sglang_omni.serve.realtime.output import (
-    AudioDelta,
-    AudioFinished,
-    ResponseFinished,
-    ResponseStarted,
-    TextDelta,
-    TextFinished,
-)
+from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.utils.imports import import_string
 
 CALL = SessionIdentity("call")
 UNIT_BYTES = SAMPLES_PER_FRAME * 2
-
-
-def output(
-    text: str = "", pcm: bytes = b"", *, eos: bool = False, open_index: int = 1
-) -> OutputChunk:
-    return OutputChunk(
-        SessionIdentity("call", open_index),
-        0,
-        0,
-        "audio",
-        0.0,
-        80.0,
-        {"text": text, "pcm": pcm},
-        eos=eos,
-    )
-
-
-def test_the_call_is_one_response_until_the_caller_stops():
-    converter = PersonaPlexOutputConverter()
-    first = converter(output(pcm=b"\x01\x00"))
-    assert [type(event) for event in first] == [ResponseStarted, AudioDelta]
-    assert [type(event) for event in converter(output("hi"))] == [TextDelta]
-    last = converter(output("!", eos=True))
-    assert [type(event) for event in last] == [
-        TextDelta,
-        TextFinished,
-        AudioFinished,
-        ResponseFinished,
-    ]
-    assert last[1].text == last[3].text == "hi!"
-    assert last[3].has_audio
-    assert len({event.response_id for event in first + last}) == 1
-
-    reopened = converter(output("again", open_index=2, eos=True))
-    assert [type(event) for event in reopened] == [
-        ResponseStarted,
-        TextDelta,
-        TextFinished,
-        ResponseFinished,
-    ]
-    assert reopened[0].response_id != first[0].response_id
-    assert not reopened[-1].has_audio
-
-
-def test_a_call_that_ends_before_any_output_opens_no_response():
-    assert PersonaPlexOutputConverter()(output(eos=True)) == []
 
 
 @pytest.fixture
@@ -120,9 +66,9 @@ def test_the_deployment_takes_24khz_audio_in_80ms_units_up_to_max_sessions_calls
     assert deployment.max_connections == 2
 
     first, second = deployment.adapter_factory(), deployment.adapter_factory()
-    assert isinstance(first, CoordinatorAdapter)
+    assert isinstance(first, SessionBridge)
     assert first.client is client
-    assert first.output_converter is not second.output_converter
+    assert first.response is not second.response
 
 
 def test_only_the_session_variant_serves_and_needs_realtime():
@@ -202,6 +148,7 @@ class ScriptedPipeline:
                 chunk.t_start_ms,
                 80.0,
                 payload,
+                VOICE_UNIT,
                 eos=eos,
                 kind=kind,
             )
@@ -223,6 +170,10 @@ class ScriptedPipeline:
             unit = {"text": "", "pcm": b""}
         self.put(chunk, "audio", unit, eos=chunk.eos)
         self.put(chunk, "audio", None, kind="input_done")
+        if done is not None:
+            asyncio.get_running_loop().call_soon(done.set_result, None)
+        else:
+            pass
         return chunk.seq
 
     async def session_outputs(

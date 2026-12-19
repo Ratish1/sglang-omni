@@ -12,7 +12,6 @@ from sglang_omni.models.personaplex.mimi_decode_graph import MimiDecodeSlots
 from sglang_omni.models.personaplex.payload_types import PersonaPlexState
 from sglang_omni.models.personaplex.session_hooks import (
     AGENT_FRAMES,
-    PERSONAPLEX_REPLY,
     Code2WavHooks,
     MimiEncodeHooks,
     PreprocessingHooks,
@@ -21,6 +20,7 @@ from sglang_omni.models.personaplex.session_hooks import (
 )
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
+from sglang_omni.proto.streams import VOICE_UNIT
 from sglang_omni.scheduling.session import SessionAppend, SessionContext
 
 CALL = SessionIdentity("call")
@@ -190,7 +190,7 @@ def test_relayed_agent_frames_carry_each_frames_tokens_and_audio_energy(random_c
 
     relayed = [chunk for chunk in emitted if chunk.format == AGENT_FRAMES]
     assert [chunk.format for chunk in emitted] == [
-        PERSONAPLEX_REPLY,
+        VOICE_UNIT,
         AGENT_FRAMES,
     ] * 2
     assert [(chunk.t_start_ms, chunk.duration_ms) for chunk in relayed] == [

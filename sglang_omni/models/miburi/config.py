@@ -14,9 +14,9 @@ from sglang_omni.models.personaplex.config import (
     PersonaPlexSessionPipelineConfig,
     personaplex_session_stages_factory,
 )
-from sglang_omni.models.personaplex.session_hooks import AGENT_FRAMES, PERSONAPLEX_REPLY
+from sglang_omni.models.personaplex.session_hooks import AGENT_FRAMES
 from sglang_omni.proto.session import GRAPH_INPUT
-from sglang_omni.proto.streams import PluginPort
+from sglang_omni.proto.streams import VOICE_UNIT, PluginPort
 from sglang_omni.utils.hf import MIBURI_DEFAULT_EXPERIMENT
 
 MIBURI_ARCH = "MiburiForGestureGeneration"
@@ -88,7 +88,7 @@ class MiburiPipelineConfig(PersonaPlexSessionPipelineConfig):
     )
     session_publish: dict[str, list[str]] = Field(
         default_factory=lambda: {
-            SPEECH_NODE: [PERSONAPLEX_REPLY],
+            SPEECH_NODE: [VOICE_UNIT],
             GESTURE_NODE: [SMPLX_MOTION],
         }
     )

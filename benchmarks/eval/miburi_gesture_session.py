@@ -16,8 +16,8 @@ import websockets
 
 from sglang_omni.models.miburi.formats import FEATURES_PER_FRAME, SMPLX_MOTION
 from sglang_omni.models.personaplex.architecture import SAMPLE_RATE, SAMPLES_PER_FRAME
-from sglang_omni.models.personaplex.session_hooks import PERSONAPLEX_REPLY
 from sglang_omni.proto.session import OutputChunkDict
+from sglang_omni.proto.streams import VOICE_UNIT
 from sglang_omni.utils.audio import load_audio
 
 UNIT_MILLISECONDS = SAMPLES_PER_FRAME * 1000 / SAMPLE_RATE
@@ -218,13 +218,13 @@ def main() -> None:
             args.url,
             np.asarray(audio, dtype=np.float32).reshape(-1),
             params,
-            PERSONAPLEX_REPLY if args.no_motion else SMPLX_MOTION,
+            VOICE_UNIT if args.no_motion else SMPLX_MOTION,
         )
     )
     replies = [
         (arrival, chunk)
         for arrival, chunk in outputs
-        if chunk["format"] == PERSONAPLEX_REPLY and chunk["kind"] == "data"
+        if chunk["format"] == VOICE_UNIT and chunk["kind"] == "data"
     ]
     motions = [
         (arrival, chunk)

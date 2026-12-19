@@ -42,6 +42,7 @@ from sglang_omni.proto.streams import (
     TURN_INTERRUPTED,
     TURN_QUEUED,
     TURN_STARTED,
+    VOICE_UNIT,
     YIELD_OUTPUT,
     AudioPort,
     ImagePort,
@@ -62,6 +63,7 @@ from sglang_omni.serve.realtime.output import (
     TextDelta,
     TextFinished,
     TurnFailure,
+    UnitRead,
 )
 from sglang_omni.serve.realtime.runtime import SessionRuntime
 from sglang_omni.serve.realtime.session_bridge import SessionBridge, capabilities_of
@@ -70,6 +72,12 @@ from sglang_omni.serve.realtime.types import ProtocolError, RuntimeLimits, Unit
 from tests.unit_test.fixtures.session_client import PORTS, FakeSessionClient
 
 BRIDGE_LOGGER_NAME = "sglang_omni.serve.realtime.session_bridge"
+NATIVE_PORTS = SessionPorts(
+    input=(AudioPort(PCM16, 16000),),
+    output=AudioPort(PCM16, 24000),
+    unit_ms=200,
+    answers_units=True,
+)
 RATE = 16000
 UNIT_SAMPLES = 3200
 CONFIG = {"audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE}}}}
@@ -86,7 +94,7 @@ class Harness:
 
     @property
     def published(self):
-        return [event for event, _ in self.events]
+        return [event for event, _ in self.events if not isinstance(event, UnitRead)]
 
     async def open(self, config=CONFIG):
         await self.bridge.open("rt", config, self.sink)
@@ -186,6 +194,51 @@ def test_deployment_capability_requires_an_audio_reply_without_plugin_streams() 
     assert not build_realtime_deployment(
         FakeSessionClient(), generic
     ).capabilities.supports_priority_output_control
+
+
+@pytest.mark.asyncio
+async def test_a_native_reply_is_one_response_that_ends_with_the_input():
+    h = Harness(NATIVE_PORTS, auto_done=False)
+    await h.open()
+    first, last = unit(0), unit(1, eos=True)
+    processing = asyncio.create_task(h.bridge.process(first))
+    await settle()
+    h.client.emit(AUDIO, VOICE_UNIT, {"text": "", "pcm": b"\x01\x00"}, input_seq=0)
+    h.client.emit(AUDIO, VOICE_UNIT, {"text": "", "pcm": b""}, input_seq=0)
+    h.client.done(0)
+    await processing
+    processing = asyncio.create_task(h.bridge.process(last))
+    await settle()
+    h.client.emit(AUDIO, VOICE_UNIT, {"text": "hi", "pcm": b""}, input_seq=1)
+    h.client.done(1)
+    await processing
+    await settle()
+    assert h.events == [
+        (ResponseStarted("resp_0"), first),
+        (AudioDelta("resp_0", "item_0", b"\x01\x00"), first),
+        (UnitRead(), None),
+        (TextDelta("resp_0", "item_0", "hi"), last),
+        (TextFinished("resp_0", "item_0", "hi"), last),
+        (AudioFinished("resp_0", "item_0"), last),
+        (
+            ResponseFinished(
+                "resp_0", "item_0", "hi", True, "completed", "input_audio_ended"
+            ),
+            last,
+        ),
+        (UnitRead(), None),
+    ]
+    await h.bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_a_native_session_that_said_nothing_opens_no_response():
+    h = Harness(NATIVE_PORTS)
+    await h.open()
+    await h.bridge.process(unit(0, eos=True))
+    await settle()
+    assert h.events == [(UnitRead(), None)]
+    await h.bridge.close()
 
 
 @pytest.mark.asyncio
