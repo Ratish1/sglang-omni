@@ -46,7 +46,7 @@ class FakeSessionClient:
         self.controlled: list[tuple[TimedChunk, list[str] | None, bool]] = []
         self.outputs: asyncio.Queue[OutputChunk | Exception | None] = asyncio.Queue()
         self.waiters: dict[int, asyncio.Future[None]] = {}
-        self.output_control_sink = None
+        self.notifies_output_control = False
         self.loop: asyncio.AbstractEventLoop | None = None
         self.closed = threading.Event()
 
@@ -57,7 +57,9 @@ class FakeSessionClient:
         limits: SessionLimits | None = None,
         session_id: str | None = None,
         tentative_barge_in: bool = False,
+        notifies_output_control: bool = False,
     ) -> SessionIdentity:
+        self.notifies_output_control = notifies_output_control
         self.loop = asyncio.get_running_loop()
         self.opened.append((request, limits, session_id))
         return self.identity
@@ -96,28 +98,10 @@ class FakeSessionClient:
         assert session_identity == self.identity
         self.controlled.append((event, stages, should_preempt))
 
-    def set_output_control_sink(self, session_identity, sink) -> None:
-        assert session_identity == self.identity
-        if self.closed.is_set():
-            raise ValueError("stale session reference")
-        elif sink is not None and self.output_control_sink is not None:
-            raise ValueError("an output control sink is already registered")
-        else:
-            self.output_control_sink = sink
-
     def notify_output_control(self, command: str, *, turn: int) -> None:
-        if self.output_control_sink is not None:
-            self.output_control_sink(
-                TimedChunk(
-                    CONTROL,
-                    0,
-                    0,
-                    0,
-                    {"type": command},
-                    format=SESSION_CONTROL,
-                    turn=turn,
-                )
-            )
+        """The Session paused, resumed or stopped the reply of turn: a notice in its output when the open asked for them."""
+        if self.notifies_output_control:
+            self.control(command, turn=turn)
         else:
             pass
 
@@ -132,7 +116,6 @@ class FakeSessionClient:
 
     async def close_session(self, session_identity: SessionIdentity) -> None:
         assert session_identity == self.identity
-        self.output_control_sink = None
         self.closed.set()
         self.outputs.put_nowait(None)
 

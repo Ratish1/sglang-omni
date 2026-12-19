@@ -318,7 +318,7 @@ def observe_tts_admission(
     assert target is not None
     target_identity = graph.nodes[target]
     output_controls: asyncio.Queue[TimedChunk] = asyncio.Queue()
-    coordinator.set_output_control_sink(session.identity, output_controls.put_nowait)
+    graph.playback.send_output_control = output_controls.put_nowait
     admission_acknowledgements: asyncio.Queue[None] = asyncio.Queue()
     sentence_events: asyncio.Queue[TimedChunk] = asyncio.Queue()
     first_sentence_finished = asyncio.Event()
@@ -471,9 +471,7 @@ async def test_tentative_ingress_holds_then_resumes_or_cancels_in_dialog(
         else:
             pass
         output_controls: asyncio.Queue[TimedChunk] = asyncio.Queue()
-        coordinator.set_output_control_sink(
-            session.identity, output_controls.put_nowait
-        )
+        graph.playback.send_output_control = output_controls.put_nowait
 
         async def wait_for_output(kind: str, turn: int) -> None:
             await session.until(

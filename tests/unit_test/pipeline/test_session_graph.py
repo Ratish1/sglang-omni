@@ -298,6 +298,32 @@ async def test_edge_chunks_reach_their_reader_and_only_published_data_reaches_th
         assert closes == ["right", "left"]
 
 
+def test_a_notice_leaves_before_every_output_the_client_has_not_taken():
+    playback = Playback(limits=SessionLimits(), notifies_output_control=True)
+    playback.unpaced.append(QUEUED_INPUT_DONE)
+    for command in (YIELD_OUTPUT, RESUME_OUTPUT):
+        playback.send_output_control(
+            OutputChunk(
+                SessionIdentity("graph", 1),
+                0,
+                0,
+                CONTROL,
+                0,
+                0,
+                {"type": command},
+                SESSION_CONTROL,
+                turn=1,
+            )
+        )
+    assert [control_type(playback.take(0.0)[0]) for _ in range(2)] == [
+        YIELD_OUTPUT,
+        RESUME_OUTPUT,
+    ]
+    assert playback.take(0.0) == QUEUED_INPUT_DONE
+    Playback(limits=SessionLimits()).send_output_control(QUEUED_INPUT_DONE[0])
+    assert Playback(limits=SessionLimits()).take(0.0) is None
+
+
 def test_graph_outputs_count_against_max_output_bytes_until_the_client_takes_them():
     output = OutputChunk(
         SessionIdentity("graph", 1), 0, 0, "text", 0, 0, bytes(400), "text"
@@ -1472,7 +1498,7 @@ async def test_empty_commit_without_speech_identity_keeps_ordinary_final():
     _, transcript = attach_tentative_barge_in_sources(runner, graph)
 
     notifications: list[TimedChunk] = []
-    runner.set_output_control_sink(graph.session_identity, notifications.append)
+    graph.playback.send_output_control = notifications.append
 
     recognizer = build(
         {
@@ -1553,7 +1579,7 @@ async def test_commit_race_keeps_ordinary_final_and_resolves_shared_utterance_id
     graph, dialog_session = output_control_runtime(runner, max_output_chunks=16)
     boundary, transcript = attach_tentative_barge_in_sources(runner, graph)
     notifications: list[TimedChunk] = []
-    runner.set_output_control_sink(graph.session_identity, notifications.append)
+    graph.playback.send_output_control = notifications.append
     bind_reply(runner, dialog_session, 1)
 
     dialog = build({"kind": "dialog"})
@@ -1937,7 +1963,7 @@ async def test_automatic_speech_is_observed_at_ingress_with_exact_pending_member
     queue = asyncio.Queue()
     graph.reply_admission_queue = queue
     notifications: list[TimedChunk] = []
-    runner.set_output_control_sink(graph.session_identity, notifications.append)
+    graph.playback.send_output_control = notifications.append
     bind_reply(runner, dialog, 1)
     dialog_outputs = len(dialog.outputs)
 
@@ -2036,7 +2062,7 @@ async def test_multiple_confirmed_groups_fence_older_reply_until_newer_origin_op
     graph, dialog = output_control_runtime(runner)
     boundary, transcript = attach_tentative_barge_in_sources(runner, graph)
     notifications: list[TimedChunk] = []
-    runner.set_output_control_sink(graph.session_identity, notifications.append)
+    graph.playback.send_output_control = notifications.append
 
     for speech_id in (1, 2):
         runner.emit_session_output(
@@ -2362,7 +2388,7 @@ async def test_late_reply_activation_rebinds_only_the_older_input(confirmed: boo
     graph, dialog = output_control_runtime(runner)
     boundary, transcript = attach_tentative_barge_in_sources(runner, graph)
     notifications: list[TimedChunk] = []
-    runner.set_output_control_sink(graph.session_identity, notifications.append)
+    graph.playback.send_output_control = notifications.append
 
     def reply_messages(turn: int, origin_group_id: int) -> TimedChunk:
         return messages_chunk([], turn, origin_group_id=origin_group_id)
@@ -2541,7 +2567,7 @@ async def test_reply_retirement_releases_only_the_matching_hold(terminal: str) -
             pass
         notifications.append(event)
 
-    client.set_output_control_sink(graph.session_identity, record_control)
+    graph.playback.send_output_control = record_control
 
     bind_reply(runner, dialog, 1)
     assert graph.playback.active_reply_turn == 1
@@ -2597,7 +2623,7 @@ async def test_accepted_eos_releases_a_held_reply_and_drains_it_before_input_don
     graph.playback.active_reply_turn = 1
     graph.open_turns.add(1)
     notifications: list[TimedChunk] = []
-    runner.set_output_control_sink(graph.session_identity, notifications.append)
+    graph.playback.send_output_control = notifications.append
 
     first = replace(speaker_audio(1, 0), payload=b"A" * 3200)
     second = replace(speaker_audio(1, 100), payload=b"B" * 3200)
@@ -2664,7 +2690,7 @@ async def test_eos_does_not_resume_a_reply_already_interrupted() -> None:
     graph.playback.active_reply_turn = 1
     graph.open_turns.add(1)
     notifications: list[TimedChunk] = []
-    runner.set_output_control_sink(graph.session_identity, notifications.append)
+    graph.playback.send_output_control = notifications.append
     assert runner.apply_output_control(
         graph.session_identity, control_chunk(YIELD_OUTPUT, turn=1)
     )
@@ -2693,7 +2719,7 @@ async def test_reply_output_controls_reject_stale_and_interrupted_replies() -> N
     graph.reply_admission_queue = queue
     client = Client(runner)
     notifications: list[TimedChunk] = []
-    client.set_output_control_sink(graph.session_identity, notifications.append)
+    graph.playback.send_output_control = notifications.append
 
     assert not runner.apply_output_control(
         graph.session_identity, control_chunk(INTERRUPT, turn=2)
@@ -2716,7 +2742,7 @@ async def test_reply_output_controls_reject_stale_and_interrupted_replies() -> N
     )
     accepted_interrupt = control_chunk(INTERRUPT, turn=2, source="dialog")
     assert runner.apply_output_control(graph.session_identity, accepted_interrupt)
-    assert notifications[-1] == accepted_interrupt
+    assert (control_type(notifications[-1]), notifications[-1].turn) == (INTERRUPT, 2)
     runner.emit_session_output(dialog, "prompt", 0, control_chunk(TURN_STARTED, turn=2))
     assert graph.playback.active_reply_turn is None
     with pytest.raises(ValueError, match="only yield and resume"):
@@ -2967,7 +2993,7 @@ async def test_yield_keeps_new_media_and_terminal_in_fifo_until_resume(
     bind_reply(runner, dialog, 1)
     leave_graph_open(monkeypatch, runner)
     notifications: list[TimedChunk] = []
-    runner.set_output_control_sink(graph.session_identity, notifications.append)
+    graph.playback.send_output_control = notifications.append
 
     first_pcm = b"a" * 3200
     first = replace(speaker_audio(1, 0), payload=first_pcm)
@@ -3019,7 +3045,7 @@ async def test_yield_retains_unread_audio_prefix_and_terminal_before_resume(
     bind_reply(runner, dialog, 1)
     leave_graph_open(monkeypatch, runner)
     notifications: list[TimedChunk] = []
-    runner.set_output_control_sink(graph.session_identity, notifications.append)
+    graph.playback.send_output_control = notifications.append
     pacer = graph.playback.pacers["speaker"]
     pacer.is_input_ended = True
     pcm_a = b"a" * 3200
@@ -3112,7 +3138,7 @@ async def test_canonical_interrupt_fences_at_ingress_and_uses_the_original_contr
     graph, dialog = output_control_runtime(runner, max_output_chunks=4)
     leave_graph_open(monkeypatch, runner)
     notifications: list[TimedChunk] = []
-    runner.set_output_control_sink(graph.session_identity, notifications.append)
+    graph.playback.send_output_control = notifications.append
     dialog_component = build({"kind": "dialog"})
     question = TimedChunk(
         "text", 0, 0, 0, {"text": "question", "is_final": True}, TRANSCRIPT_FORMAT

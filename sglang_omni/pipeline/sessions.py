@@ -58,7 +58,7 @@ from sglang_omni.proto.streams import (
     control_type,
     is_interrupted_reply,
 )
-from sglang_omni.sglive.playback import OutputControlSink, Playback
+from sglang_omni.sglive.playback import Playback
 from sglang_omni.sglive.recovery import TentativeBargeInPolicy
 
 logger = logging.getLogger(__name__)
@@ -349,19 +349,6 @@ class CoordinatorSessions:
         else:
             pass
 
-    def set_output_control_sink(
-        self, session_identity: SessionIdentity, sink: OutputControlSink | None
-    ) -> None:
-        graph = self.graphs.get(session_identity.id)
-        if graph is None or graph.session_identity != session_identity:
-            raise ValueError("stale session reference")
-        elif graph.graph.reply_owner is None:
-            raise ValueError("session graph has no supported reply owner")
-        elif sink is not None and graph.playback.output_control_sink is not None:
-            raise ValueError("an output control sink is already registered")
-        else:
-            graph.playback.output_control_sink = sink
-
     def observe_graph_output(
         self,
         graph: SessionGraphRuntime,
@@ -414,6 +401,7 @@ class CoordinatorSessions:
         limits: SessionLimits | None = None,
         session_id: str | None = None,
         tentative_barge_in: bool = False,
+        notifies_output_control: bool = False,
     ) -> SessionIdentity:
         """Open an explicit route, or else the pipeline's declared Session, before accepting input.
 
@@ -438,6 +426,7 @@ class CoordinatorSessions:
                         limits=limits,
                         session_id=session_id,
                         tentative_barge_in=tentative_barge_in,
+                        notifies_output_control=notifies_output_control,
                     )
                 elif self.session_route is not None:
                     return await self.open_route(
