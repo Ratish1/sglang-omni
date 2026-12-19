@@ -75,9 +75,6 @@ from sglang_omni.sglive.recovery import OutputControlDecision, TentativeBargeInP
 
 logger = logging.getLogger(__name__)
 
-# How often the drain after the client's EOS looks again at what the graph still holds.
-FULL_QUEUE_RETRY_S = 0.005
-
 
 class SessionGraphRunner(CoordinatorSessions):
     """Runs the coordinator's Session graphs over its node sessions."""
@@ -274,6 +271,7 @@ class SessionGraphRunner(CoordinatorSessions):
                 return False
             else:
                 graph.playback.fence_presentation(turn)
+                graph.drain_wake.set()
                 self.notify_output_control(graph, event)
                 return True
         elif (
@@ -389,6 +387,7 @@ class SessionGraphRunner(CoordinatorSessions):
             ((name, node),) = graph.nodes.items()
             if control_type(event) == INTERRUPT:
                 graph.playback.clear_turn(name, event)
+                graph.drain_wake.set()
             else:
                 pass
             await self.control_session(
@@ -451,10 +450,12 @@ class SessionGraphRunner(CoordinatorSessions):
                 and is_interrupted_reply(item.chunk, event.turn)
             ]:
                 inbox.drop(item)
+            graph.drain_wake.set()
         else:
             pass
         if control_type(event) == INTERRUPT and target in graph.playback.pacers:
             graph.playback.clear_turn(target, event)
+            graph.drain_wake.set()
             await self.report_delivered(graph, target, event.turn)
             return True
         elif control_type(event) is None and self.is_interrupted(graph, target, event):
@@ -808,6 +809,7 @@ class SessionGraphRunner(CoordinatorSessions):
                 pass
             else:
                 graph.nodes[name].inbox.drop(dropped)
+                graph.drain_wake.set()
                 self.confirm_graph_input(graph, name, dropped.chunk)
         if chunk.eos:
             graph.end_input = chunk
@@ -944,6 +946,7 @@ class SessionGraphRunner(CoordinatorSessions):
         """
         delivery: asyncio.Task[None] | None = None
         async for output in self.session_outputs(graph.nodes[name].session_identity):
+            graph.drain_wake.set()
             if output.kind == "input_done":
                 client_seq = graph.client_sequences[name].pop(output.input_seq, None)
                 if client_seq is None:
@@ -1141,6 +1144,7 @@ class SessionGraphRunner(CoordinatorSessions):
             graph.open_turns.add(output.turn)
         elif event in (TURN_DONE, TURN_EMPTY, TURN_INTERRUPTED):
             graph.open_turns.discard(output.turn)
+            graph.drain_wake.set()
             self.release_client_eos(graph)
         else:
             pass
@@ -1214,6 +1218,7 @@ class SessionGraphRunner(CoordinatorSessions):
         graph.pending_input_done[chunk.seq] -= 1
         if graph.pending_input_done[chunk.seq] == 0:
             del graph.pending_input_done[chunk.seq]
+            graph.drain_wake.set()
             graph.unit_readiness.pop(chunk.seq, None)
             if chunk.eos:
                 graph.drain_task = asyncio.create_task(
@@ -1244,10 +1249,16 @@ class SessionGraphRunner(CoordinatorSessions):
                     for pacer in graph.playback.pacers.values()
                 )
             ):
-                if asyncio.get_running_loop().time() >= deadline:
-                    raise TimeoutError("Session graph did not drain after EOS")
-                else:
-                    await asyncio.sleep(FULL_QUEUE_RETRY_S)
+                graph.drain_wake.clear()
+                try:
+                    await asyncio.wait_for(
+                        graph.drain_wake.wait(),
+                        deadline - asyncio.get_running_loop().time(),
+                    )
+                except asyncio.TimeoutError:
+                    raise TimeoutError(
+                        "Session graph did not drain after EOS"
+                    ) from None
             self.emit_graph_input_done(graph, name, chunk)
         except Exception as error:
             graph.error = graph.error or error
@@ -1299,15 +1310,18 @@ class SessionGraphRunner(CoordinatorSessions):
                     for turn in graph.interrupted_turns.get(name, ())
                 ):
                     graph.playback.output_bytes -= size
+                    graph.drain_wake.set()
                     continue
                 elif graph.playback.is_presentation_interrupted(name, output):
                     graph.playback.output_bytes -= size
+                    graph.drain_wake.set()
                     continue
                 elif is_paced:
                     published = self.publish_graph_output(graph, name, output)
                 else:
                     published = output
                 graph.playback.sent(name, published, size)
+                graph.drain_wake.set()
                 published = replace(published, seq=graph.next_output)
                 graph.next_output += 1
                 if is_paced and control_type(output) == TURN_DONE:

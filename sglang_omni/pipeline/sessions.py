@@ -293,6 +293,8 @@ class SessionGraphRuntime:
     # note (ratish): The nodes the client's EOS has not been given to yet, each with the EOS's wire bytes.
     eos_waiting: dict[str, int] = field(default_factory=dict)
     drain_task: asyncio.Task[None] | None = None
+    # Set whenever work the drain after the client's EOS waits for has left: an input taken or finished, an output routed or taken, a turn ended.
+    drain_wake: asyncio.Event = field(default_factory=asyncio.Event)
     modality_end_ms: dict[str, float] = field(default_factory=dict)
     ended_modalities: set[str] = field(default_factory=set)
     next_input: int = 0
@@ -781,6 +783,10 @@ class CoordinatorSessions:
                     inbox.counts[item.source] -= 1
                     inbox.held_bytes -= item.encoded_bytes
                     inbox.wake.set()
+                    if session.conversation is not None:
+                        session.conversation.drain_wake.set()
+                    else:
+                        pass
         except Exception as exc:
             self.fail_session(session, exc)
 
