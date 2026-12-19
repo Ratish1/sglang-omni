@@ -68,6 +68,7 @@ from sglang_omni.serve.realtime.output import (
     PlaybackControl,
     PlaybackControlCommand,
     PluginChunk,
+    ReplyFormat,
     ResponseFinished,
     ResponseHeard,
     ResponseProgress,
@@ -210,8 +211,7 @@ class SessionBridge(InteractionAdapter):
         *,
         limits: SessionLimits | None = None,
         request_builder: Callable[[SessionConfiguration], OmniRequest] | None = None,
-        reply_ids: tuple[str, str] = ("resp_{reply}", "item_{reply}"),
-        has_text: bool = True,
+        reply_format: ReplyFormat = ReplyFormat(),
     ) -> None:
         if ports.audio_input.format not in INPUT_ENCODERS or (
             ports.output is not None and ports.output.format not in OUTPUT_DECODERS
@@ -227,8 +227,7 @@ class SessionBridge(InteractionAdapter):
         self.client = client
         self.ports = ports
         self.request_builder = request_builder
-        # The formats of a reply's response id and of its message item id: {session} and {open} are the Session's id and open index, {reply} counts the session's replies from 0, {unit} is the input the reply's first output answers, and {response}, for the item id, is the response id.
-        self.reply_ids = reply_ids
+        self.reply_format = reply_format
         self.limits = limits or SessionLimits()
         self.cleanup_timeout_s = self.limits.operation_timeout_s
         self.client_output_bytes: int | None = None
@@ -290,7 +289,7 @@ class SessionBridge(InteractionAdapter):
         self.user_item_id: str | None = None
         self.is_user_item_open = False
         self.turn_count = 0
-        self.response = ResponseWriter(has_text)
+        self.response = ResponseWriter(reply_format)
         self.response_turn: int | None = None
         # note (Haoling Pu): a truncate still cuts the last ended response until the next reply starts.
         self.ended_response: tuple[int | None, str, str, ResponseStatus] | None = None
@@ -562,7 +561,7 @@ class SessionBridge(InteractionAdapter):
         return self.user_item_id
 
     def start_response(self, output: OutputChunk) -> list[OutputEvent]:
-        """Open the reply output belongs to, when none is open, under the ids reply_ids gives it."""
+        """Open the reply output belongs to, when none is open, under the ids reply_format gives it."""
         if self.response.response_id is not None:
             return []
         else:
@@ -573,8 +572,8 @@ class SessionBridge(InteractionAdapter):
                 "reply": self.turn_count,
                 "unit": output.input_seq,
             }
-            response_id = self.reply_ids[0].format(**fields)
-            item_id = self.reply_ids[1].format(response=response_id, **fields)
+            response_id = self.reply_format.response_id.format(**fields)
+            item_id = self.reply_format.item_id.format(response=response_id, **fields)
             self.response_turn = turn
             self.item_turns[item_id] = turn
             self.turn_responses[turn] = response_id

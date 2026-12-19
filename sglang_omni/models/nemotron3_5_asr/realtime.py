@@ -19,6 +19,7 @@ from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
+from sglang_omni.serve.realtime.output import ReplyFormat
 from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import Capabilities
@@ -62,7 +63,7 @@ def create_realtime_deployment(
             ports,
             limits=session_limits,
             request_builder=build_session_request,
-            reply_ids=("asr_{session}_{open}", "{response}_text"),
+            reply_format=ReplyFormat("asr_{session}_{open}", "{response}_text"),
         )
 
     return RealtimeDeployment(

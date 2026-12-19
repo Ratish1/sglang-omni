@@ -25,7 +25,12 @@ from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
-from sglang_omni.serve.realtime.output import OutputEvent, TurnFailure, UnitRead
+from sglang_omni.serve.realtime.output import (
+    OutputEvent,
+    ReplyFormat,
+    TurnFailure,
+    UnitRead,
+)
 from sglang_omni.serve.realtime.schema import AudioReference, SessionConfiguration
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import (
@@ -102,7 +107,9 @@ class HaruRealtimeAdapter(SessionBridge):
             PORTS,
             limits=session_limits,
             request_builder=partial(build_session_request, pipeline_config),
-            reply_ids=("{session}-o{open}-r{reply}", "{response}-message"),
+            reply_format=ReplyFormat(
+                "{session}-o{open}-r{reply}", "{response}-message"
+            ),
         )
 
     async def open(

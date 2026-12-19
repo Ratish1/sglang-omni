@@ -20,6 +20,7 @@ from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
+from sglang_omni.serve.realtime.output import ReplyFormat
 from sglang_omni.serve.realtime.runtime import SessionRuntime
 from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
@@ -63,7 +64,9 @@ def deployment(
             PORTS,
             limits=limits,
             request_builder=build_session_request,
-            reply_ids=("{session}-o{open}-u{unit}", "{response}-item"),
+            reply_format=ReplyFormat(
+                "{session}-o{open}-u{unit}", "{response}-item", has_audio=True
+            ),
         ),
         limits=runtime_limits_for_pipeline(
             pipeline_config,

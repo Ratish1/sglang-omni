@@ -331,8 +331,9 @@ def test_codec_empty_session_drains_without_audio() -> None:
         audio_chunk(b"", eos=True), stage_payload({"eos": True}), context
     )
     assert output.data["pcm"] == b""
-    assert emitted_chunks[-1].eos
-    assert emitted_chunks[-1].duration_ms == 0
+    (audio,) = [chunk for chunk in emitted_chunks if chunk.modality == "audio"]
+    assert audio.eos
+    assert audio.duration_ms == 0
 
 
 def test_codec_sessions_keep_history_and_completion_independent() -> None:

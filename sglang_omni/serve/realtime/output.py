@@ -173,22 +173,31 @@ OutputEvent = (
 )
 
 
+@dataclass(frozen=True)
+class ReplyFormat:
+    """How a producer's replies read on the wire. response_id and item_id are the formats of a reply's response id and of its message item id: {session} and {open} are the Session's id and open index, {reply} counts the session's replies from 0, {unit} is the input the reply's first output answers, and {response}, for the item id, is the response id. has_text says the replies have words, so a reply closes its text; has_audio says a reply has an audio part even when it wrote no audio."""
+
+    response_id: str = "resp_{reply}"
+    item_id: str = "item_{reply}"
+    has_text: bool = True
+    has_audio: bool = False
+
+
 class ResponseWriter:
     """The response a producer has open: its ids, the text and audio written so far, and the events that close it."""
 
-    def __init__(self, has_text: bool = True) -> None:
+    def __init__(self, reply_format: ReplyFormat = ReplyFormat()) -> None:
+        self.reply_format = reply_format
         self.response_id: str | None = None
         self.item_id = ""
         self.text = ""
-        self.has_audio = False
-        # Whether the producer's replies have words at all; one that only plays closes no text.
-        self.has_text = has_text
+        self.has_audio = reply_format.has_audio
 
     def start(self, response_id: str, item_id: str) -> ResponseStarted:
         self.response_id = response_id
         self.item_id = item_id
         self.text = ""
-        self.has_audio = False
+        self.has_audio = self.reply_format.has_audio
         return ResponseStarted(response_id)
 
     def write_text(self, text: str) -> TextDelta:
@@ -202,7 +211,7 @@ class ResponseWriter:
     def finish(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
         """Close the response: its whole text when its producer has words, the end of its audio when it has any, and its end with status and reason."""
         events: list[OutputEvent] = []
-        if self.has_text:
+        if self.reply_format.has_text:
             events.append(TextFinished(self.response_id, self.item_id, self.text))
         else:
             pass

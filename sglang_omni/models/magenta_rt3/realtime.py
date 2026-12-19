@@ -35,7 +35,7 @@ from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
-from sglang_omni.serve.realtime.output import TurnFailure
+from sglang_omni.serve.realtime.output import ReplyFormat, TurnFailure
 from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import (
@@ -105,8 +105,9 @@ class MagentaRT3RealtimeAdapter(SessionBridge):
             PORTS,
             limits=session_limits,
             request_builder=self.build_session_request,
-            reply_ids=("{session}-o{open}", "{response}-message"),
-            has_text=False,
+            reply_format=ReplyFormat(
+                "{session}-o{open}", "{response}-message", has_text=False
+            ),
         )
 
     def build_session_request(self, session: SessionConfiguration) -> OmniRequest:

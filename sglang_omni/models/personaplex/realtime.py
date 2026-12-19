@@ -17,6 +17,7 @@ from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
+from sglang_omni.serve.realtime.output import ReplyFormat
 from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import MS_PER_SECOND, Capabilities
@@ -62,7 +63,7 @@ def create_realtime_deployment(
             request_builder=lambda session: build_session_request(
                 pipeline_config, session
             ),
-            reply_ids=("{session}-o{open}", "{response}-message"),
+            reply_format=ReplyFormat("{session}-o{open}", "{response}-message"),
         )
 
     return RealtimeDeployment(

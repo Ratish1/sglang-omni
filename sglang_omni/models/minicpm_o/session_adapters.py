@@ -72,6 +72,7 @@ from sglang_omni.serve.realtime.manager import (
 from sglang_omni.serve.realtime.output import (
     FunctionCallFinished,
     OutputEvent,
+    ReplyFormat,
     UnitRead,
 )
 from sglang_omni.serve.realtime.schema import SessionConfiguration
@@ -765,7 +766,9 @@ class RealtimeAdapter(SessionBridge):
             client,
             PORTS,
             request_builder=partial(build_session_request, config),
-            reply_ids=("{session}-response-{reply}", "{response}-message"),
+            reply_format=ReplyFormat(
+                "{session}-response-{reply}", "{response}-message"
+            ),
         )
         self.projections[(TOOL, TOOL_CALL)] = self.on_tool_call
 
