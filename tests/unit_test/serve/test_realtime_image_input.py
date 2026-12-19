@@ -3,22 +3,17 @@
 
 import base64
 import json
-from dataclasses import replace
 
 import pytest
 from pydantic import ValidationError
 from starlette.testclient import WebSocketTestSession
 
+from sglang_omni.proto.streams import PCM16, AudioPort, SessionPorts
 from sglang_omni.serve.realtime.schema import CLIENT_EVENT, JsonObject
-from sglang_omni.serve.realtime.types import Capabilities
+from sglang_omni.serve.realtime.session_bridge import SessionBridge
+from sglang_omni.serve.realtime.types import Capabilities, Unit
 from tests.unit_test.fixtures.realtime_fakes import ScriptedAdapter
-from tests.unit_test.serve.test_realtime_coordinator_adapter import (
-    SESSION_CONFIG,
-    RecordingSink,
-    SessionCoordinator,
-    build_adapter,
-    build_unit,
-)
+from tests.unit_test.fixtures.session_client import FakeSessionClient
 from tests.unit_test.serve.test_realtime_duplex_negotiation import FRAMES_BY_SLICES
 from tests.unit_test.serve.test_realtime_duplex_session import (
     UNIT_BYTES,
@@ -146,19 +141,35 @@ def test_image_grant_follows_capabilities(modalities: tuple[str, ...]) -> None:
 
 
 @pytest.mark.asyncio
-async def test_adapter_payload_preserves_audio_and_bundles_image() -> None:
-    coordinator = SessionCoordinator([])
-    adapter = build_adapter(coordinator)
-    await adapter.open("session", SESSION_CONFIG, RecordingSink())
-    unit = replace(build_unit(2, is_eos=True), images=(JPEG,))
-    assert await adapter.process(unit) == unit.real_samples
-    await adapter.close()
-    chunk = coordinator.appended[0]
+async def test_a_native_unit_goes_as_one_chunk_with_its_frames() -> None:
+    client = FakeSessionClient()
+    bridge = SessionBridge(
+        client,
+        SessionPorts(
+            input=(AudioPort(PCM16, 16000),),
+            output=None,
+            unit_ms=20,
+            answers_units=True,
+        ),
+    )
+
+    async def discard(event, unit=None) -> None:
+        pass
+
+    await bridge.open(
+        "session",
+        {"audio": {"input": {"format": {"type": "audio/pcm", "rate": 16000}}}},
+        discard,
+    )
+    unit = Unit(0, 0, b"\1\0" * 320, 320, True, ("text",), images=(JPEG,))
+    assert await bridge.process(unit) == unit.real_samples
+    await bridge.close()
+    chunk = client.appended[0]
     assert chunk.payload == {"pcm": unit.pcm, "images": [JPEG]}
     assert (chunk.modality, chunk.format, chunk.seq, chunk.eos) == (
         "audio",
         "pcm16",
-        2,
+        0,
         True,
     )
 
