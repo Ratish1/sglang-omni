@@ -6,7 +6,7 @@ import math
 from collections import deque
 from dataclasses import dataclass, replace
 
-from sglang_omni.serve.realtime.control import Closed, Failure
+from sglang_omni.serve.realtime.control import Closed, ControlEvent, Failure
 from sglang_omni.serve.realtime.output import (
     AudioDelta,
     AudioFinished,
