@@ -102,6 +102,7 @@ class HaruRealtimeAdapter(SessionBridge):
             PORTS,
             limits=session_limits,
             request_builder=partial(build_session_request, pipeline_config),
+            reply_ids=("{session}-o{open}-r{reply}", "{response}-message"),
         )
 
     async def open(

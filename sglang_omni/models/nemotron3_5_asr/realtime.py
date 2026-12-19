@@ -62,6 +62,7 @@ def create_realtime_deployment(
             ports,
             limits=session_limits,
             request_builder=build_session_request,
+            reply_ids=("asr_{session}_{open}", "{response}_text"),
         )
 
     return RealtimeDeployment(

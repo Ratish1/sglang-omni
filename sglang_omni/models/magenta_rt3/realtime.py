@@ -105,6 +105,7 @@ class MagentaRT3RealtimeAdapter(SessionBridge):
             PORTS,
             limits=session_limits,
             request_builder=self.build_session_request,
+            reply_ids=("{session}-o{open}", "{response}-message"),
         )
 
     def build_session_request(self, session: SessionConfiguration) -> OmniRequest:

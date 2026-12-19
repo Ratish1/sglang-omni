@@ -62,6 +62,7 @@ def create_realtime_deployment(
             request_builder=lambda session: build_session_request(
                 pipeline_config, session
             ),
+            reply_ids=("{session}-o{open}", "{response}-message"),
         )
 
     return RealtimeDeployment(

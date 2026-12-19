@@ -210,6 +210,7 @@ class SessionBridge(InteractionAdapter):
         *,
         limits: SessionLimits | None = None,
         request_builder: Callable[[SessionConfiguration], OmniRequest] | None = None,
+        reply_ids: tuple[str, str] = ("resp_{reply}", "item_{reply}"),
     ) -> None:
         if ports.audio_input.format not in INPUT_ENCODERS or (
             ports.output is not None and ports.output.format not in OUTPUT_DECODERS
@@ -225,6 +226,8 @@ class SessionBridge(InteractionAdapter):
         self.client = client
         self.ports = ports
         self.request_builder = request_builder
+        # The formats of a reply's response id and of its message item id: {session} and {open} are the Session's id and open index, {reply} counts the session's replies from 0, {unit} is the input the reply's first output answers, and {response}, for the item id, is the response id.
+        self.reply_ids = reply_ids
         self.limits = limits or SessionLimits()
         self.cleanup_timeout_s = self.limits.operation_timeout_s
         self.client_output_bytes: int | None = None
@@ -557,15 +560,21 @@ class SessionBridge(InteractionAdapter):
         self.is_user_item_open = True
         return self.user_item_id
 
-    def reply_ids(self) -> tuple[str, str]:
-        """The response id and the message item id of the reply about to start."""
-        return f"resp_{self.turn_count}", f"item_{self.turn_count}"
-
-    def start_response(self, turn: int | None) -> list[OutputEvent]:
+    def start_response(self, output: OutputChunk) -> list[OutputEvent]:
+        """Open the reply output belongs to, when none is open, under the ids reply_ids gives it."""
         if self.response.response_id is not None:
             return []
         else:
-            response_id, item_id = self.reply_ids()
+            assert self.session_identity is not None
+            turn = output.turn
+            fields = {
+                "session": self.session_identity.id,
+                "open": self.session_identity.open_index,
+                "reply": self.turn_count,
+                "unit": output.input_seq,
+            }
+            response_id = self.reply_ids[0].format(**fields)
+            item_id = self.reply_ids[1].format(response=response_id, **fields)
             self.response_turn = turn
             self.item_turns[item_id] = turn
             self.turn_responses[turn] = response_id
@@ -583,13 +592,13 @@ class SessionBridge(InteractionAdapter):
         return [InputTranscription(item_id, payload["text"], payload["is_final"])]
 
     def on_text_delta(self, output: OutputChunk) -> list[OutputEvent]:
-        events = self.start_response(output.turn)
+        events = self.start_response(output)
         events.append(self.response.write_text(output.payload["text"]))
         return events
 
     def on_running_text(self, output: OutputChunk) -> list[OutputEvent]:
         """A streaming recognizer's text is one response for its whole input: every chunk adds its new text, and the response closes with the recognizer's whole text."""
-        events = self.start_response(output.turn)
+        events = self.start_response(output)
         if output.payload["text"]:
             events.append(self.response.write_text(output.payload["text"]))
         else:
@@ -600,7 +609,7 @@ class SessionBridge(InteractionAdapter):
     def on_voice_unit(self, output: OutputChunk) -> list[OutputEvent]:
         """What a native model says in one unit: its words, then their audio; a silent unit says nothing."""
         text, pcm = output.payload["text"], output.payload["pcm"]
-        events = self.start_response(output.turn) if text or pcm else []
+        events = self.start_response(output) if text or pcm else []
         if text:
             events.append(self.response.write_text(text))
         else:
@@ -613,7 +622,7 @@ class SessionBridge(InteractionAdapter):
 
     def on_audio(self, output: OutputChunk) -> list[OutputEvent]:
         if output.payload:
-            events = self.start_response(output.turn)
+            events = self.start_response(output)
             events.append(self.response.write_audio(self.decode_output(output.payload)))
             return events
         else:
@@ -680,7 +689,7 @@ class SessionBridge(InteractionAdapter):
 
     def on_turn_started(self, output: OutputChunk) -> list[OutputEvent]:
         self.ended_response = None
-        return self.start_response(output.turn)
+        return self.start_response(output)
 
     def finish_response(
         self, status: ResponseStatus, reason: str, output: OutputChunk
@@ -701,7 +710,7 @@ class SessionBridge(InteractionAdapter):
                 pass
         else:
             pass
-        events = self.start_response(output.turn)
+        events = self.start_response(output)
         ids = (self.response.response_id, self.response.item_id)
         events.extend(self.response.finish(status, reason))
         self.ended_response = (self.response_turn, *ids, status)
@@ -727,7 +736,7 @@ class SessionBridge(InteractionAdapter):
             )
 
     def on_turn_empty(self, output: OutputChunk) -> list[OutputEvent]:
-        events = self.start_response(output.turn)
+        events = self.start_response(output)
         events.append(
             ResponseFinished(
                 self.response.response_id,

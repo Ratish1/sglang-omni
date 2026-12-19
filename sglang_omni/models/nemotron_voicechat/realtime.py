@@ -59,7 +59,11 @@ def deployment(
             tail_policy="pad",
         ),
         lambda: SessionBridge(
-            client, PORTS, limits=limits, request_builder=build_session_request
+            client,
+            PORTS,
+            limits=limits,
+            request_builder=build_session_request,
+            reply_ids=("{session}-o{open}-u{unit}", "{response}-item"),
         ),
         limits=runtime_limits_for_pipeline(
             pipeline_config,
