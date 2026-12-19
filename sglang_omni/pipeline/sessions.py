@@ -233,6 +233,9 @@ class Session:
     stages: tuple[str, ...]
     bindings: dict[str, int]
     limits: SessionLimits
+    # The conversation this node belongs to and its name there, set once every node of the conversation is open.
+    conversation: SessionGraphRuntime | None = None
+    name: str = ""
     opened: list[str] = field(default_factory=list)
     inbox: NodeInbox = field(default_factory=NodeInbox)
     # Note (Junnan Li): Waiting controls in arrival order, each with the input seq it arrived at; the pump stops before the first.
@@ -259,23 +262,15 @@ class Session:
 
 @dataclass(kw_only=True)
 class SessionGraphRuntime:
-    """One open of a session graph: one node session per node, routed by format.
+    """One conversation: its nodes, routed by format, and what its client hears.
 
-    Client input goes to every node reading input; a node output goes to
-    the nodes reading that format from it and, when published, to the
-    client. Each node numbers its own input, so client_sequences maps a node's
-    input seq back to the client seq it carries, and the client's input_done
-    arrives once every input node has confirmed its copy. A node's inbox is
-    its node session's inbox and holds what its edges carry until the node's
-    pump takes it, each edge within its own bound. A node that publishes
-    audio publishes through its pacer in playback.pacers.
+    Client input goes to every node reading input; a node output goes to the nodes reading that format from it and, when published, to the client. Each node numbers its own input, so client_sequences maps a node's input seq back to the client seq it carries, and the client's input_done arrives once every input node has confirmed its copy. A node's inbox holds what its edges carry until the node's pump takes it, each edge within its own bound. A node that publishes audio publishes through its pacer in playback.pacers.
     """
 
     session_identity: SessionIdentity
     graph: SessionGraph
-    nodes: dict[str, SessionIdentity]
+    nodes: dict[str, Session]
     limits: SessionLimits
-    inboxes: dict[str, NodeInbox]
     playback: Playback
     # note (Junnan Li): Interrupted reply IDs remain fenced until the graph closes; late tools may outlive later replies.
     interrupted_turns: dict[str, set[int]] = field(default_factory=dict)
@@ -332,9 +327,6 @@ class CoordinatorSessions:
         self.session_unavailable_stages: set[str] = set()
         self.sessions: dict[str, Session] = {}
         self.graphs: dict[str, SessionGraphRuntime] = {}
-        self.graph_node_associations: dict[
-            SessionIdentity, tuple[SessionIdentity, str]
-        ] = {}
         self.session_route: Callable[[], list[str]] | None = None
         self.session_graph: SessionGraph | None = None
         self.session_stream_handlers: dict[str, SessionStreamHandler] = {}
@@ -693,14 +685,10 @@ class CoordinatorSessions:
             or is_automatic_final
         )
         if should_observe:
-            association = self.graph_node_associations.get(session.session_identity)
-            if association is not None:
-                graph_identity, node_name = association
-                graph = self.graphs.get(graph_identity.id)
-                if graph is not None and graph.session_identity == graph_identity:
-                    output = self.observe_graph_output(graph, node_name, output)
-                else:
-                    pass
+            if session.conversation is not None:
+                output = self.observe_graph_output(
+                    session.conversation, session.name, output
+                )
             else:
                 pass
         else:
@@ -799,14 +787,9 @@ class CoordinatorSessions:
     def take_input(
         self, session: Session, item: InboxItem
     ) -> Iterator[tuple[TimedChunk, bool, str]]:
-        """The appends that carry an item the pump took, with whether a fragment follows and the request id: a route's chunk as admitted; a graph node's chunk at the node's next seq, or its fragments while its turn is not interrupted at the node."""
-        association = self.graph_node_associations.get(session.session_identity)
-        if association is None:
-            yield item.chunk, False, item.request_id
-            return
-        else:
-            graph_identity, name = association
-        graph = self.graphs[graph_identity.id]
+        """The appends that carry an item the pump took, with whether a fragment follows and the request id: the chunk at the node's next seq, or its fragments while its turn is not interrupted at the node."""
+        graph, name = session.conversation, session.name
+        assert graph is not None
         seq = session.next_input
         max_chunk_bytes = session.limits.max_chunk_bytes
         if graph.is_closing:

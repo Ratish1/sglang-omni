@@ -15,6 +15,7 @@ from sglang_omni.admission import QueueFullError
 from sglang_omni.pipeline.session_delivery import DeliveryPacer
 from sglang_omni.pipeline.sessions import (
     CoordinatorSessions,
+    Session,
     SessionGraphRuntime,
     admit_input,
     check_timing,
@@ -370,7 +371,7 @@ class SessionGraphRunner(CoordinatorSessions):
             pass
         if len(graph.graph.nodes) == 1:
             # note (ratish): A graph of one node is a route, so a client control follows the input accepted before it, which may still wait in the inbox.
-            (inbox,) = graph.inboxes.values()
+            (inbox,) = (node.inbox for node in graph.nodes.values())
             next_input = graph.next_input
             while any(
                 item.client_sequence is not None and item.client_sequence < next_input
@@ -391,7 +392,7 @@ class SessionGraphRunner(CoordinatorSessions):
             else:
                 pass
             await self.control_session(
-                node,
+                node.session_identity,
                 event,
                 stages=stages,
                 should_preempt=should_preempt,
@@ -405,7 +406,7 @@ class SessionGraphRunner(CoordinatorSessions):
                     and edge.source == GRAPH_INPUT
                 ):
                     await self.control_session(
-                        graph.nodes[target],
+                        graph.nodes[target].session_identity,
                         event,
                         should_preempt=False,
                         is_ordered=True,
@@ -442,7 +443,7 @@ class SessionGraphRunner(CoordinatorSessions):
         """
         if control_type(event) == INTERRUPT and event.turn is not None:
             graph.interrupted_turns.setdefault(target, set()).add(event.turn)
-            inbox = graph.inboxes[target]
+            inbox = graph.nodes[target].inbox
             for item in [
                 item
                 for item in inbox.queued
@@ -477,7 +478,7 @@ class SessionGraphRunner(CoordinatorSessions):
             and control_type(event) == INTERRUPT
             and event.turn is not None
         ):
-            node = self.sessions[graph.nodes[target].id]
+            node = graph.nodes[target]
             # Note (Junnan Li): An append of the turn still being submitted is named once it is out, so no owner meets it after the control without its name.
             while node.in_flight_append == "accepted" and not node.is_closing:
                 node.inbox.wake.clear()
@@ -491,7 +492,7 @@ class SessionGraphRunner(CoordinatorSessions):
         else:
             preempted_request_ids = ()
         await self.control_session(
-            graph.nodes[target],
+            graph.nodes[target].session_identity,
             event,
             should_preempt=should_preempt,
             is_ordered=edge.source == GRAPH_INPUT,
@@ -590,10 +591,6 @@ class SessionGraphRunner(CoordinatorSessions):
             graph=graph,
             nodes=nodes,
             limits=limits,
-            inboxes={
-                name: self.sessions[identity.id].inbox
-                for name, identity in nodes.items()
-            },
             playback=Playback(
                 output_wake=output_wake,
                 pacers={
@@ -623,8 +620,8 @@ class SessionGraphRunner(CoordinatorSessions):
         )
         self.next_open_index += 1
         self.graphs[session_id] = runtime
-        for name, identity in nodes.items():
-            self.graph_node_associations[identity] = (runtime.session_identity, name)
+        for name, node in nodes.items():
+            node.conversation, node.name = runtime, name
         self.start_graph_tasks(runtime)
         return runtime.session_identity
 
@@ -634,16 +631,15 @@ class SessionGraphRunner(CoordinatorSessions):
         graph: SessionGraph,
         limits: SessionLimits,
         session_id: str,
-    ) -> dict[str, SessionIdentity]:
-        """Open the node sessions upstream first; a failed open closes the ones already open."""
+    ) -> dict[str, Session]:
+        """Open the nodes upstream first; a failed open closes the ones already open."""
         input_nodes = graph.input_nodes()
-        nodes: dict[str, SessionIdentity] = {}
+        nodes: dict[str, Session] = {}
         try:
             for name in graph.order():
-                node = graph.nodes[name]
-                nodes[name] = await self.open_route(
+                identity = await self.open_route(
                     request,
-                    stages=list(node.stages),
+                    stages=list(graph.nodes[name].stages),
                     # Note (Junnan Li): A node fed only by other nodes may wait a whole conversation; the input nodes bound the idle time.
                     limits=(
                         limits
@@ -656,9 +652,10 @@ class SessionGraphRunner(CoordinatorSessions):
                     ),
                     begins_at_entry_stage=len(graph.nodes) == 1,
                 )
+                nodes[name] = self.sessions[identity.id]
         except BaseException:
-            for identity in reversed(list(nodes.values())):
-                await self.close_session(identity)
+            for node in reversed(list(nodes.values())):
+                await self.close_session(node.session_identity)
             raise
         return nodes
 
@@ -686,8 +683,7 @@ class SessionGraphRunner(CoordinatorSessions):
         assert admission_queue is not None
         target = graph.reply_admission_target
         assert target is not None
-        identity = graph.nodes[target]
-        session = self.get_session(identity)
+        session = graph.nodes[target]
         (owner,) = session.stages
         while not graph.is_closing:
             event = await admission_queue.get()
@@ -771,7 +767,7 @@ class SessionGraphRunner(CoordinatorSessions):
             name: next(
                 (
                     item
-                    for item in graph.inboxes[name].queued
+                    for item in graph.nodes[name].inbox.queued
                     if item.source == GRAPH_INPUT
                 ),
                 None,
@@ -811,7 +807,7 @@ class SessionGraphRunner(CoordinatorSessions):
             if dropped is None:
                 pass
             else:
-                graph.inboxes[name].drop(dropped)
+                graph.nodes[name].inbox.drop(dropped)
                 self.confirm_graph_input(graph, name, dropped.chunk)
         if chunk.eos:
             graph.end_input = chunk
@@ -837,7 +833,9 @@ class SessionGraphRunner(CoordinatorSessions):
             graph.playback.stop_pacing()
         else:
             for name in reading_nodes:
-                graph.inboxes[name].put(GRAPH_INPUT, chunk, chunk.seq, encoded_bytes)
+                graph.nodes[name].inbox.put(
+                    GRAPH_INPUT, chunk, chunk.seq, encoded_bytes
+                )
         graph.modality_end_ms[chunk.modality] = chunk.t_start_ms + chunk.duration_ms
         if chunk.eos:
             graph.ended_modalities.add(chunk.modality)
@@ -865,7 +863,7 @@ class SessionGraphRunner(CoordinatorSessions):
                 pass
             else:
                 graph.eos_waiting.pop(name)
-                graph.inboxes[name].put(GRAPH_INPUT, eos, eos.seq, encoded_bytes)
+                graph.nodes[name].inbox.put(GRAPH_INPUT, eos, eos.seq, encoded_bytes)
 
     def edge_capacity(
         self, graph: SessionGraphRuntime, target: str, source: str
@@ -893,7 +891,7 @@ class SessionGraphRunner(CoordinatorSessions):
         encoded_bytes: int,
     ) -> bool:
         """Whether the edge from source into target holds its chunk bound, or a chunk of encoded_bytes would take target's inbox over max_pending_bytes; an empty inbox takes any chunk."""
-        inbox = graph.inboxes[target]
+        inbox = graph.nodes[target].inbox
         return inbox.counts[source] >= self.edge_capacity(graph, target, source) or (
             inbox.held_bytes > 0
             and inbox.held_bytes + encoded_bytes > graph.limits.max_pending_bytes
@@ -908,7 +906,7 @@ class SessionGraphRunner(CoordinatorSessions):
         encoded_bytes: int,
     ) -> None:
         """Queue a node's chunk of encoded_bytes on its edge into target; a full edge holds the producer or drops its own oldest chunk, and a chunk of any turn interrupted at target is dropped."""
-        inbox = graph.inboxes[target]
+        inbox = graph.nodes[target].inbox
         overflow = graph.graph.nodes[target].bound(source).overflow
         while (
             overflow == "block"
@@ -945,7 +943,7 @@ class SessionGraphRunner(CoordinatorSessions):
         the outputs only the client hears go on, and every other output waits.
         """
         delivery: asyncio.Task[None] | None = None
-        async for output in self.session_outputs(graph.nodes[name]):
+        async for output in self.session_outputs(graph.nodes[name].session_identity):
             if output.kind == "input_done":
                 client_seq = graph.client_sequences[name].pop(output.input_seq, None)
                 if client_seq is None:
@@ -1063,7 +1061,7 @@ class SessionGraphRunner(CoordinatorSessions):
                     await graph.playback.output_wake.wait()
                 graph.playback.unpaced.append((published, encoded_bytes, name))
                 graph.playback.output_wake.set()
-                self.return_turn_end(graph.nodes[name], output)
+                self.return_turn_end(graph.nodes[name].session_identity, output)
             else:
                 pass
         if delivery is None:
@@ -1236,11 +1234,10 @@ class SessionGraphRunner(CoordinatorSessions):
             while (
                 graph.open_turns
                 or graph.pending_input_done
-                or any(inbox.queued for inbox in graph.inboxes.values())
+                or any(node.inbox.queued for node in graph.nodes.values())
                 or any(
-                    self.sessions[identity.id].in_flight_append is not None
-                    or self.sessions[identity.id].outputs
-                    for identity in graph.nodes.values()
+                    node.in_flight_append is not None or node.outputs
+                    for node in graph.nodes.values()
                 )
                 or any(
                     pacer.items or pacer.unsent
@@ -1348,7 +1345,7 @@ class SessionGraphRunner(CoordinatorSessions):
         encoded_bytes = wire_size(chunk.to_dict())
         for reader in graph.graph.reading_nodes(name, output.format):
             await self.put_graph_inbox(graph, reader, name, chunk, encoded_bytes)
-        self.return_turn_end(graph.nodes[name], output)
+        self.return_turn_end(graph.nodes[name].session_identity, output)
 
     def begin_graph_close(self, graph: SessionGraphRuntime) -> None:
         if graph.close_task is None:
@@ -1382,7 +1379,7 @@ class SessionGraphRunner(CoordinatorSessions):
         graph.is_closing = True
         graph.playback.output_wake.set()
         # note (ratish): A client control waiting for its earlier input wakes to the close.
-        for inbox in graph.inboxes.values():
+        for inbox in (node.inbox for node in graph.nodes.values()):
             inbox.wake.set()
         reply_admission_task = graph.reply_admission_task
         if reply_admission_task is not None:
@@ -1398,16 +1395,12 @@ class SessionGraphRunner(CoordinatorSessions):
         else:
             pass
         unclosed: dict[str, Exception] = {}
-        for name, identity in reversed(list(graph.nodes.items())):
-            node = self.sessions.get(identity.id)
+        for name, node in reversed(list(graph.nodes.items())):
             try:
-                await self.close_session(identity)
+                await self.close_session(node.session_identity)
             except Exception as exc:
                 unclosed[name] = exc
-            if node is not None and node.error is not None:
-                graph.error = graph.error or node.error
-            else:
-                pass
+            graph.error = graph.error or node.error
         if unclosed:
             graph.cleanup_error = RuntimeError(
                 f"graph nodes {sorted(unclosed)} did not close: {unclosed}"
@@ -1420,6 +1413,4 @@ class SessionGraphRunner(CoordinatorSessions):
         graph.playback.close()
         end_input_waits(graph.input_waiters, graph.error)
         self.graphs.pop(graph.session_identity.id, None)
-        for identity in graph.nodes.values():
-            self.graph_node_associations.pop(identity, None)
         self.notify_session_closed()
