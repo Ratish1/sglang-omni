@@ -168,6 +168,11 @@ class Playback:
                 return output, size, name
             else:
                 pass
+        self.arm_wake(now)
+        return None
+
+    def arm_wake(self, now: float) -> None:
+        """Set output_wake when the first held output of a pacer may leave."""
         delays_s = [
             delay_s
             for delay_s in (pacer.delay_s(now) for pacer in self.pacers.values())
@@ -183,10 +188,13 @@ class Playback:
             )
         else:
             pass
-        return None
 
     async def wait(self) -> None:
-        """Return at the wake: an output arrived, or take found a held output that may leave by now."""
+        """Return at the wake, or once the first held output of a pacer may leave."""
+        if self.output_wake.is_set():
+            pass
+        else:
+            self.arm_wake(asyncio.get_running_loop().time())
         await self.output_wake.wait()
         self.output_wake.clear()
 
