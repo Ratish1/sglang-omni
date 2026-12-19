@@ -54,6 +54,7 @@ from functools import partial
 from typing import Protocol
 
 from sglang_omni.admission import QueueFullError
+from sglang_omni.profiler import nvtx_marks as marks
 from sglang_omni.profiler.duplex_events import (
     capture_session_stage_start,
     emit_session_stage_started,
@@ -770,9 +771,15 @@ class SessionScheduler(SimpleScheduler[StagePayload, StagePayload]):
                                 session_identity=session_identity,
                                 input_chunk=append.chunk,
                             )
-                            updated_payload = self.session_hooks.append(
-                                append.chunk, append.payload, append.context
+                            stage_span = marks.start(
+                                "stage.append:" + type(self.session_hooks).__name__
                             )
+                            try:
+                                updated_payload = self.session_hooks.append(
+                                    append.chunk, append.payload, append.context
+                                )
+                            finally:
+                                marks.stop(stage_span)
                             self.check_usage(session_identity)
                             return updated_payload
                         except BaseException:
@@ -887,7 +894,13 @@ class SessionScheduler(SimpleScheduler[StagePayload, StagePayload]):
                                 )
                         else:
                             pass
-                        updated_payloads = self.session_hooks.append_batch(started)
+                        stage_span = marks.start(
+                            "stage.append_batch:" + type(self.session_hooks).__name__
+                        )
+                        try:
+                            updated_payloads = self.session_hooks.append_batch(started)
+                        finally:
+                            marks.stop(stage_span)
                     except Exception as exc:
                         for append, session in zip(
                             started, started_sessions, strict=True

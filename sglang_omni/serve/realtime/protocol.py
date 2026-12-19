@@ -17,6 +17,7 @@ from starlette.status import (
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from sglang_omni.admission import ContextExhaustedError, SessionCapacityExhaustedError
+from sglang_omni.profiler import nvtx_marks as marks
 from sglang_omni.serve.realtime.constants import (
     CLOSE_REASON_CLIENT_CLOSED,
     CLOSE_REASON_CONTEXT_LIMIT,
@@ -112,6 +113,7 @@ class SharedRealtimeSession:
 
     async def send(self) -> None:
         async for envelope in self.runtime.outputs():
+            encode_span = marks.start("wire.encode")
             if isinstance(envelope.event, ControlEvent):
                 server_event = project_control(envelope.event)
             else:
@@ -138,7 +140,12 @@ class SharedRealtimeSession:
             else:
                 pass
             self.runtime.output_buffer.before_send(envelope)
-            await self.websocket.send_text(json.dumps(server_event, allow_nan=False))
+            text = json.dumps(server_event, allow_nan=False)
+            marks.stop(encode_span)
+            socket_span = marks.start("wire.socket")
+            await self.websocket.send_text(text)
+            marks.stop(socket_span)
+            marks.end("out.wire", id(envelope.event))
             if not isinstance(envelope.event, ControlEvent):
                 self.runtime.mark_activity()
             else:
@@ -191,7 +198,11 @@ class SharedRealtimeSession:
                     event_id = client_event_id
                 else:
                     pass
-                await self.dispatch(raw_event)
+                dispatch_span = marks.start("wire.dispatch")
+                try:
+                    await self.dispatch(raw_event)
+                finally:
+                    marks.stop(dispatch_span)
             except ProtocolError as exc:
                 try:
                     self.runtime.notify(
