@@ -414,6 +414,7 @@ class SessionBridge(InteractionAdapter):
         try:
             async for output in self.client.session_outputs(self.session_identity):
                 marks.end("out.transit", id(output.payload))
+                marks.end("transit.client", id(output.payload))
                 if output.kind == "input_done":
                     self.finish_input(output.input_seq)
                 else:

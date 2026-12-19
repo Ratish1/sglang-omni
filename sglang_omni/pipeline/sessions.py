@@ -540,9 +540,11 @@ class CoordinatorSessions:
         else:
             pass
         check_timing(chunk, None if session.is_node else session.modality_end_ms)
+        admit_span = marks.start("append.admit")
         chunk, encoded_bytes = admit_input(
             chunk, session.limits, session.modality_end_ms, session.ended_modalities
         )
+        marks.stop(admit_span)
         if (
             session.pending_count >= session.limits.max_pending_chunks
             or session.pending_bytes + encoded_bytes > session.limits.max_pending_bytes
@@ -550,6 +552,7 @@ class CoordinatorSessions:
             raise QueueFullError()
         else:
             pass
+        put_span = marks.start("append.put")
         request_id = f"session-{uuid.uuid4()}"
         marks.begin("coord.inbox_wait", request_id)
         session.pending.append(
@@ -587,6 +590,7 @@ class CoordinatorSessions:
         else:
             pass
         session.wake.set()
+        marks.stop(put_span)
         return chunk.seq
 
     async def session_outputs(
@@ -618,15 +622,21 @@ class CoordinatorSessions:
                     while session.outputs and not session.is_closing:
                         output, size = session.outputs.popleft()
                         session.output_bytes -= size
+                        marks.end("transit.node_queue", id(output.payload))
+                        marks.begin("transit.client", id(output.payload))
                         yield output
                 else:
                     while session.outputs and not session.is_closing:
                         output, size = session.outputs.popleft()
+                        marks.end("transit.node_queue", id(output.payload))
+                        marks.begin("transit.playback", id(output.payload))
                         session.output_bytes -= session.pacer.offer(output, size)
                     session.pacer.unsent.extend(session.pacer.release(loop.time()))
                     while session.pacer.unsent and not session.is_closing:
                         output, size = session.pacer.unsent.popleft()
                         session.output_bytes -= size
+                        marks.end("transit.playback", id(output.payload))
+                        marks.begin("transit.client", id(output.payload))
                         self.return_turn_end(session.session_identity, output)
                         seq = session.next_delivered
                         session.next_delivered += 1
@@ -663,6 +673,7 @@ class CoordinatorSessions:
             pass
         if kind == "data" and chunk.payload:
             marks.begin("out.transit", id(chunk.payload))
+            marks.begin("transit.node_queue", id(chunk.payload))
         else:
             pass
         output = OutputChunk(
