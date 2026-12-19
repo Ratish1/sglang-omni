@@ -746,6 +746,56 @@ class SessionGraphRunner(CoordinatorSessions):
         chunk, encoded_bytes = admit_input(
             chunk, graph.limits, graph.modality_end_ms, graph.ended_modalities
         )
+        route = graph.graph.route
+        if (
+            route is not None
+            and not self.is_edge_full(graph, route, GRAPH_INPUT, encoded_bytes)
+            and not self.is_output_full(graph, 0)
+        ):
+            # note (ratish): A route with room has one node to give the input to and nothing to drop or to hold for an EOS order.
+            if done is not None:
+                graph.input_waiters[chunk.seq] = done
+            else:
+                pass
+            graph.pending_input_done[chunk.seq] = 1
+            self.put_client_input(
+                graph, route, chunk, encoded_bytes, ready_timestamp_ns, ready_run_id
+            )
+            if chunk.eos:
+                # note (ratish): A route's input ends by modality, and its first EOS ends the pacing of what the client has yet to take.
+                graph.playback.stop_pacing()
+            else:
+                pass
+        else:
+            self.put_graph_input(
+                graph, chunk, encoded_bytes, ready_timestamp_ns, ready_run_id, done
+            )
+        graph.modality_end_ms[chunk.modality] = chunk.t_start_ms + chunk.duration_ms
+        if chunk.eos:
+            graph.ended_modalities.add(chunk.modality)
+        else:
+            pass
+        graph.next_input += 1
+        return chunk.seq
+
+    def is_output_full(self, graph: SessionGraphRuntime, confirmations: int) -> bool:
+        """Whether the confirmations an append makes at once find no room among the unpaced outputs the client has yet to take."""
+        return (
+            graph.playback.limits.max_output_chunks > 0
+            and len(graph.playback.unpaced) + confirmations
+            > graph.playback.limits.max_output_chunks
+        )
+
+    def put_graph_input(
+        self,
+        graph: SessionGraphRuntime,
+        chunk: TimedChunk,
+        encoded_bytes: int,
+        ready_timestamp_ns: int | None,
+        ready_run_id: str | None,
+        done: asyncio.Future[None] | None,
+    ) -> None:
+        """Give an admitted client input to every node reading it: a full edge rejects the append or drops its oldest input by its bound, and an EOS waits for the order the graph gives it."""
         reading_nodes = graph.input_readers.get(chunk.format)
         if reading_nodes is None:
             reading_nodes = graph.input_readers[chunk.format] = (
@@ -786,11 +836,7 @@ class SessionGraphRunner(CoordinatorSessions):
         if any(
             graph.graph.nodes[name].bound(GRAPH_INPUT).overflow == "block"
             for name in full
-        ) or (
-            graph.playback.limits.max_output_chunks > 0
-            and len(graph.playback.unpaced) + confirmations
-            > graph.playback.limits.max_output_chunks
-        ):
+        ) or self.is_output_full(graph, confirmations):
             raise QueueFullError()
         elif done is not None:
             graph.input_waiters[chunk.seq] = done
@@ -839,13 +885,6 @@ class SessionGraphRunner(CoordinatorSessions):
                 graph.playback.stop_pacing()
             else:
                 pass
-        graph.modality_end_ms[chunk.modality] = chunk.t_start_ms + chunk.duration_ms
-        if chunk.eos:
-            graph.ended_modalities.add(chunk.modality)
-        else:
-            pass
-        graph.next_input += 1
-        return chunk.seq
 
     def release_client_eos(self, graph: SessionGraphRuntime) -> None:
         """Give the client's EOS to each node that may take it now, behind what the node's inbox holds: once the nodes before the node confirmed theirs and, with a feedback edge, once the open turns ended."""
