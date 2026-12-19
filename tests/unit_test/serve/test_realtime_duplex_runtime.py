@@ -69,13 +69,16 @@ from sglang_omni.serve.realtime.types import (
     Envelope,
     InteractionAdapter,
     OutputBudgetError,
-    OutputSink,
     ProtocolError,
     RuntimeLimits,
     SessionOpenTimeoutError,
     Unit,
 )
-from tests.unit_test.fixtures.realtime_fakes import FakeClock, HealthCoordinator
+from tests.unit_test.fixtures.realtime_fakes import (
+    FakeClock,
+    HealthCoordinator,
+    QueuedOutputs,
+)
 from tests.unit_test.fixtures.session_client import PORTS, FakeSessionClient
 
 MODEL_NAME = "duplex-test"
@@ -111,23 +114,24 @@ class GatedAdapter(InteractionAdapter):
     def __init__(self, reply: list[OutputEvent]) -> None:
         self.reply = reply
         self.units: list[Unit] = []
-        self.output_sink: OutputSink | None = None
+        self.output_sink = QueuedOutputs()
         self.has_started = asyncio.Event()
         self.release = asyncio.Event()
         self.close_call_count = 0
 
-    async def open(
-        self, session_id: str, config: SessionConfiguration, emit: OutputSink
-    ) -> None:
-        self.output_sink = emit
+    async def open(self, session_id: str, config: SessionConfiguration) -> None:
+        pass
+
+    def outputs(self):
+        return self.output_sink.take()
 
     async def process(self, unit: Unit) -> int:
-        assert self.output_sink is not None
         self.units.append(unit)
         for event in self.reply:
             await self.output_sink(event)
         self.has_started.set()
         await self.release.wait()
+        self.output_sink.finish_unit(unit)
         return unit.real_samples
 
     async def close(self) -> None:
@@ -137,12 +141,10 @@ class GatedAdapter(InteractionAdapter):
 class GatedAdmissionAdapter(GatedAdapter):
     """Reports when admission starts and holds it until released."""
 
-    async def open(
-        self, session_id: str, config: SessionConfiguration, emit: OutputSink
-    ) -> None:
+    async def open(self, session_id: str, config: SessionConfiguration) -> None:
         self.has_started.set()
         await self.release.wait()
-        await super().open(session_id, config, emit)
+        await super().open(session_id, config)
 
 
 class GatedClearAdapter(GatedAdapter):
@@ -206,10 +208,8 @@ class RejectedOpenAdapter(GatedAdmissionAdapter):
         self.cleanup_started: asyncio.Event = asyncio.Event()
         self.cleanup_release: asyncio.Event = asyncio.Event()
 
-    async def open(
-        self, session_id: str, config: SessionConfiguration, emit: OutputSink
-    ) -> None:
-        await super().open(session_id, config, emit)
+    async def open(self, session_id: str, config: SessionConfiguration) -> None:
+        await super().open(session_id, config)
         raise self.open_error
 
     async def close(self) -> None:
@@ -1044,6 +1044,7 @@ async def test_process_cancellation_releases_session_resources(
                 return await consumed_samples
             else:
                 await self.release.wait()
+                self.output_sink.finish_unit(unit)
                 return unit.real_samples
 
     adapter = CancellableAdapter([])
@@ -1113,9 +1114,7 @@ async def test_cancelled_admission_closes_resources_and_rejects_queued_update(
             self.cleanup_started: asyncio.Event = asyncio.Event()
             self.is_resource_open: bool = False
 
-        async def open(
-            self, session_id: str, config: SessionConfiguration, emit: OutputSink
-        ) -> None:
+        async def open(self, session_id: str, config: SessionConfiguration) -> None:
             self.is_resource_open = True
             self.has_started.set()
             if cancellation_stage == "admission_cleanup":
@@ -1216,9 +1215,7 @@ async def test_failed_admission_cleanup_rejects_queued_update_and_releases_resou
             self.cleanup_started: asyncio.Event = asyncio.Event()
             self.is_resource_open: bool = False
 
-        async def open(
-            self, session_id: str, config: SessionConfiguration, emit: OutputSink
-        ) -> None:
+        async def open(self, session_id: str, config: SessionConfiguration) -> None:
             self.is_resource_open = True
             raise RuntimeError("pipeline unavailable")
 
@@ -1400,9 +1397,7 @@ async def test_repeated_failed_admissions_keep_original_deadline(
     """Failed admissions must not restart the deadline, so retries cannot keep an unadmitted session open."""
 
     class RejectedAdapter(GatedAdapter):
-        async def open(
-            self, session_id: str, config: SessionConfiguration, emit: OutputSink
-        ) -> None:
+        async def open(self, session_id: str, config: SessionConfiguration) -> None:
             raise QueueFullError()
 
     factory_call_count = 0

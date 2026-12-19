@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import asyncio
 from asyncio import sleep as real_sleep
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
-from sglang_omni.serve.realtime.output import OutputEvent
+from sglang_omni.serve.realtime.output import OutputEvent, UnitRead
 from sglang_omni.serve.realtime.schema import SessionConfiguration
-from sglang_omni.serve.realtime.types import InteractionAdapter, OutputSink, Unit
+from sglang_omni.serve.realtime.types import InteractionAdapter, Unit
 
 MODEL_NAME = "duplex-test"
 SETTLE_ITERATIONS = 20
@@ -60,6 +61,23 @@ class HealthCoordinator:
         return {"running": self.is_running}
 
 
+class QueuedOutputs:
+    """What a test adapter made, in order, for the runtime's sender to take: called with an event as the old sink was, and marked when a unit's output is complete."""
+
+    def __init__(self) -> None:
+        self.queue: asyncio.Queue[tuple[OutputEvent, Unit | None]] = asyncio.Queue()
+
+    async def __call__(self, event: OutputEvent, unit: Unit | None = None) -> None:
+        self.queue.put_nowait((event, unit))
+
+    def finish_unit(self, unit: Unit) -> None:
+        self.queue.put_nowait((UnitRead(), unit))
+
+    async def take(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
+        while True:
+            yield await self.queue.get()
+
+
 @dataclass(kw_only=True)
 class ScriptedAdapter(InteractionAdapter):
     """Records native units and emits a fixed reply while processing each one."""
@@ -73,25 +91,25 @@ class ScriptedAdapter(InteractionAdapter):
     should_stall_close: bool = False
     units: list[Unit] = field(default_factory=list)
     held_samples: int = 0
-    output_sink: OutputSink | None = None
+    output_sink: QueuedOutputs = field(default_factory=QueuedOutputs)
     is_closed: bool = False
 
-    async def open(
-        self, session_id: str, config: SessionConfiguration, emit: OutputSink
-    ) -> None:
+    async def open(self, session_id: str, config: SessionConfiguration) -> None:
         if self.open_error is not None:
             raise self.open_error
         elif self.is_holding_open:
             await asyncio.Event().wait()
         else:
-            self.output_sink = emit
             self.is_closed = False
 
+    def outputs(self) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
+        return self.output_sink.take()
+
     async def process(self, unit: Unit) -> int | tuple[int, int]:
-        assert self.output_sink is not None
         self.units.append(unit)
         for event in self.reply:
             await self.output_sink(event)
+        self.output_sink.finish_unit(unit)
         if self.is_holding_input:
             self.held_samples += unit.real_samples
             return 0, 0

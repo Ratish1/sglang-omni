@@ -36,12 +36,11 @@ from sglang_omni.serve.realtime.session_bridge import capabilities_of
 from sglang_omni.serve.realtime.types import (
     Capabilities,
     InteractionAdapter,
-    OutputSink,
     ProtocolError,
     RuntimeLimits,
     Unit,
 )
-from tests.unit_test.fixtures.realtime_fakes import ScriptedAdapter
+from tests.unit_test.fixtures.realtime_fakes import QueuedOutputs, ScriptedAdapter
 from tests.unit_test.fixtures.session_client import PORTS
 
 TURN_BASED = capabilities_of(PORTS)
@@ -255,12 +254,15 @@ def test_reply_heard_projects_to_a_response_event():
 
 
 class PlainAdapter(InteractionAdapter):
-    async def open(
-        self, session_id: str, config: SessionConfiguration, emit: OutputSink
-    ) -> None:
+    async def open(self, session_id: str, config: SessionConfiguration) -> None:
         pass
 
+    def outputs(self):
+        self.output_sink = QueuedOutputs()
+        return self.output_sink.take()
+
     async def process(self, unit: Unit) -> int:
+        self.output_sink.finish_unit(unit)
         return unit.real_samples
 
     async def close(self) -> None:
@@ -273,7 +275,7 @@ class CommittingAdapter(PlainAdapter):
 
     async def process(self, unit: Unit) -> int:
         self.events.append(("unit", unit.real_samples))
-        return unit.real_samples
+        return await super().process(unit)
 
     async def commit(self) -> None:
         self.events.append(("commit",))
@@ -354,9 +356,7 @@ class VADAdapter(PlainAdapter):
             emit=self.boundaries.append,
         )
 
-    async def open(
-        self, session_id: str, config: SessionConfiguration, emit: OutputSink
-    ) -> None:
+    async def open(self, session_id: str, config: SessionConfiguration) -> None:
         self.hooks.open(self.identity, OmniRequest(None))
 
     async def process(self, unit: Unit) -> int:
@@ -373,7 +373,7 @@ class VADAdapter(PlainAdapter):
             StagePayload("vad", OmniRequest(None), None),
             self.context,
         )
-        return unit.real_samples
+        return await super().process(unit)
 
 
 @pytest.mark.asyncio
