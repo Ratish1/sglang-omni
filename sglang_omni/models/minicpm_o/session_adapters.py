@@ -77,6 +77,7 @@ from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import (
     Capabilities,
+    OutputBudgetError,
     ProtocolError,
     Unit,
     samples_to_ms,
@@ -925,20 +926,50 @@ class RealtimeAdapter(SessionBridge):
 
     def __init__(self, client: Client, config: MiniCPMODuplexPipelineConfig) -> None:
         self.output_converter = OutputConverter()
+        # note (GitWJW): A buffered chunked unit is not committed to the reply until input_done.
+        self.commits_units = (
+            config.speech.stream_decode_chunks
+            and not config.speech.deliver_partial_audio
+        )
+        self.uncommitted_outputs: list[OutputChunk] = []
+        self.uncommitted_bytes = 0
         super().__init__(
             client, PORTS, request_builder=partial(build_session_request, config)
         )
-        self.projections[("voice", None)] = self.output_converter
+        self.projections[("voice", None)] = (
+            self.hold_output if self.commits_units else self.output_converter
+        )
+
+    def hold_output(self, output: OutputChunk) -> list[OutputEvent]:
+        """Keep a unit's output out of the reply until the unit is done, within the session's output budget."""
+        size_bytes = len(repr(output.payload).encode())
+        if (
+            len(self.uncommitted_outputs) >= self.limits.max_output_chunks
+            or self.uncommitted_bytes + size_bytes > self.limits.max_output_bytes
+        ):
+            raise OutputBudgetError("native unit output budget exhausted")
+        else:
+            self.uncommitted_outputs.append(output)
+            self.uncommitted_bytes += size_bytes
+            return []
 
     async def process(self, unit: Unit) -> int:
         sequence = self.next_input_sequence
-        consumed_samples = await super().process(unit)
-        while sequence in self.units:
-            if self.reader_error is not None:
-                raise self.reader_error
-            else:
-                self.unit_read.clear()
-                await self.unit_read.wait()
+        try:
+            consumed_samples = await super().process(unit)
+            while sequence in self.units:
+                if self.reader_error is not None:
+                    raise self.reader_error
+                else:
+                    self.unit_read.clear()
+                    await self.unit_read.wait()
+            for output in self.uncommitted_outputs:
+                for event in self.output_converter(output):
+                    await self.output_sink(event, unit)
+        finally:
+            # A unit that failed or was cancelled leaves nothing in the reply.
+            self.uncommitted_outputs.clear()
+            self.uncommitted_bytes = 0
         return consumed_samples
 
     async def finish_tail(self, last_unit: Unit, max_tail_units: int) -> None:
