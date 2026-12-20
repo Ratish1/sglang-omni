@@ -946,14 +946,6 @@ class SessionGraphRunner(CoordinatorSessions):
         graph.edge_capacities[(target, source)] = edge_capacity
         return edge_capacity
 
-    def is_interrupted(
-        self, graph: SessionGraphRuntime, target: str, chunk: TimedChunk
-    ) -> bool:
-        return any(
-            is_interrupted_reply(chunk, turn)
-            for turn in graph.interrupted_turns.get(target, ())
-        )
-
     def is_edge_full(
         self,
         graph: SessionGraphRuntime,
@@ -1020,10 +1012,7 @@ class SessionGraphRunner(CoordinatorSessions):
                 graph.playback.offer(name, output, graph.playback.pacers[name], size)
                 finish_input_wait(graph.input_waiters, client_seq)
         elif (
-            any(
-                is_interrupted_reply(output, turn)
-                for turn in graph.interrupted_turns.get(name, ())
-            )
+            self.is_interrupted(graph, name, output)
             or not self.is_client_output(graph, name, output)
             or graph.playback.is_presentation_interrupted(name, output)
         ):
@@ -1067,10 +1056,7 @@ class SessionGraphRunner(CoordinatorSessions):
             else:
                 pass
             chunk = output_chunk(output)
-            if any(
-                is_interrupted_reply(chunk, turn)
-                for turn in graph.interrupted_turns.get(name, ())
-            ):
+            if self.is_interrupted(graph, name, chunk):
                 continue
             else:
                 pass
@@ -1124,19 +1110,13 @@ class SessionGraphRunner(CoordinatorSessions):
                         graph, reader, name, reader_chunk, encoded_bytes
                     )
                     # Note (ruoyu): The chunk passed the fence before a full edge held it, and the interrupt may have landed during the wait.
-                    if any(
-                        is_interrupted_reply(chunk, turn)
-                        for turn in graph.interrupted_turns.get(name, ())
-                    ):
+                    if self.is_interrupted(graph, name, chunk):
                         break
                     else:
                         pass
             else:
                 pass
-            if any(
-                is_interrupted_reply(chunk, turn)
-                for turn in graph.interrupted_turns.get(name, ())
-            ):
+            if self.is_interrupted(graph, name, chunk):
                 continue
             else:
                 pass
@@ -1380,10 +1360,7 @@ class SessionGraphRunner(CoordinatorSessions):
             output, size, name = item
             # note (ratish): A paced node's input confirmations wait in unpaced, already published.
             is_paced = name in graph.playback.pacers and output.kind == "data"
-            if is_paced and any(
-                is_interrupted_reply(output, turn)
-                for turn in graph.interrupted_turns.get(name, ())
-            ):
+            if is_paced and self.is_interrupted(graph, name, output):
                 graph.playback.output_bytes -= size
                 graph.drain_wake.set()
                 continue

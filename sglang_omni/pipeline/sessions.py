@@ -572,6 +572,17 @@ class CoordinatorSessions:
             done=done,
         )
 
+    def is_interrupted(
+        self,
+        graph: SessionGraphRuntime,
+        target: str,
+        chunk: TimedChunk | OutputChunk,
+    ) -> bool:
+        """Whether chunk is of a reply interrupted at target, other than the controls about the interruption."""
+        return chunk.turn in graph.interrupted_turns.get(
+            target, ()
+        ) and is_interrupted_reply(chunk, chunk.turn)
+
     def emit_input_events(
         self,
         session: Session,
@@ -817,10 +828,7 @@ class CoordinatorSessions:
             and wire_size(replace(item.chunk, seq=seq).to_dict()) > max_chunk_bytes
         ):
             for fragment, continues in fragment_chunk(item.chunk, seq, max_chunk_bytes):
-                if any(
-                    is_interrupted_reply(item.chunk, turn)
-                    for turn in graph.interrupted_turns.get(name, ())
-                ):
+                if self.is_interrupted(graph, name, item.chunk):
                     return
                 else:
                     session.next_input = fragment.seq + 1
