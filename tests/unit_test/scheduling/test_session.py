@@ -16,7 +16,11 @@ import msgpack
 import pytest
 import torch
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.managers.io_struct import SessionParams, TokenizedGenerateReqInput
+from sglang.srt.managers.io_struct import (
+    OpenSessionReqInput,
+    SessionParams,
+    TokenizedGenerateReqInput,
+)
 from sglang.srt.managers.schedule_batch import (
     FINISH_ABORT,
     FINISH_LENGTH,
@@ -34,7 +38,7 @@ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.session.session_controller import Session
+from sglang.srt.session.session_controller import Session, SessionController
 from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -1542,6 +1546,98 @@ def test_cancelling_a_running_unit_keeps_the_history_kv_for_the_next_unit(
         FIRST_UNIT_AUDIO_SPAN,
         SECOND_UNIT_AUDIO_SPAN,
     ]
+
+
+def test_cancelling_a_retracted_unit_takes_it_out_of_the_native_history() -> None:
+    """SGLang's retraction commits a running unit to native history before it requeues it; a cancel of the requeued unit rewinds it back out, so the next unit's prompt is the history and its own ids, and its prefix match reuses the history."""
+    bridge, unit, streaming, freed, history_token_count = running_unit_bridge((), True)
+    request = unit.session_request
+    assert request is not None
+    assert streaming.try_cache_finished_req(request)
+    request.reset_for_retract()
+    bridge.bridge_scheduler.waiting_queue = [request]
+
+    bridge.cancel(unit.request_id)
+    third, match = next_real_unit_after_draft(bridge, unit, streaming)
+
+    assert list(third.origin_input_ids) == [
+        *FIRST_UNIT_IDS,
+        *FIRST_UNIT_OUTPUT_IDS,
+        *SECOND_UNIT_IDS,
+        *SECOND_UNIT_OUTPUT_IDS,
+        *THIRD_UNIT_IDS,
+    ]
+    assert match is not None
+    assert match.device_prefix_len == history_token_count
+
+
+def test_cancelling_a_retracted_first_unit_starts_the_native_session_again() -> None:
+    """A session's first unit, committed by SGLang's retraction and then cancelled, leaves no history: the native session starts again, its KV row goes free, and the next unit's prompt is only its own ids."""
+    freed: list[tuple[int, int]] = []
+    cache = SimpleNamespace(
+        page_size=1,
+        free_kv_row=lambda kv, ranges: freed.extend(ranges),
+        unlock=Mock(),
+        release_radix_session=Mock(),
+        req_to_token_pool=SimpleNamespace(free=Mock()),
+        token_to_kv_pool_allocator=SimpleNamespace(storage=None, state_slots=None),
+        window_sub_pools=lambda: (),
+    )
+    streaming = StreamingSession(cache)
+    cache.release_session = streaming.release_session
+    cache.session_records = lambda: {
+        session_id: slot.kv for session_id, slot in streaming.slots.items()
+    }
+    controller = SessionController(cache)
+    controller.open(
+        OpenSessionReqInput(
+            session_id=NATIVE_SESSION_ID,
+            capacity_of_str_len=0,
+            streaming=True,
+            timeout=None,
+        )
+    )
+    request = controller.get(NATIVE_SESSION_ID).create_req(
+        tokenized_unit("unit-0-cancelled", FIRST_UNIT_IDS), None, NATIVE_VOCAB_SIZE
+    )
+    request.kv = ReqKvInfo(req_pool_idx=0)
+    streaming.slots[NATIVE_SESSION_ID] = SessionSlot(kv=request.kv)
+    request.output_ids.extend(FIRST_UNIT_OUTPUT_IDS[:-1])
+    request.refresh_fill_ids()
+    request.output_ids.append(FIRST_UNIT_OUTPUT_IDS[-1])
+    row_length = len(request.origin_input_ids) + len(request.output_ids) - 1
+    request.kv.set_row_len(row_length)
+    request.skip_radix_cache_insert = True
+    request.omni_data = None
+    assert streaming.try_cache_finished_req(request)
+    request.reset_for_retract()
+    scheduler = Mock()
+    scheduler.waiting_queue = [request]
+    scheduler.session_controller = controller
+    scheduler.tree_cache = cache
+    bridge = ARSessionBridge(scheduler, ARSessionAdapter())
+    identity = SessionIdentity(NATIVE_SESSION_ID)
+    unit = SessionUnit(
+        request_id=request.rid,
+        session_identity=identity,
+        stages=("thinker",),
+        chunk=TimedChunk("audio", 0, 1000, 0, b""),
+        session_request=request,
+        is_prepared=True,
+        is_enqueued=True,
+        native_offset=0,
+        prompt_length=len(FIRST_UNIT_IDS),
+    )
+    bridge.sessions[identity.id] = BridgeSession(session_identity=identity, unit=unit)
+    bridge.units_by_request_id[unit.request_id] = unit
+
+    bridge.cancel(unit.request_id)
+    second, match = next_real_unit_after_draft(bridge, unit, streaming)
+
+    assert list(second.origin_input_ids) == THIRD_UNIT_IDS
+    assert match is None
+    assert NATIVE_SESSION_ID not in cache.session_records()
+    assert freed == [(0, row_length)]
 
 
 def next_real_unit_after_draft(

@@ -445,13 +445,7 @@ class ARSessionBridge:
             unit.session_identity, unit.chunk, payload
         )
         if preparation.reset_history:
-            session_id = unit.session_identity.id
-            self.sessions[session_id].embedding_spans.clear()
-            self.release_streaming_session(session_id)
-            if not self.open_streaming_session(session_id):
-                raise RuntimeError("native session reset failed")
-            else:
-                pass
+            self.reset_streaming_session(unit.session_identity.id)
         elif preparation.kept_token_count is not None:
             self.rewind_streaming_session(
                 unit.session_identity.id, preparation.kept_token_count
@@ -470,6 +464,15 @@ class ARSessionBridge:
             )
         )
         return result.success
+
+    def reset_streaming_session(self, session_id: str) -> None:
+        """Start the native session again with no history: its turns, KV and retained spans go."""
+        self.sessions[session_id].embedding_spans.clear()
+        self.release_streaming_session(session_id)
+        if not self.open_streaming_session(session_id):
+            raise RuntimeError("native session reset failed")
+        else:
+            pass
 
     def release_streaming_session(self, session_id: str) -> None:
         self.drain()
@@ -810,8 +813,8 @@ class ARSessionBridge:
                     else:
                         pass
                 self.release_append_unit(request_id)
-                if keeps_history_kv:
-                    self.rewind_cancelled_unit(unit)
+                if not unit.is_draft:
+                    self.rewind_cancelled_unit(unit, keeps_history_kv)
                 else:
                     pass
         finally:
@@ -833,17 +836,29 @@ class ARSessionBridge:
             and not self.bridge_scheduler.tree_cache.window_sub_pools()
         )
 
-    def rewind_cancelled_unit(self, unit: SessionUnit) -> None:
-        """Take a cancelled unit SGLang committed back out of its session: the native history, its KV and the retained spans return to the unit's start."""
+    def rewind_cancelled_unit(self, unit: SessionUnit, keeps_history_kv: bool) -> None:
+        """Take a cancelled unit SGLang committed back out of its native session: a cancel that keeps the history's KV finishes the running unit as a turn, and SGLang's retraction commits a running unit before it requeues it. The native history, its KV and the retained spans return to the unit's start, or start again for a session's first unit."""
         session_id = unit.session_identity.id
         native_session = self.bridge_scheduler.session_controller.get(session_id)
-        if native_session.turns.get(unit.request_id) is not unit.session_request:
+        is_committed = (
+            native_session is not None
+            and unit.session_request is not None
+            and native_session.turns.get(unit.request_id) is unit.session_request
+        )
+        if keeps_history_kv and not is_committed:
             raise RuntimeError(
                 f"SGLang did not commit cancelled unit {unit.request_id}"
             )
+        elif not is_committed:
+            pass
+        elif unit.native_offset == 0:
+            self.reset_streaming_session(session_id)
         else:
             self.rewind_streaming_session(session_id, unit.native_offset)
-            self.trim_unit_kv(unit)
+            if session_id in self.bridge_scheduler.tree_cache.session_records():
+                self.trim_unit_kv(unit)
+            else:
+                pass
 
     def trim_unit_kv(self, unit: SessionUnit) -> None:
         """Release only the KV after the history the unit was appended to."""
