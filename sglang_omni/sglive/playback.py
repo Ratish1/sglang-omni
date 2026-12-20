@@ -16,7 +16,7 @@ from sglang_omni.proto.session import (
     TimedChunk,
     wire_size,
 )
-from sglang_omni.proto.streams import is_presentation_chunk
+from sglang_omni.proto.streams import is_presentation_chunk, is_reply_report
 
 # note (ratish): Pause, resume and stop notices a client has not taken; one more fails the session, since a client that reads nothing would hold them without end.
 MAX_PENDING_NOTICES = 16
@@ -151,13 +151,26 @@ class Playback:
         self.unread_outputs = 0
         if self.notices:
             return self.notices.popleft(), 0, GRAPH_INPUT
-        elif self.unpaced:
+        else:
+            pass
+        # note (ratish): A paused reply's reports wait for its resume, as main's socket held them; the rest of unpaced passes them.
+        index = next(
+            (
+                position
+                for position, (output, _, _) in enumerate(self.unpaced)
+                if not self.holds_report(output)
+            ),
+            None,
+        )
+        if index is not None:
             if self.is_full():
                 # note (ratish): A router waiting for room in unpaced waits on the same wake.
                 self.output_wake.set()
             else:
                 pass
-            return self.unpaced.popleft()
+            taken = self.unpaced[index]
+            del self.unpaced[index]
+            return taken
         else:
             pass
         for name, pacer in self.pacers.items():
@@ -175,6 +188,13 @@ class Playback:
                 pass
         self.arm_wake(now)
         return None
+
+    def holds_report(self, output: OutputChunk) -> bool:
+        return (
+            self.held_turn is not None
+            and output.turn == self.held_turn
+            and is_reply_report(output)
+        )
 
     def arm_wake(self, now: float) -> None:
         """Set output_wake when the first held output of a pacer may leave."""

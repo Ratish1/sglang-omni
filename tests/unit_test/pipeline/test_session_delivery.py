@@ -205,6 +205,32 @@ def test_a_pause_returns_unsent_audio_and_resumes_the_same_pcm_in_order(pacer):
     assert pacer.horizon_ms(110.2) == pytest.approx(450.0)
 
 
+def test_a_paused_turn_holds_its_progress_reports_with_its_audio(pacer):
+    """As main's socket held a paused reply's audio and progress until the resume, and let its text pass."""
+    pacer.pause(1, 100.0)
+    pacer.offer(audio(0), 3300)
+    pacer.offer(control("reply.progress"), 10)
+    pacer.offer(output(0, 0, {"text": "hi"}, "text_delta", modality="text"), 20)
+    assert labels(pacer.release(100.0)) == ["text_delta"]
+    pacer.resume(1, 100.5)
+    assert labels(pacer.release(100.5)) == ["pcm16", "reply.progress"]
+
+
+@pytest.mark.asyncio
+async def test_a_held_turn_keeps_its_screen_report_back_while_other_output_passes(
+    pacer,
+):
+    playback = playback_of(pacer)
+    playback.hold(1)
+    screen = control("reply.screen")
+    text = output(0, 0, {"text": "hi"}, "text_delta", modality="text")
+    playback.unpaced.extend([(screen, 10, "dialog"), (text, 20, "dialog")])
+    assert playback.take(100.0)[0] is text
+    assert playback.take(100.0) is None
+    playback.release_hold(1)
+    assert playback.take(100.0)[0] is screen
+
+
 def test_a_pause_before_first_audio_starts_the_clock_after_resume(pacer):
     pacer.pause(3, 100.0)
     first = replace(audio(0, turn=3), payload=b"a" * 3200)

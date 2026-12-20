@@ -151,6 +151,11 @@ def is_presentation_chunk(output: OutputChunk) -> bool:
     )
 
 
+def is_reply_report(output: OutputChunk) -> bool:
+    """Whether a published output reports on a reply's delivery or its display, which a paused reply holds until its resume."""
+    return control_type(output) in (REPLY_PROGRESS, REPLY_SCREEN)
+
+
 def edge_event(chunk: TimedChunk) -> str | None:
     """The event a control edge takes a node's chunk by: the control type of a session control chunk, the format of any other, such as tool_response."""
     if chunk.format in (SESSION_CONTROL, SESSION_CONTROL_INTERNAL):
