@@ -13,7 +13,7 @@ from sglang_omni.config.manager import ConfigManager
 from sglang_omni.models.qwen3_omni.session_node import SESSION_PORTS as QWEN3_OMNI_PORTS
 from sglang_omni.models.streaming_cascade.config import StreamingCascadePipelineConfig
 from sglang_omni.pipeline.types import SessionIdleTimeoutError, SessionOutputBudgetError
-from sglang_omni.proto.session import SessionLimits
+from sglang_omni.proto.session import OutputChunk, SessionLimits
 from sglang_omni.proto.streams import (
     AUDIO,
     COMMIT,
@@ -47,6 +47,7 @@ from sglang_omni.proto.streams import (
     YIELD_OUTPUT,
     AudioPort,
     ImagePort,
+    PluginPort,
     SessionPorts,
 )
 from sglang_omni.serve.realtime.output import (
@@ -54,6 +55,7 @@ from sglang_omni.serve.realtime.output import (
     AudioFinished,
     InputTranscription,
     PlaybackControl,
+    PluginChunk,
     ResponseFinished,
     ResponseHeard,
     ResponseProgress,
@@ -757,6 +759,51 @@ async def test_reader_failure_reaches_the_client_with_its_own_code(
     assert any(record.name == BRIDGE_LOGGER_NAME for record in caplog.records) == (
         is_logged
     )
+
+
+@pytest.mark.asyncio
+async def test_a_context_exhaustion_during_a_unit_fails_that_unit_without_logging(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A context_exhausted failure while a unit waits for its input_done fails that unit's process, publishes nothing and logs nothing."""
+    h = Harness(auto_done=False)
+    await h.open()
+    error = RuntimeError("context_exhausted: the session is full")
+    with caplog.at_level(logging.ERROR, logger=BRIDGE_LOGGER_NAME):
+        processing = asyncio.create_task(h.bridge.process(unit(0)))
+        await settle()
+        h.client.outputs.put_nowait(error)
+        with pytest.raises(RuntimeError, match="context_exhausted"):
+            await asyncio.wait_for(processing, 5)
+    await h.bridge.close()
+
+    assert h.published == []
+    assert not any(record.name == BRIDGE_LOGGER_NAME for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_a_plugin_port_of_the_input_s_own_format_leaves_the_unit_s_input_done_alone():
+    """A unit's input_done is an audio output of the input's format; a plugin port of that format must not take it, or the unit would never finish."""
+    h = Harness(
+        replace(PORTS, plugin_output=(PluginPort(AUDIO, PCM16),)), auto_done=False
+    )
+    await h.open()
+    processing = asyncio.create_task(h.bridge.process(unit(0)))
+    await settle()
+    h.client.control(TURN_STARTED, turn=0)
+    h.client.emit(TEXT, TEXT_DELTA, {"text": "hi"}, input_seq=0)
+    h.client.outputs.put_nowait(
+        OutputChunk(
+            h.client.identity, 0, 0, AUDIO, 0, 0, None, PCM16, kind="input_done"
+        )
+    )
+    waiter = h.client.waiters.pop(0)
+    waiter.set_result(None)
+    assert await asyncio.wait_for(processing, 5) == UNIT_SAMPLES
+    await settle()
+    assert not any(isinstance(event, PluginChunk) for event in h.published)
+    assert TextDelta("resp_0", "item_0", "hi") in h.published
+    await h.bridge.close()
 
 
 @pytest.mark.asyncio
