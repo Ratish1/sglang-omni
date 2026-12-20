@@ -594,7 +594,7 @@ async def test_cancel_is_processed_while_natural_tail_is_in_flight() -> None:
     adapter.release.set()
     async with open_runtime(
         adapter,
-        capabilities=Capabilities(supports_natural_finish=True),
+        capabilities=Capabilities(supports_natural_finish=True, supports_cancel=True),
         config={"sglang": {"finish_mode": "natural", "max_tail_units": 3}},
     ) as runtime:
         await runtime.append(b"\1" * UNIT_BYTES, 0, None, "client_append")
@@ -1458,7 +1458,11 @@ async def test_client_commands_restart_idle_timeout(
     adapter = CommandAdapter([])
     adapter.release.set()
     async with open_runtime(
-        adapter, ACTIVITY_LIMITS, Capabilities(supports_client_commit=True)
+        adapter,
+        ACTIVITY_LIMITS,
+        Capabilities(
+            supports_client_commit=True, supports_cancel=True, supports_truncate=True
+        ),
     ) as runtime:
         await fake_clock.advance(ACTIVITY_TIMEOUT_SECONDS * 0.75)
         if command == "commit":
