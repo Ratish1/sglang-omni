@@ -11,14 +11,13 @@ from sglang_omni.models.nemotron3_5_asr.streaming import AppendResult
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import ResourceUsage, SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import (
-    CONTROL,
     RUNNING_TEXT,
-    SESSION_CONTROL,
     SESSION_REPLY_TURN,
     TEXT,
     TURN_DONE,
     TURN_END_REASON,
     TURN_STARTED,
+    session_control,
 )
 from sglang_omni.scheduling.session import (
     SessionContext,
@@ -48,14 +47,11 @@ class NemotronSessionHooks(SessionHooks):
                 # The session is one reply: its turn opens with the first text, or with the input's end when nothing was heard, and ends with the input.
                 if result.is_first_output:
                     context.emit(
-                        TimedChunk(
-                            CONTROL,
+                        session_control(
+                            TURN_STARTED,
                             chunk.t_start_ms,
-                            0,
                             chunk.seq,
-                            {"type": TURN_STARTED},
-                            format=SESSION_CONTROL,
-                            turn=SESSION_REPLY_TURN,
+                            SESSION_REPLY_TURN,
                         )
                     )
                 else:
@@ -78,14 +74,12 @@ class NemotronSessionHooks(SessionHooks):
                 )
                 if result.is_final:
                     context.emit(
-                        TimedChunk(
-                            CONTROL,
+                        session_control(
+                            TURN_DONE,
                             chunk.t_start_ms + chunk.duration_ms,
-                            0,
                             chunk.seq,
-                            {"type": TURN_DONE, TURN_END_REASON: "audio_end"},
-                            format=SESSION_CONTROL,
-                            turn=SESSION_REPLY_TURN,
+                            SESSION_REPLY_TURN,
+                            **{TURN_END_REASON: "audio_end"},
                         )
                     )
                 else:

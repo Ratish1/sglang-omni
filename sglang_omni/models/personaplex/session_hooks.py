@@ -24,15 +24,14 @@ from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import (
     AUDIO,
-    CONTROL,
     PCM16,
     PCM16_BYTES_PER_SAMPLE,
-    SESSION_CONTROL,
     SESSION_REPLY_TURN,
     TURN_DONE,
     TURN_END_REASON,
     TURN_STARTED,
     VOICE_UNIT,
+    session_control,
 )
 from sglang_omni.scheduling.session import (
     BatchedSessionHooks,
@@ -248,14 +247,8 @@ class Code2WavHooks(BatchedSessionHooks):
             if not session.is_turn_open and (unit.text or unit_pcm):
                 session.is_turn_open = True
                 append.context.emit(
-                    TimedChunk(
-                        CONTROL,
-                        t_start_ms,
-                        0,
-                        append.chunk.seq,
-                        {"type": TURN_STARTED},
-                        format=SESSION_CONTROL,
-                        turn=SESSION_REPLY_TURN,
+                    session_control(
+                        TURN_STARTED, t_start_ms, append.chunk.seq, SESSION_REPLY_TURN
                     )
                 )
             else:
@@ -293,14 +286,12 @@ class Code2WavHooks(BatchedSessionHooks):
             if append.chunk.eos and session.is_turn_open:
                 session.is_turn_open = False
                 append.context.emit(
-                    TimedChunk(
-                        CONTROL,
+                    session_control(
+                        TURN_DONE,
                         t_start_ms + duration_ms,
-                        0,
                         append.chunk.seq,
-                        {"type": TURN_DONE, TURN_END_REASON: "input_audio_ended"},
-                        format=SESSION_CONTROL,
-                        turn=SESSION_REPLY_TURN,
+                        SESSION_REPLY_TURN,
+                        **{TURN_END_REASON: "input_audio_ended"},
                     )
                 )
             else:

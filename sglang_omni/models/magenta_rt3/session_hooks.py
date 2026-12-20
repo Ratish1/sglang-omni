@@ -32,15 +32,14 @@ from sglang_omni.proto.session import SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import (
     AUDIO,
     CONFIGURE,
-    CONTROL,
     PCM16,
     PCM16_BYTES_PER_SAMPLE,
     PCM16_STEREO,
-    SESSION_CONTROL,
     SESSION_REPLY_TURN,
     TURN_DONE,
     TURN_END_REASON,
     TURN_STARTED,
+    session_control,
 )
 from sglang_omni.scheduling.session import (
     BatchedSessionHooks,
@@ -327,14 +326,8 @@ class MagentaRT3Hooks(BatchedSessionHooks):
             if not state.is_turn_open and sample_count:
                 state.is_turn_open = True
                 append.context.emit(
-                    TimedChunk(
-                        CONTROL,
-                        start_ms,
-                        0,
-                        append.chunk.seq,
-                        {"type": TURN_STARTED},
-                        format=SESSION_CONTROL,
-                        turn=SESSION_REPLY_TURN,
+                    session_control(
+                        TURN_STARTED, start_ms, append.chunk.seq, SESSION_REPLY_TURN
                     )
                 )
             else:
@@ -353,14 +346,12 @@ class MagentaRT3Hooks(BatchedSessionHooks):
             if append.chunk.eos and state.is_turn_open:
                 state.is_turn_open = False
                 append.context.emit(
-                    TimedChunk(
-                        CONTROL,
+                    session_control(
+                        TURN_DONE,
                         start_ms + duration_ms,
-                        0,
                         append.chunk.seq,
-                        {"type": TURN_DONE, TURN_END_REASON: "input_audio_ended"},
-                        format=SESSION_CONTROL,
-                        turn=SESSION_REPLY_TURN,
+                        SESSION_REPLY_TURN,
+                        **{TURN_END_REASON: "input_audio_ended"},
                     )
                 )
             else:

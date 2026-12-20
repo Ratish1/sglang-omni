@@ -64,16 +64,15 @@ from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import ResourceUsage, SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import (
     AUDIO,
-    CONTROL,
     PCM16_BYTES_PER_SAMPLE,
     REPLY_TRUNCATED,
-    SESSION_CONTROL,
     TOOL,
     TOOL_CALL,
     TURN_DONE,
     TURN_END_REASON,
     TURN_STARTED,
     VOICE_UNIT,
+    session_control,
 )
 from sglang_omni.scheduling.omni_scheduler import OmniScheduler
 from sglang_omni.scheduling.session import (
@@ -397,15 +396,7 @@ class SpeechHooks(BatchedSessionHooks):
         if (text or pcm or delegates) and not state.is_turn_open:
             state.is_turn_open = True
             context.emit(
-                TimedChunk(
-                    CONTROL,
-                    state.clock_ms,
-                    0,
-                    chunk.seq,
-                    {"type": TURN_STARTED},
-                    format=SESSION_CONTROL,
-                    turn=state.turn,
-                )
+                session_control(TURN_STARTED, state.clock_ms, chunk.seq, state.turn)
             )
         else:
             pass
@@ -460,14 +451,8 @@ class SpeechHooks(BatchedSessionHooks):
             else:
                 end_fields = {REPLY_TRUNCATED: True}
             context.emit(
-                TimedChunk(
-                    CONTROL,
-                    state.clock_ms,
-                    0,
-                    chunk.seq,
-                    {"type": TURN_DONE, **end_fields},
-                    format=SESSION_CONTROL,
-                    turn=state.turn,
+                session_control(
+                    TURN_DONE, state.clock_ms, chunk.seq, state.turn, **end_fields
                 )
             )
         else:

@@ -173,6 +173,21 @@ def is_interrupted_reply(chunk: TimedChunk | OutputChunk, turn: int | None) -> b
     )
 
 
+def session_control(
+    control: str, t_start_ms: float, seq: int, turn: int | None, **fields: object
+) -> TimedChunk:
+    """A session control chunk {"type": control, **fields} at t_start_ms, numbered seq, of turn."""
+    return TimedChunk(
+        CONTROL,
+        t_start_ms,
+        0,
+        seq,
+        {"type": control, **fields},
+        format=SESSION_CONTROL,
+        turn=turn,
+    )
+
+
 def holds_turn_end(
     chunk: TimedChunk | OutputChunk, publishes_audio: bool, is_published: bool
 ) -> bool:

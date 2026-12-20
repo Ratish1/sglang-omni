@@ -27,9 +27,7 @@ from sglang_omni.models.nemotron_voicechat.payload_types import (
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import ResourceUsage, SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import (
-    CONTROL,
     INTERRUPT,
-    SESSION_CONTROL,
     SESSION_REPLY_TURN,
     TOOL,
     TOOL_CALL,
@@ -38,6 +36,7 @@ from sglang_omni.proto.streams import (
     TURN_STARTED,
     VOICE_UNIT,
     control_type,
+    session_control,
 )
 from sglang_omni.scheduling.session import SessionContext, SessionHooks
 
@@ -255,15 +254,7 @@ class CodecHooks(SessionHooks):
         if not state.is_turn_open:
             state.is_turn_open = True
             context.emit(
-                TimedChunk(
-                    CONTROL,
-                    chunk.t_start_ms,
-                    0,
-                    chunk.seq,
-                    {"type": TURN_STARTED},
-                    format=SESSION_CONTROL,
-                    turn=turn,
-                )
+                session_control(TURN_STARTED, chunk.t_start_ms, chunk.seq, turn)
             )
         else:
             pass
@@ -302,17 +293,7 @@ class CodecHooks(SessionHooks):
             pass
         if eos and state.is_turn_open:
             state.is_turn_open = False
-            context.emit(
-                TimedChunk(
-                    CONTROL,
-                    chunk.t_start_ms,
-                    0,
-                    chunk.seq,
-                    {"type": TURN_DONE},
-                    format=SESSION_CONTROL,
-                    turn=turn,
-                )
-            )
+            context.emit(session_control(TURN_DONE, chunk.t_start_ms, chunk.seq, turn))
         else:
             pass
         return payload

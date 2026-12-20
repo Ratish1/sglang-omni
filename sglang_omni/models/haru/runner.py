@@ -35,12 +35,11 @@ from sglang_omni.models.haru.sglang_model import HaruSGLangModel
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import (
-    CONTROL,
-    SESSION_CONTROL,
     TURN_DONE,
     TURN_END_REASON,
     TURN_STARTED,
     VOICE_UNIT,
+    session_control,
 )
 from sglang_omni.scheduling.sglang_backend.ar_session import ARSessionAdapter
 from sglang_omni.scheduling.sglang_backend.request_data import SGLangARRequestData
@@ -95,15 +94,7 @@ class HaruSessionState:
             self.turn += 1
             self.is_turn_open = True
             frames.append(
-                TimedChunk(
-                    CONTROL,
-                    t_start_ms,
-                    0,
-                    self.frame_index,
-                    {"type": TURN_STARTED},
-                    format=SESSION_CONTROL,
-                    turn=self.turn,
-                )
+                session_control(TURN_STARTED, t_start_ms, self.frame_index, self.turn)
             )
         else:
             pass
@@ -133,14 +124,12 @@ class HaruSessionState:
         if self.quiet_frames == TURN_END_QUIET_FRAMES:
             # note (Haoling Pu): The audio stream goes on in the next reply, so the pause reason tells a client to keep playing what it has buffered.
             frames.append(
-                TimedChunk(
-                    CONTROL,
+                session_control(
+                    TURN_DONE,
                     t_start_ms + frame_duration_ms,
-                    0,
                     self.frame_index,
-                    {"type": TURN_DONE, TURN_END_REASON: "pause"},
-                    format=SESSION_CONTROL,
-                    turn=self.turn,
+                    self.turn,
+                    **{TURN_END_REASON: "pause"},
                 )
             )
             self.is_turn_open = False
