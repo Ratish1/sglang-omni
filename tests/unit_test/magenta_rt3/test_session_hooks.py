@@ -19,6 +19,9 @@ from sglang_omni.proto.streams import (
     PCM16,
     PCM16_STEREO,
     SESSION_CONTROL,
+    TURN_DONE,
+    TURN_END_REASON,
+    TURN_STARTED,
 )
 from sglang_omni.scheduling.session import SessionAppend, SessionContext
 from tests.unit_test.magenta_rt3.conftest import (
@@ -280,6 +283,19 @@ def test_an_empty_end_of_input_emits_the_flushed_last_answer(hooks):
     generate.append_batch([session.ingest_unit(b"", eos=True)])
     final = [chunk for chunk in session.emitted if chunk.format == PCM16][-1]
     assert final.eos and len(final.payload) == FRAME_SAMPLES * 2
+
+
+def test_the_end_of_input_ends_the_accompaniment_as_input_audio_ended(hooks):
+    ingest, generate = hooks
+    session = Session(ingest, generate, "a", {})
+    generate.append_batch([session.ingest_unit(bytes(FRAME_SAMPLES * 2))])
+    generate.append_batch([session.ingest_unit(b"", eos=True)])
+    assert [
+        chunk.payload for chunk in session.emitted if chunk.format == SESSION_CONTROL
+    ] == [
+        {"type": TURN_STARTED},
+        {"type": TURN_DONE, TURN_END_REASON: "input_audio_ended"},
+    ]
 
 
 def test_a_text_style_update_rides_on_the_next_unit(hooks):

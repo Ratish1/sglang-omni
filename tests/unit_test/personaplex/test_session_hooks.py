@@ -20,7 +20,13 @@ from sglang_omni.models.personaplex.session_hooks import (
 )
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import SESSION_CONTROL, VOICE_UNIT
+from sglang_omni.proto.streams import (
+    SESSION_CONTROL,
+    TURN_DONE,
+    TURN_END_REASON,
+    TURN_STARTED,
+    VOICE_UNIT,
+)
 from sglang_omni.scheduling.session import SessionAppend, SessionContext
 
 CALL = SessionIdentity("call")
@@ -222,6 +228,29 @@ def test_an_empty_end_of_input_emits_only_the_end(random_codec):
     )
     assert [(chunk.eos, chunk.payload) for chunk in emitted] == [
         (True, {"text": "", "pcm": b""})
+    ]
+
+
+def test_the_end_of_input_ends_the_open_reply_as_input_audio_ended(random_codec):
+    hooks = open_hooks(Code2WavHooks(decode_slots(random_codec, 1)))
+    emitted: list[TimedChunk] = []
+    states = [
+        PersonaPlexState(codes=torch.randint(0, 2048, (2, 8)), text="w"),
+        PersonaPlexState(codes=torch.zeros(0, 8, dtype=torch.long)),
+    ]
+    for index, state in enumerate(states):
+        hooks.append_batch(
+            [
+                SessionAppend(
+                    chunk=unit(index, eos=index == 1),
+                    payload=payload(state),
+                    context=context(emitted),
+                )
+            ]
+        )
+    assert [chunk.payload for chunk in emitted if chunk.format == SESSION_CONTROL] == [
+        {"type": TURN_STARTED},
+        {"type": TURN_DONE, TURN_END_REASON: "input_audio_ended"},
     ]
 
 
