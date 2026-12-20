@@ -1148,7 +1148,8 @@ class SessionGraphRunner(CoordinatorSessions):
                 graph.playback.offer(name, output, pacer, encoded_bytes)
             elif is_published:
                 graph.playback.reserve_graph_output(name, encoded_bytes)
-                published = self.publish_graph_output(graph, name, output)
+                # note (ratish): The client's read numbers an unpaced output, so it keeps the node's seq until then.
+                published = self.publish_graph_output(graph, name, output, output.seq)
                 while graph.playback.is_full():
                     graph.playback.output_wake.clear()
                     await graph.playback.output_wake.wait()
@@ -1225,9 +1226,9 @@ class SessionGraphRunner(CoordinatorSessions):
         return replace(output, t_start_ms=start)
 
     def publish_graph_output(
-        self, graph: SessionGraphRuntime, name: str, output: OutputChunk
+        self, graph: SessionGraphRuntime, name: str, output: OutputChunk, seq: int
     ) -> OutputChunk:
-        """A node output as the client gets it, its open turns counted; the client's read numbers it."""
+        """A node output as the client gets it, numbered seq, its open turns counted."""
         output = self.filter_tentative_barge_in_metadata(graph, name, None, output)
         event = control_type(output)
         if event == TURN_QUEUED:
@@ -1240,6 +1241,7 @@ class SessionGraphRunner(CoordinatorSessions):
             pass
         return replace(
             output,
+            seq=seq,
             session_identity=graph.session_identity,
             input_seq=(
                 output.input_seq
@@ -1390,12 +1392,13 @@ class SessionGraphRunner(CoordinatorSessions):
                 graph.drain_wake.set()
                 continue
             elif is_paced:
-                published = self.publish_graph_output(graph, name, output)
+                published = self.publish_graph_output(
+                    graph, name, output, graph.next_output
+                )
             else:
-                published = output
+                published = replace(output, seq=graph.next_output)
             graph.playback.sent(name, published, size)
             graph.drain_wake.set()
-            published = replace(published, seq=graph.next_output)
             graph.next_output += 1
             if is_paced and control_type(output) == TURN_DONE:
                 graph.playback.end_active_response(published)

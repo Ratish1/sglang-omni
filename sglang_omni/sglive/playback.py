@@ -197,22 +197,28 @@ class Playback:
         )
 
     def arm_wake(self, now: float) -> None:
-        """Set output_wake when the first held output of a pacer may leave."""
+        """Set output_wake when the first held output of a pacer may leave; a timer already armed to fire no later stays."""
         delays_s = [
             delay_s
             for delay_s in (pacer.delay_s(now) for pacer in self.pacers.values())
             if delay_s is not None
         ]
-        if delays_s:
+        if not delays_s:
+            pass
+        elif self.timer is not None and self.timer.when() <= now + min(delays_s):
+            pass
+        else:
             if self.timer is not None:
                 self.timer.cancel()
             else:
                 pass
-            self.timer = asyncio.get_running_loop().call_later(
-                min(delays_s), self.output_wake.set
+            self.timer = asyncio.get_running_loop().call_at(
+                now + min(delays_s), self.fire_timer
             )
-        else:
-            pass
+
+    def fire_timer(self) -> None:
+        self.timer = None
+        self.output_wake.set()
 
     async def wait(self) -> None:
         """Return at the wake, or once the first held output of a pacer may leave."""
@@ -234,6 +240,7 @@ class Playback:
         self.is_closed = True
         if self.timer is not None:
             self.timer.cancel()
+            self.timer = None
         else:
             pass
         self.output_wake.set()
