@@ -94,7 +94,7 @@ from sglang_omni.scheduling.session import (
     SessionHooks,
     SessionScheduler,
 )
-from sglang_omni.sglive.playback import Playback
+from sglang_omni.sglive.playback import MAX_PENDING_NOTICES, Playback
 from sglang_omni.sglive.recovery import TentativeBargeInPolicy
 from tests.unit_test.fixtures.cascade_fakes import build, drain
 from tests.unit_test.fixtures.pipeline_fakes import RecordingCoordinatorControlPlane
@@ -321,6 +321,29 @@ def test_a_notice_leaves_before_every_output_the_client_has_not_taken():
     assert playback.take(0.0) == QUEUED_INPUT_DONE
     Playback(limits=SessionLimits()).send_output_control(QUEUED_INPUT_DONE[0])
     assert Playback(limits=SessionLimits()).take(0.0) is None
+
+
+def test_a_notice_past_the_pending_bound_fails_the_session_until_the_client_takes_one():
+    """A client that reads nothing while its replies pause and resume fails at the seventeenth pending notice; one it has taken frees a place."""
+    playback = Playback(limits=SessionLimits(), notifies_output_control=True)
+    notice = OutputChunk(
+        SessionIdentity("graph", 1),
+        0,
+        0,
+        CONTROL,
+        0,
+        0,
+        {"type": YIELD_OUTPUT},
+        SESSION_CONTROL,
+        turn=1,
+    )
+    for _ in range(MAX_PENDING_NOTICES):
+        playback.send_output_control(notice)
+    with pytest.raises(SessionOutputBudgetError, match="playback control budget"):
+        playback.send_output_control(notice)
+    assert playback.take(0.0)[0] is notice
+    playback.send_output_control(notice)
+    assert len(playback.notices) == MAX_PENDING_NOTICES
 
 
 def test_graph_outputs_count_against_max_output_bytes_until_the_client_takes_them():
