@@ -81,6 +81,8 @@ class DeliveryPacer:
         self.released_end_ms = 0.0
         self.paused_turn: int | None = None
         self.paused_at: float | None = None
+        # note (ratish): The outputs the last release held, at the front of items: all presentation, so they stay held from the first one still held, and a release reads only those up to it and what arrived since.
+        self.held_count = 0
 
     def offer(self, output: OutputChunk, size: int) -> int:
         """Queue an output; returns the budgeted bytes a turn.interrupted dropped from its turn."""
@@ -109,6 +111,7 @@ class DeliveryPacer:
                 )
                 queue.clear()
                 queue.extend(kept)
+            self.held_count = 0
             if self.paused_turn == turn:
                 self.paused_turn = None
                 self.paused_at = None
@@ -142,6 +145,7 @@ class DeliveryPacer:
             self.paused_at = now
             self.items.extendleft(reversed(self.unsent))
             self.unsent.clear()
+            self.held_count = 0
             self.wake.set()
 
     def resume(self, turn: int, now: float) -> None:
@@ -175,6 +179,12 @@ class DeliveryPacer:
         else:
             return 0.0
 
+    def clear(self) -> None:
+        """Drop every output, held and unsent."""
+        self.items.clear()
+        self.unsent.clear()
+        self.held_count = 0
+
     def end_input(self) -> None:
         self.is_input_ended = True
         self.wake.set()
@@ -188,50 +198,74 @@ class DeliveryPacer:
         self.released_end_ms = output.t_start_ms + output.duration_ms
         released.append(audio)
 
+    def admit(
+        self, output: OutputChunk, size: int, now: float, released: list[Budgeted]
+    ) -> Budgeted | None:
+        """Release an output no held output precedes, whole or its audio before the horizon; returns what stays held."""
+        if self.is_held(output):
+            return output, size
+        elif (
+            output.kind == "data"
+            and output.format in AUDIO_FORMATS
+            and not self.is_input_ended
+        ):
+            if output.turn != self.clock_turn:
+                self.clock_turn = output.turn
+                self.reply_start_ms = output.t_start_ms
+                self.reply_started_at = now
+            else:
+                pass
+            horizon_ms = self.horizon_ms(now)
+            if output.t_start_ms >= horizon_ms:
+                return output, size
+            elif output.t_start_ms + output.duration_ms > horizon_ms and output.payload:
+                split = split_audio(output, size, horizon_ms - output.t_start_ms)
+                if split is None:
+                    return output, size
+                else:
+                    head, tail = split
+                    self.take_audio(released, head)
+                    return tail
+            else:
+                self.take_audio(released, (output, size))
+                return None
+        elif (
+            control_type(output) == TURN_DONE
+            and not self.is_input_ended
+            and output.turn == self.released_turn
+            and self.horizon_ms(now) - self.lead_ms < self.released_end_ms
+        ):
+            return output, size
+        else:
+            released.append((output, size))
+            return None
+
     def release(self, now: float) -> list[Budgeted]:
         self.wake.clear()
         released: list[Budgeted] = []
-        held: deque[Budgeted] = deque()
-        for output, size in self.items:
-            is_reply_audio = output.kind == "data" and output.format in AUDIO_FORMATS
-            is_presentation = is_presentation_chunk(output)
-            if held and is_presentation:
-                held.append((output, size))
-            elif self.is_held(output):
-                held.append((output, size))
-            elif is_reply_audio and not self.is_input_ended:
-                if output.turn != self.clock_turn:
-                    self.clock_turn = output.turn
-                    self.reply_start_ms = output.t_start_ms
-                    self.reply_started_at = now
+        arrived: deque[Budgeted] = deque()
+        for _ in range(len(self.items) - self.held_count):
+            arrived.appendleft(self.items.pop())
+        while self.items:
+            output, size = self.items.popleft()
+            kept = self.admit(output, size, now, released)
+            if kept is not None:
+                self.items.appendleft(kept)
+                break
+            else:
+                pass
+        for output, size in arrived:
+            if not self.items:
+                kept = self.admit(output, size, now, released)
+                if kept is not None:
+                    self.items.append(kept)
                 else:
                     pass
-                horizon_ms = self.horizon_ms(now)
-                if output.t_start_ms >= horizon_ms:
-                    held.append((output, size))
-                elif (
-                    output.t_start_ms + output.duration_ms > horizon_ms
-                    and output.payload
-                ):
-                    split = split_audio(output, size, horizon_ms - output.t_start_ms)
-                    if split is None:
-                        held.append((output, size))
-                    else:
-                        head, tail = split
-                        self.take_audio(released, head)
-                        held.append(tail)
-                else:
-                    self.take_audio(released, (output, size))
-            elif (
-                control_type(output) == TURN_DONE
-                and not self.is_input_ended
-                and output.turn == self.released_turn
-                and self.horizon_ms(now) - self.lead_ms < self.released_end_ms
-            ):
-                held.append((output, size))
+            elif is_presentation_chunk(output):
+                self.items.append((output, size))
             else:
                 released.append((output, size))
-        self.items = held
+        self.held_count = len(self.items)
         # Note (Junnan Li): The input's end or a late release lets many held chunks out at once; contiguous audio of one turn leaves as one chunk per lead, the most pacing ever lets the client hold.
         coalesced: list[Budgeted] = []
         for output, size in released:

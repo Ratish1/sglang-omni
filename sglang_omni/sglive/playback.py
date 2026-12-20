@@ -207,8 +207,7 @@ class Playback:
         # Note (Junnan Li): Close fences output like a route close; queued data is dropped.
         self.unpaced.clear()
         for pacer in self.pacers.values():
-            pacer.items.clear()
-            pacer.unsent.clear()
+            pacer.clear()
         self.held_turn = None
         self.notices.clear()
         self.output_bytes = 0
