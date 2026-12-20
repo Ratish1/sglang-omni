@@ -154,14 +154,19 @@ class Playback:
         else:
             pass
         # note (ratish): A paused reply's reports wait for its resume, as main's socket held them; the rest of unpaced passes them.
-        index = next(
-            (
-                position
-                for position, (output, _, _) in enumerate(self.unpaced)
-                if not self.holds_report(output)
-            ),
-            None,
-        )
+        if not self.unpaced:
+            index = None
+        elif self.held_turn is None:
+            index = 0
+        else:
+            index = next(
+                (
+                    position
+                    for position, (output, _, _) in enumerate(self.unpaced)
+                    if not self.holds_report(output)
+                ),
+                None,
+            )
         if index is not None:
             if self.is_full():
                 # note (ratish): A router waiting for room in unpaced waits on the same wake.
@@ -173,20 +178,29 @@ class Playback:
             return taken
         else:
             pass
+        delays_s: list[float] = []
         for name, pacer in self.pacers.items():
-            if not pacer.unsent and (
-                name in self.changed_pacers or pacer.delay_s(now) == 0
-            ):
+            delay_s = (
+                None
+                if pacer.unsent or name in self.changed_pacers
+                else pacer.delay_s(now)
+            )
+            if pacer.unsent or (delay_s is not None and delay_s > 0):
+                pass
+            elif delay_s == 0 or name in self.changed_pacers:
                 self.changed_pacers.discard(name)
                 pacer.unsent.extend(pacer.release(now))
+                delay_s = None if pacer.unsent else pacer.delay_s(now)
             else:
                 pass
             if pacer.unsent:
                 output, size = pacer.unsent.popleft()
                 return output, size, name
+            elif delay_s is not None:
+                delays_s.append(delay_s)
             else:
                 pass
-        self.arm_wake(now)
+        self.wake_after(now, delays_s)
         return None
 
     def holds_report(self, output: OutputChunk) -> bool:
@@ -197,12 +211,18 @@ class Playback:
         )
 
     def arm_wake(self, now: float) -> None:
-        """Set output_wake when the first held output of a pacer may leave; a timer already armed to fire no later stays."""
-        delays_s = [
-            delay_s
-            for delay_s in (pacer.delay_s(now) for pacer in self.pacers.values())
-            if delay_s is not None
-        ]
+        """Set output_wake when the first held output of a pacer may leave."""
+        self.wake_after(
+            now,
+            [
+                delay_s
+                for delay_s in (pacer.delay_s(now) for pacer in self.pacers.values())
+                if delay_s is not None
+            ],
+        )
+
+    def wake_after(self, now: float, delays_s: list[float]) -> None:
+        """Set output_wake after the least of delays_s; a timer already armed to fire no later stays."""
         if not delays_s:
             pass
         elif self.timer is not None and self.timer.when() <= now + min(delays_s):
