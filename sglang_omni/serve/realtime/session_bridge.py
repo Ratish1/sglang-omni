@@ -420,6 +420,11 @@ class SessionBridge(InteractionAdapter):
 
     async def cancel(self) -> None:
         assert self.session_identity is not None
+        if self.response.response_id is not None:
+            # note (ratish): The open reply's plugin chunks the Session still holds are dropped from here on, as main dropped them from its queue for the socket.
+            self.cancelled_turns.add(self.response_turn)
+        else:
+            pass
         await self.client.control_session(
             self.session_identity,
             TimedChunk(

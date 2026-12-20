@@ -137,6 +137,23 @@ async def test_a_cancelled_reply_s_plugin_chunks_that_arrive_after_it_are_droppe
 
 
 @pytest.mark.asyncio
+async def test_a_cancelled_reply_s_plugin_chunks_still_in_the_session_are_dropped():
+    """The client cancels while the Session still holds the reply's frames ahead of its turn.interrupted, as behind a slow socket: those frames are dropped, and a frame of no turn still goes out."""
+    h = Harness(replace(PORTS, plugin_output=(MOTION,)))
+    await h.open()
+    h.client.control(TURN_STARTED, turn=1)
+    await settle()
+    h.client.outputs.put_nowait(motion_output(h.client.identity, 0, 1))
+    h.client.outputs.put_nowait(motion_output(h.client.identity, 40, None))
+    await h.bridge.cancel()
+    h.client.control(TURN_INTERRUPTED, turn=1)
+    await settle()
+    chunks = [e for e in h.published if isinstance(e, PluginChunk)]
+    assert [(c.t_start_ms, c.response_id) for c in chunks] == [(40, None)]
+    await h.bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_a_native_plugin_chunk_taken_while_its_unit_is_in_flight_goes_out_without_the_unit():
     """A motion chunk read before its unit's input_done carries none of the unit's wire fields, like every other motion chunk."""
     h = Harness(replace(NATIVE_PORTS, plugin_output=(MOTION,)), auto_done=False)
