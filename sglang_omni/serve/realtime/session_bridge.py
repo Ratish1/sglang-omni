@@ -481,8 +481,10 @@ class SessionBridge(InteractionAdapter):
                         if self.ports.answers_units
                         else None
                     )
+                    # note (ratish): A plugin chunk keeps its node's own input-timeline stamps, so it goes out without a unit's fields.
                     self.ready_outputs.extend(
-                        (event, unit) for event in self.project(output)
+                        (event, None if isinstance(event, PluginChunk) else unit)
+                        for event in self.project(output)
                     )
                 elif (unit := self.units.pop(output.input_seq, None)) is not None:
                     self.unit_read.set()

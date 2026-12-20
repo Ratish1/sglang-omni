@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Plugin ports over /v1/realtime: advertised only when a Session declares them, forwarded to the client as they are."""
 
+import asyncio
 import base64
 from dataclasses import replace
 
@@ -33,7 +34,12 @@ from tests.unit_test.serve.test_realtime_duplex_session import (
     receive_until,
     send_event,
 )
-from tests.unit_test.serve.test_session_bridge import Harness, settle
+from tests.unit_test.serve.test_session_bridge import (
+    NATIVE_PORTS,
+    Harness,
+    settle,
+    unit,
+)
 
 # A plugin media format and an instant one, as a model package would declare them.
 MOTION = PluginPort("motion", "smplx_motion", {"fps": 25})
@@ -127,6 +133,26 @@ async def test_a_cancelled_reply_s_plugin_chunks_that_arrive_after_it_are_droppe
         (0, "resp_0"),
         (160, None),
     ]
+    await h.bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_a_native_plugin_chunk_taken_while_its_unit_is_in_flight_goes_out_without_the_unit():
+    """A motion chunk read before its unit's input_done carries none of the unit's wire fields, like every other motion chunk."""
+    h = Harness(replace(NATIVE_PORTS, plugin_output=(MOTION,)), auto_done=False)
+    await h.open()
+    processing = asyncio.create_task(h.bridge.process(unit(0)))
+    await settle()
+    h.client.outputs.put_nowait(motion_output(h.client.identity, 0, None))
+    await settle()
+    h.client.done(0)
+    await processing
+    await settle()
+    assert [
+        attached_unit
+        for event, attached_unit in h.events
+        if isinstance(event, PluginChunk)
+    ] == [None]
     await h.bridge.close()
 
 
