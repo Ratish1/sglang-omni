@@ -22,7 +22,7 @@ from sglang_omni.models.magenta_rt3.session_hooks import (
     session_control_request,
 )
 from sglang_omni.proto.request import OmniRequest
-from sglang_omni.proto.session import SessionLimits, TimedChunk
+from sglang_omni.proto.session import OutputChunk, SessionLimits, TimedChunk
 from sglang_omni.proto.streams import (
     CONFIGURE,
     CONTROL,
@@ -35,7 +35,7 @@ from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
-from sglang_omni.serve.realtime.output import ReplyFormat, TurnFailure
+from sglang_omni.serve.realtime.output import OutputEvent, ReplyFormat, TurnFailure
 from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import (
@@ -109,6 +109,15 @@ class MagentaRT3RealtimeAdapter(SessionBridge):
                 "{session}-o{open}", "{response}-message", has_text=False
             ),
         )
+
+    def on_audio(self, output: OutputChunk) -> list[OutputEvent]:
+        """Every frame belongs to the session's one accompaniment; a frame with no samples sends no delta."""
+        events = self.start_response(output)
+        if output.payload:
+            events.append(self.response.write_audio(self.decode_output(output.payload)))
+        else:
+            pass
+        return events
 
     def build_session_request(self, session: SessionConfiguration) -> OmniRequest:
         """The session's controls and output channel count, plus its reference audio as an audio style prompt."""

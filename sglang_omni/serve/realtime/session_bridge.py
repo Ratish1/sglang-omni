@@ -622,12 +622,9 @@ class SessionBridge(InteractionAdapter):
         return events
 
     def on_audio(self, output: OutputChunk) -> list[OutputEvent]:
-        if output.payload:
-            events = self.start_response(output)
-            events.append(self.response.write_audio(self.decode_output(output.payload)))
-            return events
-        else:
-            return []
+        events = self.start_response(output)
+        events.append(self.response.write_audio(self.decode_output(output.payload)))
+        return events
 
     def report_target(
         self, turn: int | None, *, allow_completed: bool

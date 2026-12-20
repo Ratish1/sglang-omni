@@ -15,10 +15,12 @@ from sglang_omni.models.magenta_rt3.realtime import (
     create_realtime_deployment,
 )
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import CONFIGURE
+from sglang_omni.proto.streams import AUDIO, CONFIGURE, PCM16
 from sglang_omni.serve.realtime.negotiation import SessionNegotiation
+from sglang_omni.serve.realtime.output import AudioDelta, ResponseStarted, UnitRead
 from sglang_omni.serve.realtime.schema import AudioReference
 from sglang_omni.serve.realtime.types import ProtocolError
+from tests.unit_test.fixtures.session_client import FakeSessionClient, start_sender
 
 MONO_AUDIO = {
     "input": {"format": {"type": "audio/pcm", "rate": 48_000}},
@@ -210,3 +212,26 @@ def test_negotiation_grants_stereo_in_and_out():
             "CREATED",
             {"audio": {"input": {"format": {**stereo_format, "channels": 3}}}},
         )
+
+
+@pytest.mark.asyncio
+async def test_an_empty_frame_opens_the_accompaniment_without_a_delta():
+    client = FakeSessionClient()
+    adapter = MagentaRT3RealtimeAdapter(client)
+    events = []
+
+    async def sink(event, unit=None):
+        events.append(event)
+
+    wake = asyncio.Event()
+    await adapter.open("rt", {"audio": MONO_AUDIO}, wake)
+    sender = start_sender(adapter, sink, wake)
+    client.emit(AUDIO, PCM16, b"")
+    client.emit(AUDIO, PCM16, b"\1\0")
+    await asyncio.sleep(0.01)
+    assert [event for event in events if not isinstance(event, UnitRead)] == [
+        ResponseStarted("session-o3"),
+        AudioDelta("session-o3", "session-o3-message", b"\1\0"),
+    ]
+    await adapter.close()
+    await sender

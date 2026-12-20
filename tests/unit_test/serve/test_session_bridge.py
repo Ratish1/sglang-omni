@@ -376,6 +376,21 @@ async def test_outputs_stream_before_input_done():
 
 
 @pytest.mark.asyncio
+async def test_an_empty_audio_chunk_goes_out_as_an_empty_delta():
+    h = Harness()
+    await h.open()
+    h.client.control(TURN_QUEUED, turn=0)
+    h.client.control(TURN_STARTED, turn=0)
+    h.client.emit(AUDIO, PCM_F32, b"")
+    await settle()
+    assert h.published == [
+        ResponseStarted("resp_0"),
+        AudioDelta("resp_0", "item_0", b""),
+    ]
+    await h.bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_every_vocabulary_item_projects_through_the_table():
     h = Harness()
     await h.open()
