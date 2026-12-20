@@ -691,8 +691,13 @@ def run_tiny_session_cancel(target_path: str, placement: str) -> dict[str, bool]
             run_step()
             cancelled_request = requests[0]
             observations["was_running"] = cancelled_request in scheduler.running_reqs
+            history_length = bridge.units_by_request_id["a1"].native_offset
             scheduler.abort(cancelled_request.rid)
             observations["in_no_list"] = not is_listed(cancelled_request)
+            record = tree_cache.session_records().get("a")
+            observations["slot_keeps_the_history"] = (
+                record is not None and record.kv_committed_len == history_length
+            )
         else:
             while not all(request in scheduler.running_reqs for request in requests):
                 run_step()
@@ -724,6 +729,17 @@ def run_tiny_session_cancel(target_path: str, placement: str) -> dict[str, bool]
                 run_step()
             else:
                 break
+        if placement == "running":
+            scheduler.process_input_requests([session_payload("a", "a2", [12, 13], 3)])
+            next_request = bridge.units_by_request_id["a2"].session_request
+            run_step()
+            observations["next_turn_reuses_the_history"] = (
+                next_request.cached_tokens == history_length
+            )
+            while "a2" not in finished_request_ids:
+                run_step()
+        else:
+            pass
         for session in list(bridge.sessions.values()):
             bridge.close_session(session)
         observations["pools_restored"] = (

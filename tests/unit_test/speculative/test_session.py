@@ -193,7 +193,7 @@ class SessionPools:
 def test_finished_blocks_resume_and_close_without_leaking_slots(
     cancel_append: bool,
 ) -> None:
-    """A finished speculative turn keeps only the KV prefix plain decoding keeps; the next append reuses it, and cancel or close returns every slot."""
+    """A finished speculative turn keeps only the KV prefix plain decoding keeps; the next append reuses it; a cancel of that append keeps the history's KV, which the append after it reuses; and close returns every slot."""
     pools = SessionPools()
     initial_free_slot_count = pools.token_to_kv_pool_allocator.available_size()
     pools.open("s")
@@ -214,10 +214,11 @@ def test_finished_blocks_resume_and_close_without_leaking_slots(
     assert torch.equal(first_slots[:7], second_slots[:7])
     if cancel_append:
         pools.bridge.cancel("second")
-        assert not pools.tree_cache.session_records()
+        assert pools.tree_cache.session_records()["s"].kv_committed_len == 8
         third_request = pools.append("s", "third", [13], 1)
         assert list(third_request.origin_input_ids) == [1, 2, 3, 4, 5, 6, 7, 8, 13]
-        pools.allocate(third_request, 10)
+        third_slots = pools.allocate(third_request, 10)
+        assert torch.equal(second_slots[:8], third_slots[:8])
         pools.finish(third_request, [14], 1)
     else:
         pools.finish(second_request, [13, 14, 15, 16], 2)

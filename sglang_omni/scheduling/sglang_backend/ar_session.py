@@ -16,6 +16,7 @@ from sglang.srt.managers.io_struct import (
     SessionParams,
     TokenizedGenerateReqInput,
 )
+from sglang.srt.managers.req_types import BaseFinishReason
 from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler_components.request_list import IndexedReqList
@@ -56,6 +57,13 @@ from sglang_omni.scheduling.types import RequestOutput
 SESSION_STRING_LENGTH_LIMIT_CHARACTERS = 0
 
 
+class FinishCancel(BaseFinishReason):
+    """A running session unit a cancel stopped: SGLang commits it as a finished turn, so its session keeps its slot and KV, and the bridge rewinds the unit out."""
+
+    def to_json(self) -> dict[str, str]:
+        return {"type": "cancel"}
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -74,6 +82,9 @@ class SessionTreeCache(SessionRows, Protocol):
         pass
 
     def evictable_size(self) -> int:
+        pass
+
+    def window_sub_pools(self) -> tuple[tuple[str, int], ...]:
         pass
 
 
@@ -702,7 +713,7 @@ class ARSessionBridge:
                         unit.session_identity.id
                         in self.bridge_scheduler.tree_cache.session_records()
                     ):
-                        self.trim_draft_kv(unit)
+                        self.trim_unit_kv(unit)
                     else:
                         pass
                 else:
@@ -752,6 +763,12 @@ class ARSessionBridge:
                     queued_request is session_request
                     for queued_request in self.bridge_scheduler.waiting_queue
                 )
+                keeps_history_kv = (
+                    not is_queued
+                    and not unit.is_draft
+                    and not is_failed
+                    and self.keeps_history_kv(unit, session_request)
+                )
                 if is_queued:
                     # note (Junnan Li): Failed prefill admission may have restored the prior slot.
                     session_request.detach_kv()
@@ -764,9 +781,17 @@ class ARSessionBridge:
                         session_request.detach_kv()
                     else:
                         pass
+                    finish_reason = (
+                        FinishCancel() if keeps_history_kv else FINISH_ABORT()
+                    )
                     self.bridge_scheduler.abort(request_id)
+                    if keeps_history_kv:
+                        # note (ratish): The abort marked the unit to finish as an abort, which drops its session's slot; finished as a turn, it is committed and the slot stays.
+                        session_request.request_finish(finish_reason)
+                    else:
+                        pass
                     self.drain()
-                    session_request.finish_outside_step(FINISH_ABORT())
+                    session_request.finish_outside_step(finish_reason)
                     if not draft_keeps_session_kv:
                         self.bridge_scheduler.release_request_kv_cache(session_request)
                     else:
@@ -777,11 +802,43 @@ class ARSessionBridge:
                     else:
                         pass
                 self.release_append_unit(request_id)
+                if keeps_history_kv:
+                    self.rewind_cancelled_unit(unit)
+                else:
+                    pass
         finally:
             self.cancelling_request_id = previous_cancelling_request_id
 
-    def trim_draft_kv(self, unit: SessionUnit) -> None:
-        """Release only the KV after the real history a draft borrowed."""
+    def keeps_history_kv(self, unit: SessionUnit, session_request: Req) -> bool:
+        """Whether a cancel can end the running unit as a turn SGLang commits, then rewind the session to the unit's start, so the next unit reuses the history's KV instead of prefilling it again.
+
+        The unit follows a history and runs on its session's record with its whole prompt prefilled, since a unit between prefill chunks is in no batch a step finishes; the session's KV keeps no window, whose evicted rows the rewound history would need again.
+        """
+        record = self.bridge_scheduler.tree_cache.session_records().get(
+            unit.session_identity.id
+        )
+        return (
+            unit.native_offset > 0
+            and record is not None
+            and session_request.kv is record
+            and record.kv_committed_len >= len(session_request.origin_input_ids)
+            and not self.bridge_scheduler.tree_cache.window_sub_pools()
+        )
+
+    def rewind_cancelled_unit(self, unit: SessionUnit) -> None:
+        """Take a cancelled unit SGLang committed back out of its session: the native history, its KV and the retained spans return to the unit's start."""
+        session_id = unit.session_identity.id
+        native_session = self.bridge_scheduler.session_controller.get(session_id)
+        if native_session.turns.get(unit.request_id) is not unit.session_request:
+            raise RuntimeError(
+                f"SGLang did not commit cancelled unit {unit.request_id}"
+            )
+        else:
+            self.rewind_streaming_session(session_id, unit.native_offset)
+            self.trim_unit_kv(unit)
+
+    def trim_unit_kv(self, unit: SessionUnit) -> None:
+        """Release only the KV after the history the unit was appended to."""
         tree_cache = self.bridge_scheduler.tree_cache
         record = tree_cache.session_records()[unit.session_identity.id]
         kept_token_count = min(unit.native_offset, record.kv_allocated_len)
@@ -1038,7 +1095,7 @@ class ARSessionBridge:
                 self.rewind_streaming_session(
                     unit.session_identity.id, unit.native_offset
                 )
-                self.trim_draft_kv(unit)
+                self.trim_unit_kv(unit)
             elif not unit.is_draft:
                 session.embedding_spans.extend(unit.embedding_spans)
             else:

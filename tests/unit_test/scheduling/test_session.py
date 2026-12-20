@@ -1426,6 +1426,124 @@ def running_draft_bridge(
     return bridge, unit, streaming, freed
 
 
+def running_unit_bridge(
+    kv_windows: tuple[tuple[str, int], ...], is_prefilled: bool
+) -> tuple[ARSessionBridge, SessionUnit, StreamingSession, list[tuple[int, int]], int]:
+    """Run a third unit on a real native session and its borrowed KV record, its prompt prefilled and three tokens generated or its prefill stopped between chunks; returns the bridge, the unit, the streaming session, the freed KV ranges and the history's length."""
+    session, prompt_length = spoken_native_session()
+    history_token_count = prompt_length + len(SECOND_UNIT_OUTPUT_IDS)
+    record = ReqKvInfo(
+        req_pool_idx=0,
+        kv_committed_len=history_token_count - 1,
+        kv_allocated_len=history_token_count - 1,
+    )
+    freed: list[tuple[int, int]] = []
+    cache = SimpleNamespace(
+        page_size=1,
+        free_kv_row=lambda kv, ranges: freed.extend(ranges),
+        unlock=Mock(),
+        req_to_token_pool=SimpleNamespace(free=Mock()),
+        token_to_kv_pool_allocator=SimpleNamespace(storage=None, state_slots=None),
+        window_sub_pools=lambda: kv_windows,
+    )
+    streaming = StreamingSession(cache)
+    streaming.slots[NATIVE_SESSION_ID] = SessionSlot(kv=record)
+    cache.release_session = streaming.release_session
+
+    def release_request_kv_cache(request: Req) -> None:
+        """Stand in for the scheduler's release: an aborted turn hands its record back and the row goes free."""
+        if not streaming.try_cache_finished_req(request):
+            cache.free_kv_row(
+                request.kv,
+                [(request.kv.cache_protected_len, request.kv.kv_allocated_len)],
+            )
+            request.kv.mark_kv_released()
+        else:
+            pass
+
+    cache.session_records = lambda: {
+        session_id: slot.kv for session_id, slot in streaming.slots.items()
+    }
+    request = session.create_req(
+        tokenized_unit("unit-2-cancelled", [40, 41]), None, NATIVE_VOCAB_SIZE
+    )
+    request.refresh_fill_ids()
+    streaming.try_match_prefix(
+        MatchPrefixParams(key=request.full_untruncated_fill_ids[:-1], req=request)
+    )
+    if is_prefilled:
+        request.output_ids.extend([50, 51])
+        request.refresh_fill_ids()
+        request.output_ids.append(52)
+        record.set_row_len(len(request.origin_input_ids) + len(request.output_ids) - 1)
+    else:
+        record.set_row_len(len(request.origin_input_ids) - 1)
+    request.skip_radix_cache_insert = True
+    request.omni_data = None
+    scheduler = Mock()
+    scheduler.waiting_queue = []
+    scheduler.session_controller.get.return_value = session
+    scheduler.tree_cache = cache
+    scheduler.release_request_kv_cache.side_effect = release_request_kv_cache
+    bridge = ARSessionBridge(scheduler, ARSessionAdapter())
+    identity = SessionIdentity(NATIVE_SESSION_ID)
+    unit = SessionUnit(
+        request_id=request.rid,
+        session_identity=identity,
+        stages=("thinker",),
+        chunk=TimedChunk("audio", 2000, 1000, 2, b""),
+        session_request=request,
+        is_prepared=True,
+        is_enqueued=True,
+        native_offset=history_token_count,
+        prompt_length=2,
+        embedding_spans=[audio_span(history_token_count, history_token_count + 1)],
+    )
+    bridge.sessions[identity.id] = BridgeSession(
+        session_identity=identity,
+        unit=unit,
+        embedding_spans=[FIRST_UNIT_AUDIO_SPAN, SECOND_UNIT_AUDIO_SPAN],
+    )
+    bridge.units_by_request_id[unit.request_id] = unit
+    return bridge, unit, streaming, freed, history_token_count
+
+
+@pytest.mark.parametrize(
+    ("kv_windows", "is_prefilled", "keeps_history"),
+    [((), True, True), ((("window", 4),), True, False), ((), False, False)],
+    ids=["full-attention", "window-kv", "between-prefill-chunks"],
+)
+def test_cancelling_a_running_unit_keeps_the_history_kv_for_the_next_unit(
+    kv_windows: tuple[tuple[str, int], ...], is_prefilled: bool, keeps_history: bool
+) -> None:
+    """A unit cancelled while it runs with its prompt prefilled, on KV that keeps no window, leaves its session the history's KV: the next unit's prefix match reuses all of it and only the cancelled unit's rows go free. Between prefill chunks or on window KV the cancel drops the session's KV and the next unit prefills the history again. Either way the next unit's prompt is the history and its own ids, and the cancelled unit's span is not retained."""
+    bridge, unit, streaming, freed, history_token_count = running_unit_bridge(
+        kv_windows, is_prefilled
+    )
+
+    bridge.cancel(unit.request_id)
+    third, match = next_real_unit_after_draft(bridge, unit, streaming)
+
+    assert third.to_finish is None
+    assert list(third.origin_input_ids) == [
+        *FIRST_UNIT_IDS,
+        *FIRST_UNIT_OUTPUT_IDS,
+        *SECOND_UNIT_IDS,
+        *SECOND_UNIT_OUTPUT_IDS,
+        *THIRD_UNIT_IDS,
+    ]
+    if keeps_history:
+        assert match is not None
+        assert match.device_prefix_len == history_token_count
+        assert freed and all(start >= history_token_count for start, _ in freed)
+    else:
+        assert match is None
+    assert bridge.sessions[NATIVE_SESSION_ID].embedding_spans == [
+        FIRST_UNIT_AUDIO_SPAN,
+        SECOND_UNIT_AUDIO_SPAN,
+    ]
+
+
 def next_real_unit_after_draft(
     bridge: ARSessionBridge, draft_unit: SessionUnit, streaming: StreamingSession
 ) -> tuple[Req, MatchResult | None]:
@@ -1718,11 +1836,13 @@ def test_cancelling_a_queued_turn_leaves_the_session_row_with_its_slot(
 
 @pytest.mark.accelerator
 def test_cancelling_a_running_turn_takes_it_out_of_every_list(tmp_path: Path) -> None:
-    """A running turn cancelled leaves every request list, and its row and slots are freed once."""
+    """A running turn cancelled leaves every request list, its session keeps the KV of the history before it, the next turn's prefix match reuses that history, and every row and slot is freed once at the close."""
     observations = run_tiny_engine(tmp_path, "run_tiny_session_cancel", "running")
     assert observations == {
         "was_running": True,
         "in_no_list": True,
+        "slot_keeps_the_history": True,
+        "next_turn_reuses_the_history": True,
         "pools_restored": True,
     }
 
