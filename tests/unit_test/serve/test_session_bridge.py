@@ -13,7 +13,8 @@ from sglang_omni.config.manager import ConfigManager
 from sglang_omni.models.qwen3_omni.session_node import SESSION_PORTS as QWEN3_OMNI_PORTS
 from sglang_omni.models.streaming_cascade.config import StreamingCascadePipelineConfig
 from sglang_omni.pipeline.types import SessionIdleTimeoutError, SessionOutputBudgetError
-from sglang_omni.proto.session import OutputChunk, SessionLimits
+from sglang_omni.profiler.duplex_events import SessionUnitReadyObservation
+from sglang_omni.proto.session import DEFAULT_IDLE_TIMEOUT_S, OutputChunk, SessionLimits
 from sglang_omni.proto.streams import (
     AUDIO,
     COMMIT,
@@ -69,7 +70,11 @@ from sglang_omni.serve.realtime.output import (
     UnitRead,
 )
 from sglang_omni.serve.realtime.runtime import SessionRuntime
-from sglang_omni.serve.realtime.session_bridge import SessionBridge, capabilities_of
+from sglang_omni.serve.realtime.session_bridge import (
+    SessionBridge,
+    capabilities_of,
+    pipeline_limits_with_idle_backup,
+)
 from sglang_omni.serve.realtime.session_deployment import build_realtime_deployment
 from sglang_omni.serve.realtime.types import ProtocolError, RuntimeLimits, Unit
 from tests.unit_test.fixtures.session_client import (
@@ -759,6 +764,42 @@ async def test_reader_failure_reaches_the_client_with_its_own_code(
     assert any(record.name == BRIDGE_LOGGER_NAME for record in caplog.records) == (
         is_logged
     )
+
+
+def test_the_pipeline_idle_backup_never_falls_below_the_default():
+    limits = pipeline_limits_with_idle_backup(
+        SessionLimits(idle_timeout_s=1, operation_timeout_s=1),
+        RuntimeLimits(idle_timeout_s=60, cleanup_timeout_s=10),
+    )
+    assert limits.idle_timeout_s == DEFAULT_IDLE_TIMEOUT_S
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_end_of_the_session_s_output_is_logged_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    h = Harness()
+    await h.open()
+    with caplog.at_level(logging.ERROR, logger=BRIDGE_LOGGER_NAME):
+        h.client.outputs.put_nowait(None)
+        await settle()
+        with pytest.raises(RuntimeError, match="output stream closed"):
+            await h.bridge.process(unit(0))
+    await h.bridge.close()
+    records = [record for record in caplog.records if record.name == BRIDGE_LOGGER_NAME]
+    assert len(records) == 1
+    assert records[0].exc_info is not None
+
+
+@pytest.mark.asyncio
+async def test_a_unit_s_ready_observation_rides_on_its_append():
+    h = Harness()
+    await h.open()
+    await h.bridge.process(
+        replace(unit(0), ready_observation=SessionUnitReadyObservation(123, "run-1"))
+    )
+    assert h.client.ready_observations == [(123, "run-1")]
+    await h.bridge.close()
 
 
 @pytest.mark.asyncio

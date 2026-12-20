@@ -137,6 +137,23 @@ async def test_a_cancelled_reply_s_plugin_chunks_that_arrive_after_it_are_droppe
 
 
 @pytest.mark.asyncio
+async def test_an_empty_plugin_chunk_goes_out_unless_it_only_ends_its_stream():
+    """An empty chunk that does not end its stream is a chunk like any other; an empty eos chunk only ends its stream, which sglang.output_chunk cannot carry."""
+    h = Harness(replace(PORTS, plugin_output=(MOTION,)))
+    await h.open()
+    h.client.outputs.put_nowait(
+        replace(motion_output(h.client.identity, 0, None), payload=b"")
+    )
+    h.client.outputs.put_nowait(
+        replace(motion_output(h.client.identity, 80, None), payload=b"", eos=True)
+    )
+    await settle()
+    chunks = [e for e in h.published if isinstance(e, PluginChunk)]
+    assert [(c.t_start_ms, c.payload) for c in chunks] == [(0, b"")]
+    await h.bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_a_cancelled_reply_s_plugin_chunks_still_in_the_session_are_dropped():
     """The client cancels while the Session still holds the reply's frames ahead of its turn.interrupted, as behind a slow socket: those frames are dropped, and a frame of no turn still goes out."""
     h = Harness(replace(PORTS, plugin_output=(MOTION,)))

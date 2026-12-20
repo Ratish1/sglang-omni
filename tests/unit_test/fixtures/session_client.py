@@ -95,6 +95,8 @@ class FakeSessionClient:
         self.auto_done = auto_done
         self.opened: list[tuple[OmniRequest, SessionLimits | None, str | None]] = []
         self.appended: list[TimedChunk] = []
+        # The ready timestamp and run id each append carried.
+        self.ready_observations: list[tuple[int | None, str | None]] = []
         self.controlled: list[tuple[TimedChunk, list[str] | None, bool]] = []
         self.outputs: asyncio.Queue[OutputChunk | Exception | None] = WakingQueue()
         self.waiters: dict[int, asyncio.Future[None]] = {}
@@ -136,6 +138,7 @@ class FakeSessionClient:
         else:
             pass
         self.appended.append(chunk)
+        self.ready_observations.append((ready_timestamp_ns, ready_run_id))
         self.answer(chunk)
         if self.auto_done:
             self.done(chunk.seq)
