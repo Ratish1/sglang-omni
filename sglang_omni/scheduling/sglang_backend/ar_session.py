@@ -485,37 +485,45 @@ class ARSessionBridge:
             pass
 
     def rewind_streaming_session(self, session_id: str, kept_token_count: int) -> None:
-        """Rewind the native session to its first kept_token_count tokens, a prefix of the last unit's prompt that ends between units: the last request's generated tokens, the session's committed array lengths, its KV record and the retained spans shrink together, so the next unit extends the kept tokens without a re-prefill."""
+        """Rewind the native session to its first kept_token_count tokens, which end between units of the last unit's prompt or inside its generated tokens: the last request's generated tokens, the session's committed array lengths, its KV record and the retained spans shrink together, so the next unit extends the kept tokens without a re-prefill."""
         native_session = self.bridge_scheduler.session_controller.get(session_id)
         [last_request] = native_session.turns.values()
         session = self.sessions[session_id]
         # note (ruoyu): The shared token array may still hold an aborted append's tokens until the next create_req trims it, so the finished prompt's length is the committed one.
         committed_token_count = native_session.committed_origin_len
         if committed_token_count is None or not (
-            0 < kept_token_count <= committed_token_count
+            0 < kept_token_count <= committed_token_count + len(last_request.output_ids)
         ):
             raise ValueError(
-                "a session rewind keeps a prefix of the last unit's prompt"
+                "a session rewind keeps a prefix of the last unit's prompt and generated tokens"
             )
         elif any(
             span.start < kept_token_count < span.end for span in session.embedding_spans
         ):
             raise ValueError("a session rewind lands between units, outside every span")
-        else:
+        elif kept_token_count <= committed_token_count:
             # note (ruoyu): The streaming session trims its shared token arrays to the committed lengths on the next append and matches its KV by length alone, so all of them shrink to the kept count together or the next unit reuses rows computed for the dropped tokens.
             last_request.output_ids = last_request.output_ids[:0]
             native_session.committed_origin_len = kept_token_count
             native_session.committed_unpadded_len = kept_token_count
             native_session.committed_fill_len = kept_token_count
-            # note (bianyutong): A failed forward's release drops the session's KV record; the next input still rewinds the retained tokens.
-            record = self.bridge_scheduler.tree_cache.session_records().get(session_id)
-            if record is not None:
-                record.truncate_committed(kept_token_count)
-            else:
-                pass
-            session.embedding_spans = [
-                span for span in session.embedding_spans if span.end <= kept_token_count
+        else:
+            # note (ratish): The next append extends the committed prompt with the last request's generated tokens, so a cut inside them keeps the prompt whole and shortens the generated tokens and the fill ids that baked them.
+            last_request.output_ids = last_request.output_ids[
+                : kept_token_count - committed_token_count
             ]
+            native_session.committed_fill_len = min(
+                native_session.committed_fill_len, kept_token_count
+            )
+        # note (bianyutong): A failed forward's release drops the session's KV record; the next input still rewinds the retained tokens.
+        record = self.bridge_scheduler.tree_cache.session_records().get(session_id)
+        if record is not None:
+            record.truncate_committed(kept_token_count)
+        else:
+            pass
+        session.embedding_spans = [
+            span for span in session.embedding_spans if span.end <= kept_token_count
+        ]
 
     def create_session_request(
         self, payload: StagePayload, request_data: SGLangARRequestData

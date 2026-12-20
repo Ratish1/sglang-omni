@@ -1790,15 +1790,52 @@ def test_ar_bridge_rewind_below_the_last_prompt_keeps_that_prefix_and_drops_the_
     assert bridge.sessions[NATIVE_SESSION_ID].embedding_spans == [FIRST_UNIT_AUDIO_SPAN]
 
 
+def test_ar_bridge_rewinds_into_the_last_units_generated_tokens() -> None:
+    """A kept token count inside the last unit's generated tokens keeps its prompt and the generated tokens before the count: the next native request's prompt is those plus its new ids, its prefix match reuses exactly the kept tokens and frees the rest, and the committed prompt length and the retained spans stay."""
+    session, prompt_length = spoken_native_session()
+    record = ReqKvInfo(
+        req_pool_idx=0,
+        kv_committed_len=prompt_length + COMMITTED_PAST_PROMPT,
+        kv_allocated_len=prompt_length + ALLOCATED_PAST_PROMPT,
+    )
+    kept_token_count = prompt_length + 2
+    bridge, unit, payload = rewinding_bridge(
+        session,
+        record,
+        kept_token_count,
+        [FIRST_UNIT_AUDIO_SPAN, SECOND_UNIT_AUDIO_SPAN],
+    )
+
+    assert bridge.prepare_unit(unit, payload) is False
+    third, match, freed = rewound_third_unit(session, record)
+
+    assert third.to_finish is None
+    assert list(third.origin_input_ids) == [
+        *FIRST_UNIT_IDS,
+        *FIRST_UNIT_OUTPUT_IDS,
+        *SECOND_UNIT_IDS,
+        *SECOND_UNIT_OUTPUT_IDS[:2],
+        *THIRD_UNIT_IDS,
+    ]
+    assert list(third.full_untruncated_fill_ids) == list(third.origin_input_ids)
+    assert match.device_prefix_len == kept_token_count
+    assert freed == [(kept_token_count, prompt_length + ALLOCATED_PAST_PROMPT)]
+    assert session.committed_origin_len == prompt_length
+    assert bridge.sessions[NATIVE_SESSION_ID].embedding_spans == [
+        FIRST_UNIT_AUDIO_SPAN,
+        SECOND_UNIT_AUDIO_SPAN,
+    ]
+
+
 @pytest.mark.parametrize(
     "kept_token_count",
-    [9, 0, 2],
-    ids=["inside_the_last_output", "nothing_kept", "inside_an_embedding_span"],
+    [13, 0, 2],
+    ids=["past_the_last_output", "nothing_kept", "inside_an_embedding_span"],
 )
 def test_ar_bridge_refuses_a_rewind_that_does_not_land_between_units(
     kept_token_count: int,
 ) -> None:
-    """A kept token count past the last unit's prompt, at zero, or inside a retained embedding span is refused, and the native session, its KV record and its spans stay as they were."""
+    """A kept token count past the last unit's generated tokens, at zero, or inside a retained embedding span is refused, and the native session, its KV record and its spans stay as they were."""
     session, prompt_length = spoken_native_session()
     record = ReqKvInfo(
         req_pool_idx=0,

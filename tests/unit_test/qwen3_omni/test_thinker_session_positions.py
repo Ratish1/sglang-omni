@@ -195,7 +195,7 @@ def assert_positions_match(request, feature_lengths: list[int], image_count: int
 def test_every_prefill_takes_the_positions_of_the_whole_conversation(
     adapter: QwenThinkerSessionAdapter,
 ) -> None:
-    """Turns of audio, audio with an image, an interrupted turn refilled with what was heard, and a rebuild after a truncate."""
+    """Turns of audio, audio with an image, an interrupted turn refilled with what was heard, and a rewind after a truncate."""
     native = NativeSession()
     lengths = [4000, 2400, 8000, 1600, 3200]
 
@@ -248,11 +248,15 @@ def test_every_prefill_takes_the_positions_of_the_whole_conversation(
     preparation = adapter.prepare_unit(
         IDENTITY, unit_chunk(5), turn_payload(5, lengths[4])
     )
-    assert preparation.reset_history is True
-    native.ids = []
+    assert preparation.reset_history is False
+    native.ids = native.ids[: preparation.kept_token_count]
     fifth = adapter.build(IDENTITY, unit_chunk(5), turn_payload(5, lengths[4]))
     request = native.bind(adapter, fifth)
     assert request.origin_input_ids[: len(SYSTEM_PREFIX)] == SYSTEM_PREFIX
+    assert request.origin_input_ids[len(native.ids) : len(native.ids) + 2] == [
+        END,
+        NEWLINE,
+    ]
     assert request.origin_input_ids.count(AUDIO_START_TOKEN_ID) == 5
     assert request.origin_input_ids.count(VISION_START_TOKEN_ID) == 1
     assert_positions_match(request, lengths, 1)

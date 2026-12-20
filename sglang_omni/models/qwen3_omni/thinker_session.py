@@ -82,6 +82,8 @@ class ThinkerHistory:
     rebuild: bool = False
     # note (luojiaxuan): Whether the native session of the unit prepared but not yet built is reset; None when no unit waits for its build.
     prepared_reset: bool | None = None
+    # note (ratish): The tokens the native session keeps when the next unit is prepared, after a cut of the last committed reply no unit was built on; None when no such cut waits.
+    native_kept: int | None = None
 
 
 def heard_tokens(audio_end_ms: float) -> int:
@@ -195,7 +197,21 @@ class QwenThinkerSessionAdapter(ARSessionAdapter):
                 if self.end_token_id in reply
                 else reply
             )
-            if heard < len(generated):
+            if heard >= len(generated):
+                pass
+            elif (
+                inflight is None
+                and pending is None
+                and history.prepared_reset is None
+                and not history.rebuild
+            ):
+                # note (ratish): No unit was built on the reply, so the cut drops its ending too, the next unit's separator closes it, and the native session rewinds to the heard tokens instead of prefilling the history again.
+                history.ids = [
+                    *history.ids[: history.last_reply_start],
+                    *generated[:heard],
+                ]
+                history.native_kept = len(history.ids)
+            else:
                 # Note (ruoyu): The cut reply keeps the ending it had, so the separator a unit built after it chose still fits.
                 history.ids = [
                     *history.ids[: history.last_reply_start],
@@ -203,12 +219,11 @@ class QwenThinkerSessionAdapter(ARSessionAdapter):
                     *reply[len(generated) :],
                 ]
                 history.rebuild = True
+                history.native_kept = None
                 if inflight is not None:
                     inflight.has_stale_kv = True
                 else:
                     pass
-            else:
-                pass
         else:
             pass
 
@@ -238,7 +253,11 @@ class QwenThinkerSessionAdapter(ARSessionAdapter):
         else:
             pass
         history.prepared_reset = history.rebuild
-        return ARSessionPreparation(reset_history=history.rebuild)
+        kept_token_count = None if history.rebuild else history.native_kept
+        history.native_kept = None
+        return ARSessionPreparation(
+            reset_history=history.rebuild, kept_token_count=kept_token_count
+        )
 
     def build(
         self,
