@@ -665,6 +665,34 @@ async def test_runtime_updates_cancel_and_truncate_reach_the_session_client():
 
 
 @pytest.mark.asyncio
+async def test_a_cancel_or_truncate_the_session_does_not_grant_is_refused_and_reaches_no_stage():
+    """A session whose model declares neither command answers both with not_supported and stays open, with nothing sent to its stages."""
+    h = Harness(NATIVE_PORTS)
+    runtime = SessionRuntime(
+        "m", capabilities_of(NATIVE_PORTS), lambda: h.bridge, RuntimeLimits()
+    )
+    sender = asyncio.create_task(send_all(runtime))
+    try:
+        await runtime.update(CONFIG, "open")
+        with pytest.raises(ProtocolError, match="does not cancel") as cancel_error:
+            await runtime.cancel()
+        with pytest.raises(ProtocolError, match="does not truncate") as truncate_error:
+            await runtime.truncate("item_0", 100.0)
+        assert (cancel_error.value.code, truncate_error.value.code) == (
+            "not_supported",
+            "not_supported",
+        )
+        assert (h.client.controlled, h.client.appended, runtime.state) == (
+            [],
+            [],
+            "OPEN",
+        )
+    finally:
+        sender.cancel()
+        await runtime.close("client_closed")
+
+
+@pytest.mark.asyncio
 async def test_reader_failure_reports_turn_failure_and_fails_the_next_unit():
     h = Harness()
     await h.open()

@@ -517,6 +517,12 @@ class SessionRuntime:
         """Stop the reply in progress; the session answers with its own cancelled response.done."""
         async with self.command_lock:
             self.require_open()
+            if not self.granted.get("supports_cancel"):
+                raise ProtocolError(
+                    "not_supported", "this session does not cancel responses"
+                )
+            else:
+                pass
             assert self.adapter is not None
             await self.adapter.cancel()
             self.mark_activity()
@@ -525,6 +531,12 @@ class SessionRuntime:
         """Tell the session how much of the reply item the listener heard."""
         async with self.command_lock:
             self.require_open()
+            if not self.granted.get("supports_truncate"):
+                raise ProtocolError(
+                    "not_supported", "this session does not truncate responses"
+                )
+            else:
+                pass
             assert self.adapter is not None
             await self.adapter.truncate(item_id, audio_end_ms)
             self.mark_activity()
