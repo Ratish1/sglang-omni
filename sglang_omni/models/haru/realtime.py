@@ -19,7 +19,7 @@ from sglang_omni.models.haru.config import (
     HaruSampling,
 )
 from sglang_omni.proto.request import OmniRequest
-from sglang_omni.proto.session import OutputChunk, SessionLimits
+from sglang_omni.proto.session import SessionLimits
 from sglang_omni.proto.streams import PCM16, AudioPort, SessionPorts
 from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
@@ -101,7 +101,6 @@ class HaruRealtimeAdapter(SessionBridge):
         self.publish_first_frame = pipeline_config.sampling.speak_first
         self.initial_events: deque[OutputEvent] = deque()
         self.has_first_unit = False
-        self.is_cancel_pending = False
         super().__init__(
             client,
             PORTS,
@@ -166,17 +165,25 @@ class HaruRealtimeAdapter(SessionBridge):
         self.wake.set()
         return await super().process(unit)
 
-    def project(self, output: OutputChunk) -> list[OutputEvent]:
-        if self.is_cancel_pending and self.response.response_id is not None:
-            cancelled = self.response.finish("cancelled", "cancelled")
-        else:
-            cancelled = []
-        self.is_cancel_pending = False
-        return cancelled + super().project(output)
-
     async def cancel(self) -> None:
-        """The reply ends with the next frame the sender takes; before frame zero is sent there is none to end."""
-        self.is_cancel_pending = not self.initial_events
+        """The reply ends after the frames the model produced before the cancel, which stay in it; before frame zero is sent there is none to end."""
+        if self.initial_events:
+            return
+        else:
+            pass
+        produced: list[tuple[OutputEvent, Unit | None]] = []
+        while (output := self.take_output()) is not None:
+            produced.append(output)
+        if self.response.response_id is not None:
+            produced.extend(
+                (event, None)
+                for event in self.response.finish("cancelled", "cancelled")
+            )
+        else:
+            pass
+        self.ready_outputs.extend(produced)
+        assert self.wake is not None
+        self.wake.set()
 
 
 async def warm_up(

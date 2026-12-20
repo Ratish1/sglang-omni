@@ -112,6 +112,42 @@ async def test_prompt_is_prefilled_before_session_updated(speak_first: bool) -> 
 
 
 @pytest.mark.asyncio
+async def test_a_cancel_is_answered_without_waiting_for_another_frame() -> None:
+    """The cancelled response.done goes out at once, whether or not the model sends another frame."""
+    coordinator = HaruSessionClient()
+    deployment = create_realtime_deployment(
+        Client(coordinator), HaruPipelineConfig(model_path="Haru-4B")
+    )
+    runtime = SessionRuntime(
+        "Haru-4B",
+        deployment.capabilities,
+        deployment.adapter_factory,
+        deployment.limits,
+    )
+    try:
+        async with asyncio.timeout(5), aclosing(runtime.outputs()) as outputs:
+            await runtime.update(
+                {"sglang": {"sampling": {"speak_first": True}}}, "initial_update"
+            )
+            assert isinstance((await anext(outputs)).event, Updated)
+            first_response = (await anext(outputs)).event
+            assert isinstance(first_response, ResponseStarted)
+            assert isinstance((await anext(outputs)).event, TextDelta)
+            assert isinstance((await anext(outputs)).event, AudioDelta)
+            await runtime.cancel()
+            while not isinstance(
+                finished := (await anext(outputs)).event, ResponseFinished
+            ):
+                pass
+            assert (finished.response_id, finished.status) == (
+                first_response.response_id,
+                "cancelled",
+            )
+    finally:
+        await runtime.close("test_finished")
+
+
+@pytest.mark.asyncio
 async def test_cancelling_an_in_flight_frame_only_ends_the_current_reply() -> None:
     coordinator = HaruSessionClient(delayed_sequence=1)
     deployment = create_realtime_deployment(
@@ -147,9 +183,12 @@ async def test_cancelling_an_in_flight_frame_only_ends_the_current_reply() -> No
                 seen.append(event)
             (cancelled,) = [e for e in seen if isinstance(e, ResponseFinished)]
             (second_response,) = [e for e in seen if isinstance(e, ResponseStarted)]
+            (in_flight_audio,) = [e for e in seen if isinstance(e, AudioDelta)]
             assert cancelled.response_id == first_response.response_id
             assert cancelled.status == "cancelled"
             assert seen.index(cancelled) < seen.index(second_response)
+            assert in_flight_audio.response_id == first_response.response_id
+            assert seen.index(in_flight_audio) < seen.index(cancelled)
             assert second_response.response_id != first_response.response_id
 
             await runtime.end("input_end")
