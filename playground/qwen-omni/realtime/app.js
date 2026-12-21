@@ -52,9 +52,11 @@
   let activeModalities = null;
   let sessionReady = false;
   let semanticVadSupported = false;
+  let eventSequence = 0;
+  let audioSequence = 0;
   let turnCounter = 0;
-  // Each turn card is keyed by the audio item_id minted at speech_started /
-  // committed.
+  // Each turn card is keyed by the audio item_id minted at speech_started,
+  // which speech_stopped repeats when the turn is taken.
   const turnCards = new Map();           // item_id → DOM node
   const TARGET_SR = 16000;
   const OUTPUT_SR = 24000;
@@ -110,27 +112,63 @@
     return { type: "server_vad" };
   }
 
+  function nextEventId(kind) {
+    eventSequence += 1;
+    return `${kind}-${eventSequence}`;
+  }
+
   function sendSessionUpdate(modalities = activeModalities || selectedModalities()) {
-    const wantsAudio = modalities.includes("audio");
-    const session = {
-      modalities,
-      input_audio_format: "pcm16",
-      instructions: instructionsEl.value,
-      turn_detection: selectedTurnDetection(),
+    const audio = {
+      input: {
+        format: { type: "audio/pcm", rate: 16000 },
+        turn_detection: selectedTurnDetection(),
+      },
     };
-    if (wantsAudio) {
-      session.output_audio_format = "pcm16";
+    if (modalities.includes("audio")) {
+      audio.output = { format: { type: "audio/pcm", rate: 24000 } };
     }
     wsSend({
       type: "session.update",
-      session,
+      event_id: nextEventId("update"),
+      session: {
+        type: "realtime",
+        output_modalities: modalities,
+        instructions: instructionsEl.value,
+        audio,
+      },
     });
+  }
+
+  function sendInstructionsUpdate() {
+    if (!sessionReady) return;
+    wsSend({
+      type: "session.update",
+      event_id: nextEventId("update"),
+      session: { instructions: instructionsEl.value },
+    });
+  }
+
+  async function fetchSemanticVadSupport(url) {
+    const httpUrl = url
+      .replace(/^ws/, "http")
+      .replace(/\/v1\/realtime.*$/, "/v1/realtime/capabilities");
+    try {
+      const response = await fetch(httpUrl);
+      const capabilities = await response.json();
+      return (
+        Array.isArray(capabilities.turn_control) &&
+        capabilities.turn_control.includes("semantic_vad")
+      );
+    } catch (error) {
+      return false;
+    }
   }
 
   connectBtn.addEventListener("click", () => {
     const url = wsUrlEl.value.trim();
     activeModalities = selectedModalities();
     sessionReady = false;
+    audioSequence = 0;
     stopPlayback();
     if (connectionWantsAudio()) {
       playback.ensureContext();
@@ -198,7 +236,7 @@
   }
 
   clearBufferBtn.addEventListener("click", () =>
-    wsSend({ type: "input_audio_buffer.clear" }),
+    wsSend({ type: "input_audio_buffer.clear", event_id: nextEventId("clear") }),
   );
 
   async function startMic() {
@@ -293,7 +331,13 @@
       pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
     }
     const b64 = bytesToBase64(new Uint8Array(pcm16.buffer));
-    wsSend({ type: "input_audio_buffer.append", audio: b64 });
+    wsSend({
+      type: "input_audio_buffer.append",
+      event_id: nextEventId("audio"),
+      audio: b64,
+      sglang: { seq: audioSequence },
+    });
+    audioSequence += 1;
   }
 
   function bytesToBase64(bytes) {
@@ -385,35 +429,36 @@
   function handleServerEvent(evt) {
     switch (evt.type) {
       case "session.created": {
-        const supported =
-          evt.session &&
-          evt.session.capabilities &&
-          evt.session.capabilities.turn_detection;
-        semanticVadSupported =
-          Array.isArray(supported) && supported.includes("semantic_vad");
-        if (turnDetectionEl.value === "semantic_vad" && !semanticVadSupported) {
-          turnDetectionEl.value = "server_vad";
-        }
-        eagernessEl.disabled = true;
-        updatePresentation(false);
         setStatus("Negotiating session…");
-        sendSessionUpdate(activeModalities);
+        fetchSemanticVadSupport(wsUrlEl.value.trim()).then((supported) => {
+          semanticVadSupported = supported;
+          if (turnDetectionEl.value === "semantic_vad" && !semanticVadSupported) {
+            turnDetectionEl.value = "server_vad";
+          }
+          eagernessEl.disabled = true;
+          updatePresentation(false);
+          sendSessionUpdate(activeModalities);
+        });
         return;
       }
 
       case "session.updated":
         if (
           !evt.session ||
-          JSON.stringify(evt.session.modalities) !== JSON.stringify(activeModalities)
+          JSON.stringify(evt.session.output_modalities) !==
+            JSON.stringify(activeModalities)
         ) {
           setStatus("Output mode negotiation failed", "error");
           if (ws) ws.close();
           return;
         }
+        const grantedTurnDetection =
+          evt.session.audio &&
+          evt.session.audio.input &&
+          evt.session.audio.input.turn_detection;
         if (
           turnDetectionEl.value === "semantic_vad" &&
-          (!evt.session.turn_detection ||
-            evt.session.turn_detection.type !== "semantic_vad")
+          (!grantedTurnDetection || grantedTurnDetection.type !== "semantic_vad")
         ) {
           turnDetectionEl.value = "server_vad";
           updatePresentation(false);
@@ -437,6 +482,7 @@
               if (record.itemId) {
                 wsSend({
                   type: "conversation.item.truncate",
+                  event_id: nextEventId("truncate"),
                   item_id: record.itemId,
                   content_index: 0,
                   audio_end_ms: record.audioEndMs,
@@ -453,12 +499,8 @@
 
       case "input_audio_buffer.speech_stopped":
         turns.clearPendingInterruption();
-        setTurnMeta(evt.item_id, `stopped ${ms(evt.audio_end_ms)}`);
-        return;
-
-      case "input_audio_buffer.committed":
         ensureTurn(evt.item_id);
-        setTurnMeta(evt.item_id, "committed · awaiting reply");
+        setTurnMeta(evt.item_id, `stopped ${ms(evt.audio_end_ms)} · awaiting reply`);
         turns.commit(evt.item_id);
         return;
 
@@ -478,7 +520,7 @@
         return;
       }
 
-      case "response.text.delta": {
+      case "response.output_text.delta": {
         const responseId = responseIdOf(evt);
         if (turns.ownsResponse(responseId)) {
           appendToBody(turns.respondingItemId, "assistant-body", evt.delta || "");
@@ -486,7 +528,7 @@
         return;
       }
 
-      case "response.text.done": {
+      case "response.output_text.done": {
         const responseId = responseIdOf(evt);
         if (turns.ownsResponse(responseId)) {
           setTurnMeta(
@@ -499,7 +541,7 @@
         return;
       }
 
-      case "response.audio.delta": {
+      case "response.output_audio.delta": {
         const responseId = responseIdOf(evt);
         if (
           connectionWantsAudio() &&
@@ -511,7 +553,7 @@
         return;
       }
 
-      case "response.audio.done": {
+      case "response.output_audio.done": {
         const responseId = responseIdOf(evt);
         if (turns.ownsResponse(responseId)) {
           setTurnMeta(turns.respondingItemId, "reply streaming");
@@ -699,7 +741,7 @@
     updatePresentation();
   });
   eagernessEl.addEventListener("change", () => updatePresentation());
-  instructionsEl.addEventListener("change", () => sendSessionUpdate());
+  instructionsEl.addEventListener("change", () => sendInstructionsUpdate());
   eagernessEl.disabled = turnDetectionEl.value !== "semantic_vad";
   updatePresentation();
 })();

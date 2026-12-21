@@ -75,13 +75,18 @@ node --test playground/qwen-omni/realtime/playback.test.js
 | **Turn Detection** | Smart Turn v3 semantic endpointing or fixed-silence `server_vad`. |
 | **Semantic Eagerness** | Controls how readily semantic VAD ends a turn. Defaults to the medium preset. |
 | **Instructions** | System prompt sent in `session.update`. Affects the assistant reply only — transcription always runs verbatim. |
-| **Responses** | Each VAD-driven turn appears as a card. Assistant text is rendered from `response.text.delta`; text-only mode also renders `conversation.item.input_audio_transcription.delta`. |
+| **Responses** | Each VAD-driven turn appears as a card. Assistant text is rendered from `response.output_text.delta`; text-only mode also renders `conversation.item.input_audio_transcription.delta`. |
 
 ## Notes
 
+- The page speaks the realtime session protocol every `/v1/realtime`
+  deployment serves: it opens the session with `session.update` (`type`
+  `realtime`, `output_modalities`, PCM audio formats and turn detection under
+  `audio`), gives every client event an `event_id`, and numbers its audio
+  appends in `sglang.seq`.
 - Turn detection is always server-side; there's no manual commit. The page
-  waits for `session.created.capabilities` before requesting semantic VAD.
-  Older servers and servers without a usable Smart Turn model safely use
+  reads `turn_control` from `GET /v1/realtime/capabilities` before requesting
+  semantic VAD. Servers without a usable Smart Turn model offer only
   `server_vad`.
 - Semantic VAD scores each pause once after 160 ms. Medium eagerness commits
   after 250 ms for high-confidence completion or 640 ms for normal completion;
@@ -105,16 +110,16 @@ node --test playground/qwen-omni/realtime/playback.test.js
 - Text-only mode keeps its existing behavior and finishes the active response.
 - Custom realtime applications get the same behavior by requesting
   `["text", "audio"]`. On `input_audio_buffer.speech_started`, they must stop
-  buffered playback and reject later `response.audio.delta` events for the
+  buffered playback and reject later `response.output_audio.delta` events for the
   interrupted response until `response.done`. If speech starts before
   `response.created`, retain a pending-interruption flag and reject that response
   once its ID arrives.
 - If playback is interrupted after assistant audio has been scheduled, send
   `conversation.item.truncate` with the assistant `item_id` from
-  `response.audio.delta`, `content_index: 0`, and the played duration in
-  `audio_end_ms`. The server replies with `conversation.item.truncated` and
-  removes that assistant item from conversation history. It removes the whole
-  assistant transcript because audio and text are not aligned.
+  `response.output_audio.delta`, `content_index: 0`, and the played duration in
+  `audio_end_ms`. The server removes that assistant item from conversation
+  history. It removes the whole assistant transcript because audio and text are
+  not aligned.
 - Automatic interruption ends with `response.done.status="cancelled"` and
   reason `turn_detected`; explicit `response.cancel` uses `client_cancelled`.
 - To opt out for a specific audio session, set:
@@ -122,11 +127,15 @@ node --test playground/qwen-omni/realtime/playback.test.js
   ```json
   {
     "type": "session.update",
+    "event_id": "update-2",
     "session": {
-      "modalities": ["text", "audio"],
-      "turn_detection": {
-        "type": "server_vad",
-        "interrupt_response": false
+      "audio": {
+        "input": {
+          "turn_detection": {
+            "type": "server_vad",
+            "interrupt_response": false
+          }
+        }
       }
     }
   }
