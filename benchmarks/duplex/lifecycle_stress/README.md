@@ -82,7 +82,7 @@ Setup notes:
 | `legacy_churn` | 1280 | 1280 completed | 0 | 18 / 19 to 26 | - | pass |
 | `legacy_drop_frame` | 1280 | 1280 dropped | 1280 | timed out | - | `no_sessions_left` failed in 3 of 3 |
 
-A figure that differed between the three runs is given as its range. Cleanup and cancel times are p50 / p99 in ms. Results has how to read the columns and the commands.
+The two `legacy_*` rows ran the per-connection conversation path, which has since been retired; the tool no longer runs them, and they stay as the record of that run. A figure that differed between the three runs is given as its range. Cleanup and cancel times are p50 / p99 in ms. Results has how to read the columns and the commands.
 
 Try it against the mock:
 
@@ -148,7 +148,7 @@ A summary has five checks: `no_sessions_left`, `slots_recovered`, `final_session
 
 ## Commands
 
-- `mock` serves the real `/v1/realtime` route over an adapter that answers every unit with a short text reply, and adds a `/debug/lifecycle` route with the session count, resident memory, task and thread counts. `--protocol native` (default) is the shared-session path with a connection cap; `--protocol legacy` is the per-connection path with its turn detector replaced by one that never hears speech. `--unit-ms` sets the unit the mock publishes and `--no-cancel` makes it refuse `response.cancel`. `--reply-chunks N --chunk-delay-ms D` spreads each reply over N text deltas D ms apart, which keeps a reply in progress. `--model-slots`, `--close-delay-ms`, `--idle-timeout-s` and `--session-update-timeout-s` imitate a model that is full, slow to close, or quick to time out. `--takes-turns` serves a stand-in for a turn-based pipeline: a unit with any nonzero sample is speech, every silent unit of a reply carries one delta, and speech during a reply ends it as interrupted. The reply starts on the first silent unit after the speech, as a pipeline that waits for the end of the turn does. It exists to test the interrupt scenario's counting and the wait for a reply, and proves nothing about whether a model interrupts.
+- `mock` serves the real `/v1/realtime` route over an adapter that answers every unit with a short text reply, and adds a `/debug/lifecycle` route with the session count, resident memory, task and thread counts. `--protocol native`, the default and only value, is the shared-session path with a connection cap. `--unit-ms` sets the unit the mock publishes and `--no-cancel` makes it refuse `response.cancel`. `--reply-chunks N --chunk-delay-ms D` spreads each reply over N text deltas D ms apart, which keeps a reply in progress. `--model-slots`, `--close-delay-ms`, `--idle-timeout-s` and `--session-update-timeout-s` imitate a model that is full, slow to close, or quick to time out. `--takes-turns` serves a stand-in for a turn-based pipeline: a unit with any nonzero sample is speech, every silent unit of a reply carries one delta, and speech during a reply ends it as interrupted. The reply starts on the first silent unit after the speech, as a pipeline that waits for the end of the turn does. It exists to test the interrupt scenario's counting and the wait for a reply, and proves nothing about whether a model interrupts.
 - `run` drives one scenario against any realtime URL and writes `samples.json` (one record per session and per cycle) and `summary.json`. Both carry when the run started and how long it took, the server identity the operator passes with `--server-revision` and `--model`, the settings the mock was started with, the unit and the cancel support the server publishes, the client's commit, with `--device-memory` the model and total memory of each GPU, and the input: its length, and for `--audio-file` the file path, the SHA-256 of the file and how it was converted to mono 16 kHz. The conversion is `benchmarks.duplex.v15_audio.normalize_audio`, the one the Full-Duplex-Bench recorder applies. The final session and the long scenario also leave the recorder's traces under `traces/`.
 
 ## Results
@@ -213,13 +213,9 @@ start_mock --max-connections 64 --takes-turns --reply-chunks 20
 run --scenario interrupt --audio-file talks_over.wav --concurrency 64 --cycles 10 --max-connections 64 --output runs/interrupt
 run --scenario interrupt --audio-file talks_once.wav --concurrency 64 --cycles 10 --max-connections 64 --output runs/interrupt_control
 stop_mock
-
-start_mock --protocol legacy
-run --scenario drop --protocol legacy --leave-point update --leave-style close_frame --concurrency 64 --cycles 20 --cleanup-wait-s 2 --output runs/legacy_drop_frame
-stop_mock
 ```
 
-The other drop, idle, reconnect and legacy rows differ from these only in `--leave-point`, `--leave-style` and `--idle-point`. `talks_over.wav` is 0.4 s of a 440 Hz tone, 0.8 s of silence, the tone again and 2 s of silence; `talks_once.wav` has silence in place of the second tone. To the stand-in pipeline any nonzero sample is speech.
+The other drop, idle and reconnect rows differ from these only in `--leave-point`, `--leave-style` and `--idle-point`. `talks_over.wav` is 0.4 s of a 440 Hz tone, 0.8 s of silence, the tone again and 2 s of silence; `talks_once.wav` has silence in place of the second tone. To the stand-in pipeline any nonzero sample is speech.
 
 ## Environment
 
@@ -232,7 +228,7 @@ Where the matrix ran, on 2026-11-21 UTC at commit `c6e968c42`:
 ## Limitations
 
 - A real server has no debug route. Sessions left, cleanup latency and task counts are not measurable there; denials, close codes, the capacity probe, the final session and, on the same host, resident and device memory are, and the process, thread and open file counts of the server's process tree, the last two on Linux only. The thread and open file counts were tested against a stand-in `/proc` only.
-- Without the debug route a leak shows as a capacity probe that is denied, which needs a connection cap. The legacy path has none, so there a leak shows only as memory growth.
+- Without the debug route a leak shows as a capacity probe that is denied, which needs a connection cap.
 - The capacity probe opens `--max-connections` sessions of its own and one more after every cycle, and each admitted one takes a slot of the model while it is held. The one above the cap is denied on purpose, so the server's log has one refusal per probe that is no fault.
 - The probe sees the layer `--max-connections` belongs to. A Qwen3-Omni server from before #3623 counts `max_sessions` at `session.update` and keeps a separate connection cap of 128 at the connect, so a session that gives its slot back and stays in the connection table is not seen there until such sessions have filled the room between the two caps. #3623 makes the two caps one, and with it the probe covers both. The streaming cascade keeps 128 either way.
 - A session the probe after the final session leaves behind is seen by nothing, because nothing follows it.
@@ -248,7 +244,7 @@ Where the matrix ran, on 2026-11-21 UTC at commit `c6e968c42`:
 - A failed reading after the first, of `nvidia-smi`, `ps` or the debug route, is left empty and the run goes on. The first reading has to succeed.
 - The mock ends a cancelled reply at its next delta and answers silence. A model does neither by itself: it needs speech in the input to reply, and without a reply the cancel scenario has nothing to cancel and its sessions time out as errored.
 - The client sends 16 kHz audio, so it cannot drive a deployment that takes another input rate, such as PersonaPlex at 24 kHz.
-- The idle scenario reads its limit from `/v1/realtime/capabilities`, which only the shared-session path serves, so the tool refuses it on the legacy protocol. With the default limits of 60 s and 300 s a cycle takes that long. The server puts off the idle limit while a reply is in progress, so against a server that is still answering, the close comes later by that much; the idle rows use a mock that answers at once.
+- The idle scenario reads its limit from `/v1/realtime/capabilities`. With the default limits of 60 s and 300 s a cycle takes that long. The server puts off the idle limit while a reply is in progress, so against a server that is still answering, the close comes later by that much; the idle rows use a mock that answers at once.
 - One client process runs up to 80 sessions at once in the matrix; above about 128 the duplex client needs its own host, see #3288.
 - A run records the operating system of the client's host and, with `--device-memory`, the GPU models. CPU model, host memory and driver versions are not collected; they belong in the description of a run, as in Environment above.
 - The server revision is what the operator passes. The client's commit is the checkout's HEAD, so uncommitted edits to the tool do not show in a run's record.
