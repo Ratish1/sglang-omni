@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Realtime WebSocket integration tests for Qwen3-Omni (audio in → response + transcription).
+"""Realtime WebSocket integration tests for Qwen3-Omni (audio in, response and transcription).
 
-Launches a Qwen3-Omni thinker-only server with --enable-realtime and drives
-/v1/realtime via the websockets client. VAD is always on (default config);
-manual commit / response.create / conversation.item.create are gone. Each VAD
-auto-commit triggers two engine passes:
+Launches a Qwen3-Omni thinker-only server with --enable-realtime, which serves
+the turn-based session of a pipeline without a session graph, and drives
+/v1/realtime with the websockets client. The server's VAD ends each turn, which
+triggers two engine passes:
 
-  Pass 1 — response (assistant reply, user sees this first):
-    response.created → response.text.delta × N → response.text.done → response.done
-  Pass 2 — transcription (user-side, fills conversation history):
-    conversation.item.input_audio_transcription.delta × N → .completed
+  Pass 1, the response the user sees first:
+    response.created, response.output_text.delta x N, response.output_text.done, response.done
+  Pass 2, the transcription that fills the history:
+    conversation.item.input_audio_transcription.delta x N, then .completed
 
 Tests cover:
   - the full VAD → response → transcription sequence on a real wav;
@@ -106,15 +106,40 @@ async def recv_until(ws, terminal_type: str, *, limit: int = 300) -> list[dict]:
     )
 
 
+async def open_session(ws) -> None:
+    assert (await recv_event(ws))["type"] == "session.created"
+    await ws.send(
+        json.dumps(
+            {
+                "type": "session.update",
+                "event_id": "update",
+                "session": {
+                    "type": "realtime",
+                    "output_modalities": ["text"],
+                    "audio": {
+                        "input": {
+                            "format": {"type": "audio/pcm", "rate": 16000},
+                            "turn_detection": {"type": "server_vad"},
+                        }
+                    },
+                },
+            }
+        )
+    )
+    await recv_until(ws, "session.updated")
+
+
 async def stream_audio(ws, pcm: bytes, chunk_ms: int = 200) -> None:
     """Stream PCM16 to the server in fixed-duration chunks."""
     chunk_bytes = 16000 * chunk_ms // 1000 * 2
-    for i in range(0, len(pcm), chunk_bytes):
+    for seq, i in enumerate(range(0, len(pcm), chunk_bytes)):
         await ws.send(
             json.dumps(
                 {
                     "type": "input_audio_buffer.append",
+                    "event_id": f"audio-{seq}",
                     "audio": base64.b64encode(pcm[i : i + chunk_bytes]).decode(),
+                    "sglang": {"seq": seq},
                 }
             )
         )
@@ -130,13 +155,13 @@ async def stream_audio(ws, pcm: bytes, chunk_ms: int = 200) -> None:
 async def test_vad_audio_emits_response_then_transcription(
     server_process: subprocess.Popen,
 ) -> None:
-    """VAD auto-commit drives full lifecycle: VAD → response.* → transcription.*."""
+    """A VAD-ended turn drives the whole lifecycle: VAD, then response.*, then transcription.*."""
     port: int = server_process.port  # type: ignore[attr-defined]
     pcm = wav_with_silence_trailer()
 
     with disable_proxy():
         async with websockets.connect(ws_url(port)) as ws:
-            await recv_event(ws)  # session.created
+            await open_session(ws)
             await stream_audio(ws, pcm)
             # transcription.completed is the last event in the per-turn sequence.
             events = await recv_until(
@@ -147,11 +172,10 @@ async def test_vad_audio_emits_response_then_transcription(
     # VAD lifecycle
     assert "input_audio_buffer.speech_started" in types, types
     assert "input_audio_buffer.speech_stopped" in types, types
-    assert "input_audio_buffer.committed" in types, types
     # Response pass (assistant reply)
     assert "response.created" in types, types
-    assert "response.text.delta" in types, types
-    assert "response.text.done" in types, types
+    assert "response.output_text.delta" in types, types
+    assert "response.output_text.done" in types, types
     assert "response.done" in types, types
     # Transcription pass (user-side)
     assert "conversation.item.input_audio_transcription.delta" in types, types
@@ -187,18 +211,17 @@ async def test_vad_audio_emits_response_then_transcription(
 async def test_disconnect_during_response_keeps_server_healthy(
     server_process: subprocess.Popen,
 ) -> None:
-    """Mid-flight disconnect must not leak tasks — /health stays up and a fresh WS works."""
+    """Mid-flight disconnect must not leak tasks: /health stays up and a fresh WS works."""
     port: int = server_process.port  # type: ignore[attr-defined]
     pcm = wav_with_silence_trailer()
 
     with disable_proxy():
         async with websockets.connect(ws_url(port)) as ws:
-            await recv_event(ws)  # session.created
+            await open_session(ws)
             await stream_audio(ws, pcm)
-            # Take a few events to confirm the response task is alive on the
-            # server, then close abruptly without draining the rest.
-            for _ in range(5):
-                await recv_event(ws)
+            # Wait until the response is under way, then close abruptly
+            # without draining the rest.
+            await recv_until(ws, "response.created")
         # Context manager exit closes the WebSocket.
 
         resp = requests.get(f"http://localhost:{port}/health", timeout=10)

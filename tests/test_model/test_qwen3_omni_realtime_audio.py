@@ -87,14 +87,16 @@ async def recv_until(ws, terminal_type: str, *, limit: int = 500) -> list[dict]:
 
 async def stream_audio(ws, pcm: bytes, *, chunk_ms: int = 200) -> None:
     chunk_bytes = 16000 * chunk_ms // 1000 * 2
-    for start in range(0, len(pcm), chunk_bytes):
+    for seq, start in enumerate(range(0, len(pcm), chunk_bytes)):
         await ws.send(
             json.dumps(
                 {
                     "type": "input_audio_buffer.append",
+                    "event_id": f"audio-{seq}",
                     "audio": base64.b64encode(
                         pcm[start : start + chunk_bytes]
                     ).decode(),
+                    "sglang": {"seq": seq},
                 }
             )
         )
@@ -105,7 +107,7 @@ async def stream_audio(ws, pcm: bytes, *, chunk_ms: int = 200) -> None:
 async def test_vad_turn_streams_raw_pcm_audio(
     speech_server: subprocess.Popen,
 ) -> None:
-    """A VAD-committed turn emits non-empty audio and completes."""
+    """A completed spoken reply streams non-empty audio and closes it before response.done."""
     port: int = speech_server.port  # type: ignore[attr-defined]
     with disable_proxy():
         async with websockets.connect(f"ws://localhost:{port}/v1/realtime") as ws:
@@ -114,35 +116,52 @@ async def test_vad_turn_streams_raw_pcm_audio(
                 json.dumps(
                     {
                         "type": "session.update",
+                        "event_id": "update",
                         "session": {
-                            "modalities": ["text", "audio"],
-                            "input_audio_format": "pcm16",
-                            "output_audio_format": "pcm16",
+                            "type": "realtime",
+                            "output_modalities": ["text", "audio"],
+                            "audio": {
+                                "input": {
+                                    "format": {"type": "audio/pcm", "rate": 16000},
+                                    "turn_detection": {"type": "server_vad"},
+                                },
+                                "output": {
+                                    "format": {"type": "audio/pcm", "rate": 24000}
+                                },
+                            },
                         },
                     }
                 )
             )
-            updated = await recv_event(ws)
-            assert updated["type"] == "session.updated", updated
+            updated = await recv_until(ws, "session.updated")
+            assert updated[-1]["type"] == "session.updated", updated
 
             await stream_audio(ws, load_pcm16_with_silence(AUDIO_FIXTURE))
-            events = await recv_until(
-                ws, "conversation.item.input_audio_transcription.completed"
-            )
+            events: list[dict] = []
+            while True:
+                batch = await recv_until(ws, "response.done")
+                events.extend(batch)
+                if batch[-1]["response"]["status"] == "completed":
+                    break
+                else:
+                    pass
 
     types = [event["type"] for event in events]
-    response_done_index = types.index("response.done")
-    assert types.index("response.audio.done") < response_done_index
+    reply_start = len(types) - 1 - types[::-1].index("response.created")
+    reply_types = types[reply_start:]
+    assert reply_types.index("response.output_audio.done") < len(reply_types) - 1
 
     encoded_deltas = [
-        event["delta"] for event in events if event["type"] == "response.audio.delta"
+        event["delta"]
+        for event in events[reply_start:]
+        if event["type"] == "response.output_audio.delta"
     ]
     pcm = b"".join(base64.b64decode(delta, validate=True) for delta in encoded_deltas)
     assert pcm
 
-    response = events[response_done_index]["response"]
+    response = events[-1]["response"]
     assert response["status"] == "completed"
     assert {content["type"] for content in response["output"][0]["content"]} == {
-        "text",
-        "audio",
+        "output_text",
+        "output_audio",
     }
