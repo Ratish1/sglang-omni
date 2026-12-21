@@ -277,7 +277,7 @@ async def run_session(
         raise ValueError("Input must be nonempty PCM16")
     else:
         pass
-    protocol = profile_protocol(profile, turn_detection)
+    profile_protocol(profile, turn_detection)
     requested_type = turn_detection.type if turn_detection is not None else None
     configure: dict[str, JsonValue]
     if turn_detection is None:
@@ -506,7 +506,7 @@ async def run_session(
                         # detector ran.
                         echoed = (
                             turn_detection_type(
-                                latest["session.updated"].get("session"), protocol
+                                latest["session.updated"].get("session")
                             )
                             if turn_detection is not None
                             else None

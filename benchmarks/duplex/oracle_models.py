@@ -6,8 +6,6 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from benchmarks.duplex.profiles import Protocol
-
 Identifier = Annotated[str, Field(min_length=1)]
 Nonnegative = Annotated[float, Field(ge=0)]
 
@@ -90,17 +88,12 @@ def is_admission_rejection(event: dict[str, JsonValue]) -> bool:
     )
 
 
-def turn_detection_type(session: JsonValue, protocol: Protocol) -> JsonValue:
-    """turn_detection.type of a session object: top-level on the legacy protocol,
-    under audio.input on the turn-based one; None when absent."""
+def turn_detection_type(session: JsonValue) -> JsonValue:
+    """turn_detection.type under a session object's audio.input; None when absent."""
     fields = session if isinstance(session, dict) else {}
-    if protocol == "turn_based":
-        audio = fields.get("audio")
-        audio_input = audio.get("input") if isinstance(audio, dict) else None
-        fields = audio_input if isinstance(audio_input, dict) else {}
-    else:
-        pass
-    turn = fields.get("turn_detection")
+    audio = fields.get("audio")
+    audio_input = audio.get("input") if isinstance(audio, dict) else None
+    turn = audio_input.get("turn_detection") if isinstance(audio_input, dict) else None
     return turn.get("type") if isinstance(turn, dict) else None
 
 
