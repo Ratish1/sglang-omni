@@ -549,7 +549,6 @@ def test_pcm16_lossless_round_trip_and_capabilities_fallback(
         ("native", 24000, 24000),
         ("native", 16000, 22050),
         ("turn_based", 16000, 24000),
-        ("legacy", 16000, 24000),
     ],
 )
 def test_realtime_websocket_session_contracts_and_drain_tail(
@@ -559,7 +558,7 @@ def test_realtime_websocket_session_contracts_and_drain_tail(
     input_rate_hz: int,
     output_rate_hz: int,
 ) -> None:
-    """Verify /v1/realtime streaming, turn_based truncation, legacy probe, and drain-tail capture."""
+    """Verify /v1/realtime streaming, turn_based truncation and drain-tail capture."""
     for proxy_var in (
         "HTTP_PROXY",
         "HTTPS_PROXY",
@@ -586,11 +585,7 @@ def test_realtime_websocket_session_contracts_and_drain_tail(
             accumulated_input_seconds = 0.0
             replied_to_target = False
             emitted_n4_cancellation = False
-            delta_type = (
-                "response.audio.delta"
-                if protocol_mode == "legacy"
-                else "response.output_audio.delta"
-            )
+            delta_type = "response.output_audio.delta"
             async for raw_message in connection:
                 client_event = json.loads(raw_message)
                 event_type = client_event["type"]
@@ -599,14 +594,6 @@ def test_realtime_websocket_session_contracts_and_drain_tail(
                     echoed_session: dict[str, JsonValue]
                     if not session_cfg:
                         echoed_session = {}
-                    elif protocol_mode == "legacy":
-                        echoed_session = {
-                            "modalities": ["text", "audio"],
-                            "turn_detection": session_cfg.get(
-                                "turn_detection",
-                                {"type": "server_vad", "silence_duration_ms": 500},
-                            ),
-                        }
                     else:
                         requested_audio = session_cfg.get("audio")
                         requested_input = (
@@ -656,27 +643,19 @@ def test_realtime_websocket_session_contracts_and_drain_tail(
                             }
                         )
                     )
-                    if not session_cfg and protocol_mode == "legacy":
-                        return
-                    else:
-                        pass
                 elif event_type == "input_audio_buffer.append":
                     pcm_samples = decode_pcm16_base64_to_float32(client_event["audio"])
                     accumulated_input_seconds += len(pcm_samples) / input_rate_hz
-                    if protocol_mode != "legacy":
-                        await connection.send(
-                            json.dumps(
-                                {
-                                    "type": "sglang.input_audio.accepted",
-                                    "event_id": f"evt_acc_{client_event['sglang']['seq']}",
-                                    "seq": client_event["sglang"]["seq"],
-                                    "accepted_end_ms": accumulated_input_seconds
-                                    * 1000.0,
-                                }
-                            )
+                    await connection.send(
+                        json.dumps(
+                            {
+                                "type": "sglang.input_audio.accepted",
+                                "event_id": f"evt_acc_{client_event['sglang']['seq']}",
+                                "seq": client_event["sglang"]["seq"],
+                                "accepted_end_ms": accumulated_input_seconds * 1000.0,
+                            }
                         )
-                    else:
-                        pass
+                    )
                     if not replied_to_target and accumulated_input_seconds >= 2.10:
                         replied_to_target = True
                         tone_count = int(round(0.48 * output_rate_hz))
@@ -807,14 +786,9 @@ def test_realtime_websocket_session_contracts_and_drain_tail(
         assert type(cancelled_samples) is int and cancelled_samples > 0
     else:
         pass
-    if protocol_mode != "legacy":
-        drain_tail = report["drain_tail_samples"]
-        assert type(drain_tail) is int and drain_tail == int(
-            round(0.10 * output_rate_hz)
-        )
-        assert report["assistant_audio_sha256"] == compute_file_sha256(wav_path)
-    else:
-        pass
+    drain_tail = report["drain_tail_samples"]
+    assert type(drain_tail) is int and drain_tail == int(round(0.10 * output_rate_hz))
+    assert report["assistant_audio_sha256"] == compute_file_sha256(wav_path)
 
 
 def test_semantic_checkpointing_resume_guards_and_cli_completeness(
@@ -2270,8 +2244,8 @@ def test_terminal_receipts_idle_cancel_and_cache_integrity_guards(
             judge_config_path=judge_cfg_file,
         )
 
-    # note (machengqian): Missing terminal receipts (session.closed or legacy session.updated) must fail rather than succeed.
-    for protocol_mode in ("native", "turn_based", "legacy"):
+    # note (machengqian): A missing terminal receipt (session.closed) must fail rather than succeed.
+    for protocol_mode in ("native", "turn_based"):
 
         async def exercise_missing_terminal_receipt(
             selected_mode: RealtimeProtocolMode,
@@ -2294,40 +2268,30 @@ def test_terminal_receipts_idle_cancel_and_cache_integrity_guards(
                     if message_type == "session.update":
                         if not seen_configure:
                             seen_configure = True
-                            session_body: dict[str, JsonValue] = (
-                                {
-                                    "modalities": ["text", "audio"],
-                                    "turn_detection": {
-                                        "type": "server_vad",
-                                        "silence_duration_ms": 500,
+                            session_body: dict[str, JsonValue] = {
+                                "audio": {
+                                    "input": {
+                                        "format": {
+                                            "type": "audio/pcm",
+                                            "rate": 16000,
+                                        },
+                                        "turn_detection": (
+                                            None
+                                            if selected_mode == "native"
+                                            else {
+                                                "type": "server_vad",
+                                                "silence_duration_ms": 500,
+                                            }
+                                        ),
+                                    },
+                                    "output": {
+                                        "format": {
+                                            "type": "audio/pcm",
+                                            "rate": 24000,
+                                        }
                                     },
                                 }
-                                if selected_mode == "legacy"
-                                else {
-                                    "audio": {
-                                        "input": {
-                                            "format": {
-                                                "type": "audio/pcm",
-                                                "rate": 16000,
-                                            },
-                                            "turn_detection": (
-                                                None
-                                                if selected_mode == "native"
-                                                else {
-                                                    "type": "server_vad",
-                                                    "silence_duration_ms": 500,
-                                                }
-                                            ),
-                                        },
-                                        "output": {
-                                            "format": {
-                                                "type": "audio/pcm",
-                                                "rate": 24000,
-                                            }
-                                        },
-                                    }
-                                }
-                            )
+                            }
                             await connection.send(
                                 json.dumps(
                                     {
@@ -2344,21 +2308,18 @@ def test_terminal_receipts_idle_cancel_and_cache_integrity_guards(
                         accepted_samples += len(
                             decode_pcm16_base64_to_float32(message["audio"])
                         )
-                        if selected_mode != "legacy":
-                            await connection.send(
-                                json.dumps(
-                                    {
-                                        "type": "sglang.input_audio.accepted",
-                                        "event_id": f"evt_acc_{message['sglang']['seq']}",
-                                        "seq": message["sglang"]["seq"],
-                                        "accepted_end_ms": accepted_samples
-                                        * 1000.0
-                                        / 16000,
-                                    }
-                                )
+                        await connection.send(
+                            json.dumps(
+                                {
+                                    "type": "sglang.input_audio.accepted",
+                                    "event_id": f"evt_acc_{message['sglang']['seq']}",
+                                    "seq": message["sglang"]["seq"],
+                                    "accepted_end_ms": accepted_samples
+                                    * 1000.0
+                                    / 16000,
+                                }
                             )
-                        else:
-                            pass
+                        )
                     elif message_type == "sglang.input_audio.end":
                         expected_ms = accepted_samples * 1000.0 / 16000
                         await connection.send(
@@ -2925,14 +2886,6 @@ def test_terminal_receipts_idle_cancel_and_cache_integrity_guards(
             output_sample_rate_hz=24000,
             turn_detection={"type": "/private/AUDIT_SENTINEL/v1"},
         )
-        legacy_spec = RealtimeEndpointSpec(
-            websocket_url="ws://127.0.0.1:9999/v1/realtime",
-            capabilities_url="http://127.0.0.1:9999/v1/realtime/capabilities",
-            protocol="legacy",
-            input_sample_rate_hz=16000,
-            output_sample_rate_hz=24000,
-            turn_detection={"type": "server_vad"},
-        )
         for bad_updated_payload, candidate_spec in (
             (
                 {
@@ -2946,15 +2899,6 @@ def test_terminal_receipts_idle_cancel_and_cache_integrity_guards(
                     },
                 },
                 turn_spec,
-            ),
-            (
-                {
-                    "type": "session.updated",
-                    "session": {
-                        "turn_detection": {"type": "/private/AUDIT_SENTINEL/v1"}
-                    },
-                },
-                legacy_spec,
             ),
             (
                 {
@@ -2989,23 +2933,6 @@ def test_terminal_receipts_idle_cancel_and_cache_integrity_guards(
                     },
                 },
                 native_spec,
-            ),
-            (
-                {
-                    "type": "session.updated",
-                    "session": {
-                        "turn_detection": {"type": "server_vad"},
-                        "audio": {
-                            "output": {
-                                "format": {
-                                    "type": "audio/pcm",
-                                    "rate": "/private/AUDIT_SENTINEL/v1",
-                                }
-                            }
-                        },
-                    },
-                },
-                legacy_spec,
             ),
         ):
             with pytest.raises(RuntimeError) as bad_upd_exc:
@@ -4409,7 +4336,7 @@ def test_review_contracts_timeout_isolation_probe_receipts_and_exit_codes(
 def test_playback_truncation_accounting_zero_audio_and_eos_guards(
     tmp_path: Path,
 ) -> None:
-    """Verify per-item sample accounting, session.created grant propagation, legacy cuts, and EOS/close suppression."""
+    """Verify per-item sample accounting, session.created grant propagation, and EOS/close suppression."""
     dataset_root = build_synthetic_dataset(tmp_path / "dataset")
     scenarios = load_duplex_mpe_scenarios(dataset_root, addressing="all")
 
@@ -4856,193 +4783,6 @@ def test_playback_truncation_accounting_zero_audio_and_eos_guards(
             completed_window = captured_samples[int(2.40 * 24000) : int(3.80 * 24000)]
             assert int(np.count_nonzero(np.abs(completed_window) > 0.1)) == 14400
 
-        # End-to-end legacy WebSocket peer: speech_started cuts queued audio, sends conversation.item.truncate with content_index=0, suppresses late deltas, and acknowledges with conversation.item.truncated.
-        observed_legacy_truncates: list[dict[str, JsonValue]] = []
-
-        async def legacy_peer(connection: ServerConnection) -> None:
-            accepted_input_samples = 0
-            sent_reply_audio = False
-            sent_barge_in = False
-            sent_deferred_cancel = False
-            seen_first_update = False
-            await connection.send(
-                json.dumps(
-                    {
-                        "type": "session.created",
-                        "event_id": "evt_created",
-                        "session": {"id": "sess_legacy_trunc"},
-                    }
-                )
-            )
-            async for raw_frame in connection:
-                message = json.loads(raw_frame)
-                message_type = message["type"]
-                if message_type == "session.update":
-                    if not seen_first_update:
-                        seen_first_update = True
-                        await connection.send(
-                            json.dumps(
-                                {
-                                    "type": "session.updated",
-                                    "event_id": "evt_upd_1",
-                                    "session": {
-                                        "modalities": ["text", "audio"],
-                                        "turn_detection": {
-                                            "type": "server_vad",
-                                            "silence_duration_ms": 500,
-                                        },
-                                    },
-                                }
-                            )
-                        )
-                    else:
-                        await connection.send(
-                            json.dumps(
-                                {
-                                    "type": "session.updated",
-                                    "event_id": "evt_upd_2",
-                                    "session": {},
-                                }
-                            )
-                        )
-                        return
-                elif message_type == "input_audio_buffer.append":
-                    accepted_input_samples += len(
-                        decode_pcm16_base64_to_float32(message["audio"])
-                    )
-                    accepted_end_milliseconds = (
-                        accepted_input_samples * 1000.0 / 16000.0
-                    )
-                    if not sent_reply_audio and accepted_end_milliseconds >= 2000.0:
-                        sent_reply_audio = True
-                        await connection.send(
-                            json.dumps(
-                                {
-                                    "type": "response.created",
-                                    "event_id": "evt_lrc",
-                                    "response": {"id": "resp_leg"},
-                                }
-                            )
-                        )
-                        await connection.send(
-                            json.dumps(
-                                {
-                                    "type": "response.audio.delta",
-                                    "event_id": "evt_lad_1",
-                                    "response_id": "resp_leg",
-                                    "item_id": "item_leg",
-                                    "content_index": 1,
-                                    "delta": encode_float32_to_pcm16_base64(
-                                        np.full(19200, 0.25, dtype=np.float32)
-                                    ),
-                                }
-                            )
-                        )
-                    elif (
-                        sent_reply_audio
-                        and not sent_barge_in
-                        and accepted_end_milliseconds >= 2240.0
-                    ):
-                        sent_barge_in = True
-                        await connection.send(
-                            json.dumps(
-                                {
-                                    "type": "input_audio_buffer.speech_started",
-                                    "event_id": "evt_lss",
-                                    "item_id": "user_item_1",
-                                    "audio_start_ms": 2240,
-                                }
-                            )
-                        )
-                        await connection.send(
-                            json.dumps(
-                                {
-                                    "type": "response.audio.delta",
-                                    "event_id": "evt_lad_late",
-                                    "response_id": "resp_leg",
-                                    "item_id": "item_leg",
-                                    "content_index": 1,
-                                    "delta": encode_float32_to_pcm16_base64(
-                                        np.full(4800, 0.75, dtype=np.float32)
-                                    ),
-                                }
-                            )
-                        )
-                    elif (
-                        sent_barge_in
-                        and not sent_deferred_cancel
-                        and accepted_end_milliseconds >= 2720.0
-                    ):
-                        sent_deferred_cancel = True
-                        await connection.send(
-                            json.dumps(
-                                {
-                                    "type": "response.done",
-                                    "event_id": "evt_lrd",
-                                    "response": {
-                                        "id": "resp_leg",
-                                        "status": "cancelled",
-                                        "output": [{"id": "item_leg"}],
-                                    },
-                                }
-                            )
-                        )
-                    else:
-                        pass
-                elif message_type == "conversation.item.truncate":
-                    observed_legacy_truncates.append(message)
-                    await connection.send(
-                        json.dumps(
-                            {
-                                "type": "conversation.item.truncated",
-                                "event_id": "evt_ltrunc_ack",
-                                "item_id": message["item_id"],
-                                "content_index": message["content_index"],
-                                "audio_end_ms": message["audio_end_ms"],
-                            }
-                        )
-                    )
-                else:
-                    pass
-
-        async with websockets.serve(legacy_peer, "127.0.0.1", 0) as legacy_server:
-            legacy_port = legacy_server.sockets[0].getsockname()[1]
-            legacy_endpoint_spec = RealtimeEndpointSpec(
-                websocket_url=f"ws://127.0.0.1:{legacy_port}/v1/realtime",
-                capabilities_url=f"http://127.0.0.1:{legacy_port}/v1/realtime/capabilities",
-                protocol="legacy",
-                input_sample_rate_hz=16000,
-                output_sample_rate_hz=24000,
-                turn_detection={"type": "server_vad", "silence_duration_ms": 500},
-            )
-            legacy_wav_path = tmp_path / "leg_trunc.wav"
-            legacy_report = await run_realtime_scenario(
-                scenarios[0],
-                dataset_root=dataset_root,
-                endpoint_spec=legacy_endpoint_spec,
-                output_audio_path=legacy_wav_path,
-                vad_model=EnvelopeVadModel(),
-                realtime_pacing=False,
-            )
-            assert legacy_report["truncations_sent"] == 1
-            assert len(observed_legacy_truncates) == 1
-            assert observed_legacy_truncates[0]["item_id"] == "item_leg"
-            assert observed_legacy_truncates[0]["content_index"] == 0
-            observed_boundary_milliseconds = observed_legacy_truncates[0][
-                "audio_end_ms"
-            ]
-            assert isinstance(observed_boundary_milliseconds, int)
-            assert observed_boundary_milliseconds in (160, 240)
-            legacy_samples, legacy_rate_hz = soundfile.read(
-                str(legacy_wav_path), dtype="float32"
-            )
-            assert legacy_rate_hz == 24000
-            assert float(np.max(np.abs(legacy_samples))) < 0.5
-            assert (
-                int(np.count_nonzero(np.abs(legacy_samples) > 0.1))
-                == observed_boundary_milliseconds * 24
-            )
-
         ungranted_truncates: list[dict[str, JsonValue]] = []
 
         async def ungranted_peer(connection: ServerConnection) -> None:
@@ -5429,7 +5169,7 @@ def test_partial_and_corrupted_asr_checkpoints_in_score_and_judge(
 
 
 def test_turn_detection_echo_validation_and_production_serializers() -> None:
-    """Verify validate_accepted_session against real SessionNegotiation/project_control, legacy SessionUpdate, and negative cases."""
+    """Verify validate_accepted_session against real SessionNegotiation/project_control and negative cases."""
     repo_root = Path(__file__).resolve().parents[3]
     serializer_script = """
 import importlib.util
@@ -5452,7 +5192,6 @@ for dotted_name, relative_file_path in (
     ("sglang_omni.serve.realtime.control", "sglang_omni/serve/realtime/control.py"),
     ("sglang_omni.serve.realtime.negotiation", "sglang_omni/serve/realtime/negotiation.py"),
     ("sglang_omni.serve.realtime.projection", "sglang_omni/serve/realtime/projection.py"),
-    ("sglang_omni.serve.realtime.events", "sglang_omni/serve/realtime/events.py"),
 ):
     parts = dotted_name.split(".")
     for depth in range(1, len(parts)):
@@ -5473,7 +5212,6 @@ control_module = sys.modules["sglang_omni.serve.realtime.control"]
 negotiation_module = sys.modules["sglang_omni.serve.realtime.negotiation"]
 projection_module = sys.modules["sglang_omni.serve.realtime.projection"]
 types_module = sys.modules["sglang_omni.serve.realtime.types"]
-events_module = sys.modules["sglang_omni.serve.realtime.events"]
 
 shared_endpoint_spec = RealtimeEndpointSpec(
     websocket_url="ws://127.0.0.1:9999/v1/realtime",
@@ -5515,32 +5253,6 @@ projected_shared_updated = json.loads(
     )
 )
 validate_accepted_session(projected_shared_updated, shared_endpoint_spec)
-
-legacy_endpoint_spec = RealtimeEndpointSpec(
-    websocket_url="ws://127.0.0.1:9999/v1/realtime",
-    capabilities_url="http://127.0.0.1:9999/v1/realtime/capabilities",
-    protocol="legacy",
-    input_sample_rate_hz=16000,
-    output_sample_rate_hz=24000,
-    turn_detection={"type": "server_vad", "silence_duration_ms": 500},
-)
-parsed_legacy_update = events_module.SessionUpdate.model_validate(
-    {
-        "type": "session.update",
-        "session": build_session_update_payload(legacy_endpoint_spec),
-    }
-)
-serialized_legacy_updated = json.loads(
-    json.dumps(
-        events_module.make_event(
-            "session.updated",
-            session=parsed_legacy_update.session.model_dump(
-                mode="json", exclude_none=True
-            ),
-        )
-    )
-)
-validate_accepted_session(serialized_legacy_updated, legacy_endpoint_spec)
 """
     serializer_process = subprocess.run(
         [sys.executable, "-c", serializer_script],
@@ -5550,15 +5262,6 @@ validate_accepted_session(serialized_legacy_updated, legacy_endpoint_spec)
         timeout=30,
     )
     assert serializer_process.returncode == 0, serializer_process.stderr
-
-    legacy_endpoint_spec = RealtimeEndpointSpec(
-        websocket_url="ws://127.0.0.1:9999/v1/realtime",
-        capabilities_url="http://127.0.0.1:9999/v1/realtime/capabilities",
-        protocol="legacy",
-        input_sample_rate_hz=16000,
-        output_sample_rate_hz=24000,
-        turn_detection={"type": "server_vad", "silence_duration_ms": 500},
-    )
 
     interrupt_endpoint_spec = RealtimeEndpointSpec(
         websocket_url="ws://127.0.0.1:9999/v1/realtime",
@@ -5647,24 +5350,6 @@ validate_accepted_session(serialized_legacy_updated, legacy_endpoint_spec)
                 },
                 interrupt_endpoint_spec,
             )
-
-    with pytest.raises(
-        RuntimeError,
-        match="session.updated echoed unexpected turn_detection.silence_duration_ms",
-    ):
-        validate_accepted_session(
-            {
-                "type": "session.updated",
-                "session": {
-                    "modalities": ["text", "audio"],
-                    "turn_detection": {
-                        "type": "server_vad",
-                        "silence_duration_ms": 1000,
-                    },
-                },
-            },
-            legacy_endpoint_spec,
-        )
 
 
 def test_concurrency_history_warmup_deadline_and_stale_ledger_normalization(

@@ -46,18 +46,6 @@ class TurnDetection(EventBase):
     interrupt_response: bool | None = None
 
 
-class SessionConfig(EventBase):
-    """session.update payload. All fields optional — only set fields are applied."""
-
-    modalities: list[str] | None = None
-    instructions: str | None = None
-    input_audio_format: Literal["pcm16", "g711_ulaw", "g711_alaw"] | None = None
-    output_audio_format: Literal["pcm16", "g711_ulaw", "g711_alaw"] | None = None
-    turn_detection: TurnDetection | None = None
-    temperature: float | None = None
-    max_response_output_tokens: int | str | None = None
-
-
 class TranscriptionSessionConfig(EventBase):
     """session.update payload for transcription sessions."""
 
@@ -172,11 +160,6 @@ class ClientEvent(EventBase):
     type: str
 
 
-class SessionUpdate(ClientEvent):
-    type: Literal["session.update"]
-    session: SessionConfig
-
-
 class TranscriptionSessionUpdate(ClientEvent):
     type: Literal["session.update"]
     session: TranscriptionSessionConfig
@@ -197,19 +180,6 @@ class InputAudioBufferClear(ClientEvent):
 
 class TranscriptionDone(ClientEvent):
     type: Literal["transcription.done"]
-
-
-def make_event(event_type: str, **fields: object) -> dict[str, object]:
-    """Construct a server event dict. event_id is filled in by the
-    session loop so handlers don't have to."""
-    payload: dict[str, object] = {"type": event_type}
-    for k, v in fields.items():
-        if v is None:
-            continue
-        else:
-            pass
-        payload[k] = v
-    return payload
 
 
 _TRANSCRIPTION_CLIENT_EVENT_TYPES: dict[str, type[ClientEvent]] = {

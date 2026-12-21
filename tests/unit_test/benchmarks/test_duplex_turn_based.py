@@ -41,7 +41,6 @@ from tests.unit_test.fixtures.duplex_fakes import (
 )
 
 TURN_BASED = "turn-based"
-LEGACY = "qwen3-omni-half-duplex"
 NATIVE = "minicpmo-native-pr2377"
 OUTPUT_RATE = 24000
 INPUT_RATE = 16000
@@ -1017,7 +1016,6 @@ def test_turn_based_rejects_events_outside_the_wire(
 
 def test_turn_based_and_other_profiles_reject_each_other() -> None:
     assert evaluate_trace(turn_based_trace(), profile=NATIVE)["status"] == "fail"
-    assert evaluate_trace(turn_based_trace(), profile=LEGACY)["status"] == "fail"
 
 
 def write_trace(path: Path, records: list[dict[str, JsonValue]]) -> None:
@@ -1319,14 +1317,7 @@ def test_export_refuses_a_trace_format_that_contradicts_the_profile(
     ):
         export_runs([turn_based_run], tmp_path / "native-export", "turn-based")
     assert not (tmp_path / "native-export").exists()
-    with pytest.raises(ValueError, match="did not record the legacy protocol"):
-        export_runs(
-            [turn_based_run],
-            tmp_path / "legacy-export",
-            "turn-based",
-            trace_format="realtime-legacy-pcm16-v1",
-        )
-    for profile in (NATIVE, LEGACY, "sglang"):
+    for profile in (NATIVE, "sglang"):
         other_run = make_turn_based_run(tmp_path / profile, pcm, profile=profile)
         with pytest.raises(ValueError, match="did not record the turn_based protocol"):
             export_runs(
@@ -1418,7 +1409,6 @@ def test_v15_recorder_records_a_turn_based_profile(tmp_path: Path) -> None:
     manifest = json.loads((run / "manifest.json").read_text())
     assert manifest["profile"] == TURN_BASED
     assert manifest["config"]["protocol"] == "turn_based"
-    assert manifest["config"]["legacy"] is None
     turn_based_config = manifest["config"]["turn_based"]
     assert turn_based_config["turn_detection"] == {
         "type": "server_vad",
@@ -1513,3 +1503,42 @@ def test_v10_export_needs_a_passing_turn_based_protocol_verdict(
     assert row["eligible"] is False
     assert row["reasons"] == ["recorder protocol verdict 'fail' is not pass"]
     assert not (tmp_path / "export/synthetic_user_interruption").exists()
+
+
+def test_a_native_profile_refuses_a_turn_detection(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="rejected by native ones"):
+        asyncio.run(
+            run_session(
+                "ws://127.0.0.1:1/v1/realtime",
+                FIXTURE_PCM,
+                trace_path=tmp_path / "native.jsonl",
+                profile=NATIVE,
+                turn_detection=SERVER_VAD,
+            )
+        )
+    assert not list(tmp_path.iterdir())
+
+
+def test_v15_recorder_rejects_inconsistent_protocol_arguments(tmp_path: Path) -> None:
+    dataset = tmp_path / "data"
+    write_dataset(dataset)
+    base = ["record", "--dataset-root", str(dataset), "--url", "ws://127.0.0.1:1"]
+    with pytest.raises(SystemExit) as error:
+        v15_main(
+            base
+            + ["--output", str(tmp_path / "bad-json")]
+            + RECORD_ARGS
+            + ["--turn-detection", '{"type": "manual"}']
+        )
+    assert error.value.code == 2
+    with pytest.raises(ValueError, match="turn-based profiles"):
+        v15_main(base + ["--output", str(tmp_path / "missing")] + RECORD_ARGS)
+    with pytest.raises(ValueError, match="rejected by native ones"):
+        v15_main(
+            base
+            + ["--output", str(tmp_path / "native")]
+            + RECORD_ARGS[:-2]
+            + ["--profile", NATIVE, "--turn-detection", '{"type": "server_vad"}']
+        )
+    assert not list(tmp_path.glob("bad-json")) and not list(tmp_path.glob("missing"))
+    assert not list(tmp_path.glob("native"))

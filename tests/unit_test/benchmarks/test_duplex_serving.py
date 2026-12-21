@@ -21,8 +21,8 @@ from benchmarks.eval import benchmark_duplex_serving
 
 # MiniCPM-o: 1000 ms units, 24 kHz output.
 PROFILE = "minicpmo-native-pr2377"
-# Qwen3-Omni behind server VAD: legacy protocol, 24 kHz output.
-TURN_BASED_PROFILE = "qwen3-omni-half-duplex"
+# A turn-based session behind server VAD, 24 kHz output.
+TURN_BASED_PROFILE = "turn-based"
 PLAYBACK_RESERVE_S = 0.3
 START_S = 100.0
 INPUT_S = 2.5
@@ -40,15 +40,11 @@ def record_session(
     reply_audio_s: list[float] | None = None,
     reply_pcm: list[bytes] | None = None,
     reply_created_s: float | None = None,
-    is_legacy: bool = False,
     rejected_updates: int = 0,
     http_denied: bool = False,
     is_admission_rejected: bool = False,
 ) -> Path:
-    """Write a paced 80 ms session whose unit k completes at unit_done_s[k].
-
-    A legacy reply carries no unit metadata and uses the legacy audio event name.
-    """
+    """Write a paced 80 ms session whose unit k completes at unit_done_s[k]."""
     variant_dir.mkdir(parents=True)
     if is_admission_rejected:
         assert not unit_done_s and reply_audio_s is None
@@ -156,20 +152,20 @@ def record_session(
             "receive",
             "response.created",
             response={"id": "response0", "status": "in_progress"},
-            **({} if is_legacy else {"sglang": media(reply_unit)}),
+            sglang=media(reply_unit),
         )
         for index, arrival_s in enumerate(reply_audio_s):
             add(
                 arrival_s,
                 "receive",
-                "response.audio.delta" if is_legacy else "response.output_audio.delta",
+                "response.output_audio.delta",
                 response_id="response0",
                 delta=(
                     OUTPUT_SECOND
                     if reply_pcm is None
                     else base64.b64encode(reply_pcm[index]).decode()
                 ),
-                **({} if is_legacy else {"sglang": media(reply_audio_unit)}),
+                sglang=media(reply_audio_unit),
             )
     else:
         pass
@@ -202,7 +198,6 @@ def record_run(
             unit_done_s,
             reply_audio_s=reply_audio_s,
             reply_pcm=reply_pcm,
-            is_legacy=profile == TURN_BASED_PROFILE,
             rejected_updates=rejected_updates,
             http_denied=index < admission_denials,
             is_admission_rejected=is_admission_rejected,
@@ -592,7 +587,6 @@ def test_turn_based_reply_starts_at_response_created(tmp_path: Path) -> None:
             [104.9],
             reply_created_s=102.6,
             reply_audio_s=[102.8, 103.0],
-            is_legacy=True,
         ),
         TURN_BASED_PROFILE,
         PLAYBACK_RESERVE_S,

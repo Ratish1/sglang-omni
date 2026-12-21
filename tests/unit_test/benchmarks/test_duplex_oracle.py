@@ -581,9 +581,7 @@ def test_overlapping_updates_cannot_bypass_the_shared_budget() -> None:
     assert any("pending" in violation for violation in result["violations"])
 
 
-@pytest.mark.parametrize(
-    "profile", ["nemotron-voicechat-pr2188", "qwen3-omni-half-duplex"]
-)
+@pytest.mark.parametrize("profile", ["nemotron-voicechat-pr2188", "turn-based"])
 def test_partial_http_rejection_trace_is_not_clean_exhaustion(
     profile: ProfileName,
 ) -> None:

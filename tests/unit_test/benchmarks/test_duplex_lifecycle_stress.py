@@ -950,7 +950,7 @@ def test_summary_fails_on_leftover_sessions_and_measures_growth_after_warmup() -
     ]
     samples = StressSamples(
         scenario="drop",
-        protocol="legacy",
+        protocol="native",
         url="ws://127.0.0.1:1/v1/realtime",
         started_at="2026-11-20T00:00:00+00:00",
         duration_s=1.0,
