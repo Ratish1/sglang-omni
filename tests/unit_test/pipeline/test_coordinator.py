@@ -1863,3 +1863,43 @@ def test_last_terminal_waveform_over_the_cap_fails_its_own_stream(
         assert coordinator.stream_queues == {}
 
     asyncio.run(run())
+
+
+def test_completion_loop_lets_ready_tasks_run_between_queued_messages() -> None:
+    async def run() -> None:
+        coordinator = Coordinator(
+            "inproc://complete",
+            "inproc://abort",
+            entry_stage="preprocess",
+            terminal_stages=["decode"],
+        )
+        control_plane = RecordingCoordinatorControlPlane()
+        coordinator.control_plane = control_plane
+        coordinator.register_stage("preprocess", "inproc://preprocess")
+        await coordinator.start()
+        handled: list[int | None] = []
+        first_handled = asyncio.Event()
+
+        def handle(msg: StreamMessage) -> None:
+            handled.append(msg.chunk_id)
+            first_handled.set()
+
+        async def peer() -> int:
+            await first_handled.wait()
+            return len(handled)
+
+        coordinator.session_stream_handlers["req-1"] = handle
+        for chunk_id in range(3):
+            control_plane.events.put_nowait(
+                StreamMessage("req-1", "decode", None, chunk_id=chunk_id)
+            )
+        peer_task = asyncio.create_task(peer())
+        await asyncio.sleep(0)
+        completion_loop = asyncio.create_task(coordinator.run_completion_loop())
+
+        assert await asyncio.wait_for(peer_task, timeout=1) == 1
+        completion_loop.cancel()
+        await asyncio.gather(completion_loop, return_exceptions=True)
+        assert handled == [0, 1, 2]
+
+    asyncio.run(run())
