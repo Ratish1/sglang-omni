@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import dataclasses
+import logging
 import uuid
 from dataclasses import dataclass, field
 
@@ -38,6 +39,7 @@ from sglang_omni.serve.realtime.types import (
     OutputEnded,
     OutputQueue,
     ProtocolError,
+    RuntimeLimits,
     Unit,
 )
 
@@ -55,6 +57,8 @@ MAX_CANCELLED_ASSISTANT_ITEM_IDS = 64
 TRANSCRIPTION_MAX_NEW_TOKENS = 600
 DEFAULT_TEMPERATURE = 0.8
 INPUT_SAMPLE_RATE_HZ = 16000
+
+logger = logging.getLogger(__name__)
 
 
 def new_id(prefix: str) -> str:
@@ -906,12 +910,28 @@ def completion_turn_capabilities(
     )
 
 
+def load_smart_turn_or_none() -> SemanticEOUModel | None:
+    """The Smart Turn model semantic VAD needs, or None, after a warning, when it cannot load; the sessions then offer server VAD only."""
+    # note (ratish): Imported here, as the old route did, so a server without realtime never imports its feature extractor.
+    from sglang_omni.audio.smart_turn import load_smart_turn
+
+    try:
+        return load_smart_turn()
+    except Exception:
+        logger.warning(
+            "Smart Turn model could not be loaded; semantic VAD is unavailable",
+            exc_info=True,
+        )
+        return None
+
+
 def build_completion_turn_deployment(
     client: Client,
     *,
     model_name: str,
     supports_audio_output: bool,
     smart_turn_model: SemanticEOUModel | None,
+    limits: RuntimeLimits,
 ) -> RealtimeDeployment:
     """The realtime deployment of a pipeline without a session graph: one completion request per user turn."""
     return RealtimeDeployment(
@@ -922,4 +942,5 @@ def build_completion_turn_deployment(
         adapter_factory=lambda: CompletionTurnAdapter(
             client, model_name=model_name, smart_turn_model=smart_turn_model
         ),
+        limits=limits,
     )

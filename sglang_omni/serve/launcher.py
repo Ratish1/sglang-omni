@@ -68,7 +68,14 @@ from sglang_omni.serve.protocol import (
     ChatCompletionRequest,
     CreateSpeechRequest,
 )
-from sglang_omni.serve.realtime.manager import RealtimeDeployment
+from sglang_omni.serve.realtime.completion_turns import (
+    build_completion_turn_deployment,
+    load_smart_turn_or_none,
+)
+from sglang_omni.serve.realtime.manager import (
+    RealtimeDeployment,
+    runtime_limits_for_pipeline,
+)
 from sglang_omni.serve.realtime.types import ProtocolError, RuntimeLimits
 from sglang_omni.serve.server_warmup import TranscriptionWarmupRequest
 from sglang_omni.serve.services import ServiceProcesses
@@ -867,23 +874,34 @@ async def run_server(
                 ] * num_replicas
             cl_kwargs = client_kwargs or {}
             client = Client(coordinator, **cl_kwargs)
-            if enable_realtime and deployment_factory is not None:
-                realtime_deployment: RealtimeDeployment | None = import_string(
-                    deployment_factory
-                )(client, pipeline_config)
-                if realtime_timeout_overrides_seconds:
-                    realtime_deployment = replace(
-                        realtime_deployment,
-                        limits=replace(
-                            realtime_deployment.limits,
-                            **realtime_timeout_overrides_seconds,
-                        ),
-                    )
-                else:
-                    pass
-            else:
-                realtime_deployment = None
             resolved_model_name = model_name or pipeline_config.name
+            realtime_deployment: RealtimeDeployment | None
+            if not enable_realtime:
+                realtime_deployment = None
+            elif deployment_factory is not None:
+                realtime_deployment = import_string(deployment_factory)(
+                    client, pipeline_config
+                )
+            else:
+                realtime_deployment = build_completion_turn_deployment(
+                    client,
+                    model_name=resolved_model_name,
+                    supports_audio_output=(
+                        type(pipeline_config).code2wav_stage() is not None
+                    ),
+                    smart_turn_model=load_smart_turn_or_none(),
+                    limits=runtime_limits_for_pipeline(pipeline_config),
+                )
+            if realtime_deployment is not None and realtime_timeout_overrides_seconds:
+                realtime_deployment = replace(
+                    realtime_deployment,
+                    limits=replace(
+                        realtime_deployment.limits,
+                        **realtime_timeout_overrides_seconds,
+                    ),
+                )
+            else:
+                pass
             app = create_app(
                 client,
                 model_name=resolved_model_name,
