@@ -22,7 +22,7 @@ from benchmarks.duplex.oracle_models import (
 from benchmarks.duplex.profiles import PROFILES, ProfileName
 from benchmarks.duplex.reference_capture import read_trace
 from benchmarks.duplex.run_artifacts import load_run
-from benchmarks.duplex.v15_audio import AUDIO_DELTA, LEGACY_AUDIO_DELTA
+from benchmarks.duplex.v15_audio import AUDIO_DELTA
 
 INPUT_BYTES_PER_MS = SAMPLE_RATE * 2 / 1000
 # note (jeffro): a not_exercised session kept the protocol; its model output just
@@ -118,7 +118,7 @@ def score_session(
                 reply_opening_unit[event.response.id] = unit_media_time(event)
             else:
                 pass
-        elif event.type in (AUDIO_DELTA, LEGACY_AUDIO_DELTA):
+        elif event.type == AUDIO_DELTA:
             assert event.response_id is not None and event.delta is not None
             if is_native:
                 reply_first_audio_unit.setdefault(
