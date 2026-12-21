@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Record native full-duplex, legacy or turn-based sessions over a real WebSocket."""
+"""Record native full-duplex or turn-based sessions over a real WebSocket."""
 
 from __future__ import annotations
 
@@ -53,14 +53,6 @@ TRANSPORT: dict[str, JsonValue] = {
     "input_end": "first append send start + unpadded input duration",
     "input_send_receipts": SEND_RECEIPTS_FILE,
 }
-# note (luojiaxuan): The legacy protocol has no end/drain receipts, so the session
-# ends by a liveness probe a fixed tail after the input end instead.
-LEGACY_TAIL_S = 1.0
-LEGACY_TRANSPORT: dict[str, JsonValue] = {
-    "input_receipts": "none: no accepted, ended or drained events",
-    "session_end": "input end + tail, then a no-op session.update liveness probe; "
-    "the socket closes after its session.updated without session.close",
-}
 # note (luojiaxuan): A turn-based server answers the utterance still open at the
 # input end before it drains, so only the session deadline bounds that wait.
 TURN_BASED_TRANSPORT: dict[str, JsonValue] = {
@@ -84,8 +76,8 @@ def profile_protocol(
     protocol = PROFILES[profile].protocol
     if (protocol != "native") != (turn_detection is not None):
         raise ValueError(
-            "turn_detection is required by legacy-protocol profiles and turn-based "
-            "profiles and rejected by native ones"
+            "turn_detection is required by turn-based profiles and rejected by "
+            "native ones"
         )
     else:
         return protocol
@@ -276,28 +268,20 @@ async def run_session(
     timeout_s: float = 90.0,
     profile: ProfileName = DEFAULT_PROFILE,
     turn_detection: TurnDetection | None = None,
-    tail_s: float = LEGACY_TAIL_S,
 ) -> None:
     """Save observations and failures; classification belongs to offline replay.
 
-    turn_detection configures a legacy-protocol or turn-based session; tail_s is the
-    delay after the input end before a legacy-protocol session's liveness probe.
+    turn_detection configures a turn-based session.
     """
     if not pcm or len(pcm) % 2:
         raise ValueError("Input must be nonempty PCM16")
     else:
         pass
     protocol = profile_protocol(profile, turn_detection)
-    legacy = protocol == "legacy"
     requested_type = turn_detection.type if turn_detection is not None else None
     configure: dict[str, JsonValue]
     if turn_detection is None:
         configure = {"output_modalities": ["audio"]}
-    elif legacy:
-        configure = {
-            "modalities": ["text", "audio"],
-            "turn_detection": turn_detection.model_dump(mode="json"),
-        }
     else:
         configure = {
             "output_modalities": ["audio"],
@@ -518,9 +502,8 @@ async def run_session(
                         else:
                             break
                     if admitted:
-                        # note (luojiaxuan): The legacy facade substitutes server_vad
-                        # when no Smart Turn model is loaded, so the echo is the only
-                        # evidence of which detector ran.
+                        # note (luojiaxuan): The echo is the only evidence of which
+                        # detector ran.
                         echoed = (
                             turn_detection_type(
                                 latest["session.updated"].get("session"), protocol
@@ -573,28 +556,14 @@ async def run_session(
                         await asyncio.sleep(
                             max(
                                 0.0,
-                                receipts[0]["start_s"]
-                                + input_s
-                                + (tail_s if legacy else 0.0)
-                                - time.perf_counter(),
+                                receipts[0]["start_s"] + input_s - time.perf_counter(),
                             )
                         )
                         if aborted.is_set():
                             pass
-                        elif legacy:
-                            # note (luojiaxuan): The facade acknowledges no other
-                            # client event after the input, so a no-op update is the
-                            # liveness proof at the end of the window.
-                            seen["session.updated"].clear()
-                            await send("session.update", session={})
-                            await settle("session.updated")
                         else:
                             await send("sglang.input_audio.end")
                             await settle("sglang.input_audio.drained")
-                    else:
-                        pass
-                    if legacy:
-                        return
                     else:
                         pass
                     closed = seen.setdefault("session.closed", asyncio.Event())
