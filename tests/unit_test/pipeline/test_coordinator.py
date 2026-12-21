@@ -1898,6 +1898,11 @@ def test_completion_loop_lets_ready_tasks_run_between_queued_messages() -> None:
         completion_loop = asyncio.create_task(coordinator.run_completion_loop())
 
         assert await asyncio.wait_for(peer_task, timeout=1) == 1
+        for _ in range(100):
+            if len(handled) == 3:
+                break
+            else:
+                await asyncio.sleep(0)
         completion_loop.cancel()
         await asyncio.gather(completion_loop, return_exceptions=True)
         assert handled == [0, 1, 2]
