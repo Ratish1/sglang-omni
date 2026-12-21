@@ -19,7 +19,6 @@ from openai import OpenAI
 from openai.types.chat import ChatCompletion
 from pydantic import JsonValue
 
-from benchmarks.duplex.profiles import PROFILES
 from benchmarks.duplex.reference_asr import (
     USE_CUDA_GRAPH_DECODER,
     ParakeetModel,
@@ -112,22 +111,14 @@ def export(
             raise ValueError(f"Variant directory escapes run: {directory}")
         else:
             pass
-        # note (luojiaxuan): load_runs already required a profile of the format's
-        # protocol; the turn-based protocols take their rate from that profile.
-        profile_rate = (
-            PROFILES[read_json(run / "manifest.json")["profile"]].output_sample_rate
-            if capture_format is not TraceFormat.PCM16
-            else None
-        )
         record, pcm, audio = analyze_variant(
             directory,
             capture_format,
             None if state["input"] is None else state["input"]["sha256"],
             receipts_required=send_receipts_required(run),
-            profile_rate=profile_rate,
         )
         reasons = record["window"]["reasons"]
-        # note (luojiaxuan): A legacy or turn-based session that failed its
+        # note (luojiaxuan): A turn-based session that failed its
         # protocol replay can be silent for protocol reasons, so silence is only
         # valid after a pass.
         if (

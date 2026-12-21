@@ -141,12 +141,8 @@ def analyze_variant(
     trace_format: TraceFormat,
     expected_input_sha: str | None,
     receipts_required: bool = False,
-    profile_rate: int | None = None,
 ) -> tuple[dict[str, JsonValue], bytes | None, NDArray[np.int16] | None]:
-    """Stream one trace; return (record, input_pcm or None, output int16 at 16 kHz or None).
-
-    profile_rate is the recorded profile's output rate for the legacy format.
-    """
+    """Stream one trace; return (record, input_pcm or None, output int16 at 16 kHz or None)."""
     reasons, post_window_events, anomalies = [], [], []
     pcm_path, trace_path = variant_dir / "input.pcm", variant_dir / "continuous.jsonl"
     if not pcm_path.is_file() or not trace_path.is_file():
@@ -195,7 +191,6 @@ def analyze_variant(
     admitted = False
     pending_update_id: str | None = None
     recovery_pending = False
-    interrupts_on_speech = None
     barge_in_cuts = 0
     created_responses, response_terminals = set(), {}
     closed_count, close_times_s = 0, []
@@ -223,9 +218,7 @@ def analyze_variant(
             pass
 
     with trace_path.open(encoding="utf-8") as handle:
-        for capture in parse_pcm16_trace(
-            handle, samples, packet, trace_format, profile_rate
-        ):
+        for capture in parse_pcm16_trace(handle, samples, packet, trace_format):
             line_number = capture.line_number
             if capture.row is None:
                 reasons.append(capture.read_error)
@@ -291,17 +284,6 @@ def analyze_variant(
                     pass
                 if first_append_s is not None:
                     accepted_receipts.setdefault(f"sent:{kind}", at(time_s))
-                else:
-                    pass
-                if (
-                    trace_format is TraceFormat.LEGACY_PCM16
-                    and kind == "session.update"
-                    and interrupts_on_speech is None
-                ):
-                    turn_detection = event["session"].get("turn_detection") or {}
-                    interrupts_on_speech = (
-                        turn_detection.get("interrupt_response") is not False
-                    )
                 else:
                     pass
                 continue
@@ -381,23 +363,8 @@ def analyze_variant(
                     cut_playout(time_s)
                 else:
                     pass
-            elif kind in (
-                "input_audio_buffer.committed",
-                "sglang.input_audio.drained",
-                "sglang.input_audio.ended",
-            ):
+            elif kind in ("sglang.input_audio.drained", "sglang.input_audio.ended"):
                 accepted_receipts.setdefault(kind, at(time_s))
-            elif trace_format is TraceFormat.LEGACY_PCM16 and (
-                kind == "output_audio_buffer.cleared"
-                or (
-                    kind == "input_audio_buffer.speech_started" and interrupts_on_speech
-                )
-            ):
-                if playout is None:
-                    continue
-                else:
-                    pass
-                cut_playout(time_s)
             elif kind == AUDIO_DELTA[trace_format]:
                 try:
                     if first_append_s is None:
@@ -702,8 +669,8 @@ def load_runs(runs: list[Path], trace_format: TraceFormat) -> tuple[
 
 
 def diagnostics(run: Path, state: dict[str, JsonValue]) -> dict[str, JsonValue]:
-    """Preserve recorder verdicts verbatim-by-field; only the legacy and turn-based
-    exports gate on the protocol verdict, and they read run.json for that."""
+    """Preserve recorder verdicts verbatim-by-field; only the turn-based export
+    gates on the protocol verdict, and it reads run.json for that."""
     kept = {k: v for k, v in state.items() if k not in ("files", "input_timing")}
     directory = run / state["directory"]
     if (directory / "report.json").is_file():

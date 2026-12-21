@@ -8,7 +8,6 @@ from pathlib import Path
 import numpy as np
 from pydantic import JsonValue
 
-from benchmarks.duplex.profiles import PROFILES
 from benchmarks.duplex.reference_audio import (
     FILES,
     POLICY,
@@ -91,12 +90,6 @@ def export_runs(
             pass
         run, entry = chosen[sample_id]
         source_manifest = read_json(run / "manifest.json")
-        # note (luojiaxuan): load_runs already required a legacy-protocol profile.
-        profile_rate = (
-            PROFILES[source_manifest["profile"]].output_sample_rate
-            if capture_format is TraceFormat.LEGACY_PCM16
-            else None
-        )
         sidecar = send_receipts_required(run)
         target = output / sample_id
         target.mkdir(parents=True)
@@ -112,10 +105,9 @@ def export_runs(
                 capture_format,
                 (state.get("input") or {}).get("sha256"),
                 receipts_required=sidecar,
-                profile_rate=profile_rate,
             )
             reasons = record["window"]["reasons"]
-            # note (luojiaxuan): A legacy or turn-based session that failed its
+            # note (luojiaxuan): A turn-based session that failed its
             # protocol replay can be silent for protocol reasons, so silence is only
             # valid after a pass.
             if (
