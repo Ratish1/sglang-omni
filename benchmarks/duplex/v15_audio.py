@@ -29,15 +29,6 @@ TRANSCRIPT_DELTAS = (
     "response.output_text.delta",
 )
 AUDIO_DELTA = "response.output_audio.delta"
-LEGACY_TRANSCRIPT_DELTAS = ("response.text.delta",)
-LEGACY_AUDIO_DELTA = "response.audio.delta"
-# note (luojiaxuan): The facade clears the output buffer whenever it interrupts a
-# response; a client that asked for interruption also stops at speech_started.
-LEGACY_BARGE_IN_CUT = (
-    "playout cursor cut at the client receipt of output_audio_buffer.cleared, or of "
-    "input_audio_buffer.speech_started when turn_detection.interrupt_response is not "
-    "false"
-)
 # note (luojiaxuan): A turn-based server sends no output_audio_buffer.cleared; it
 # drops the undelivered audio of the reply it cancels, and the cancelled
 # response.done is the first event that shows it.
@@ -46,7 +37,6 @@ TURN_BASED_BARGE_IN_CUT = (
     "cancelled"
 )
 BARGE_IN_CUTS: dict[Protocol, str] = {
-    "legacy": LEGACY_BARGE_IN_CUT,
     "turn_based": TURN_BASED_BARGE_IN_CUT,
 }
 # note (wenyao): Playout and event spans assume paced source time within one packet.
@@ -130,9 +120,6 @@ def reconstruct_output(
     profile_contract = PROFILES[profile]
     output_sample_rate = profile_contract.output_sample_rate
     protocol = profile_contract.protocol
-    legacy = protocol == "legacy"
-    audio_delta = LEGACY_AUDIO_DELTA if legacy else AUDIO_DELTA
-    transcript_deltas = LEGACY_TRANSCRIPT_DELTAS if legacy else TRANSCRIPT_DELTAS
     errors: list[str] = []
     records = []
     with (variant_dir / "continuous.jsonl").open(encoding="utf-8") as trace_file:
@@ -160,8 +147,6 @@ def reconstruct_output(
     cuts = []
     transcript_events = []
     appends = []
-    input_end_s = 0.0
-    interrupts_on_speech = None
 
     def cut_playout(line_number: int, event_type: str, elapsed_s: float) -> None:
         cut_sample = round(elapsed_s * output_sample_rate)
@@ -204,37 +189,15 @@ def reconstruct_output(
                     "send_deviation_s": elapsed_s - source_start_ms / 1000,
                 }
             )
-            if legacy:
-                input_end_s = source_start_ms / 1000 + len(
-                    base64.b64decode(event["audio"], validate=True)
-                ) / (2 * SAMPLE_RATE)
-            else:
-                pass
-        elif (
-            legacy
-            and record["direction"] == "send"
-            and event_type == "session.update"
-            and interrupts_on_speech is None
-        ):
-            turn_detection = event["session"].get("turn_detection") or {}
-            interrupts_on_speech = turn_detection.get("interrupt_response") is not False
         elif record["direction"] != "receive":
             continue
-        elif legacy and (
-            event_type == "output_audio_buffer.cleared"
-            or (
-                event_type == "input_audio_buffer.speech_started"
-                and interrupts_on_speech
-            )
-        ):
-            cut_playout(line_number, event_type, elapsed_s)
         elif (
             protocol == "turn_based"
             and event_type == "response.done"
             and (event.get("response") or {}).get("status") == "cancelled"
         ):
             cut_playout(line_number, event_type, elapsed_s)
-        elif event_type in transcript_deltas:
+        elif event_type in TRANSCRIPT_DELTAS:
             transcript_events.append(
                 {
                     "trace_line": line_number,
@@ -244,7 +207,7 @@ def reconstruct_output(
                     "delta": event.get("delta"),
                 }
             )
-        elif event_type == audio_delta:
+        elif event_type == AUDIO_DELTA:
             try:
                 pcm = base64.b64decode(event.get("delta") or "", validate=True)
             except (binascii.Error, TypeError) as exc:
@@ -306,8 +269,6 @@ def reconstruct_output(
         pass
     if media or profile_contract.continuous_output or not appends:
         pass
-    elif legacy:
-        playout.extend(bytes(round(input_end_s * output_sample_rate) * 2))
     else:
         accepted = [
             trace_record["event"]["accepted_end_ms"]
