@@ -22,7 +22,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
-from benchmarks.duplex.client import LEGACY_TAIL_S, TurnDetection
+from benchmarks.duplex.client import TurnDetection
 from benchmarks.duplex.oracle import evaluate_trace
 from benchmarks.duplex.oracle_models import TraceRecord
 from benchmarks.duplex.profiles import DEFAULT_PROFILE, PROFILES, ProfileName
@@ -96,15 +96,8 @@ def add_protocol_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--turn-detection",
         type=turn_detection_argument,
-        help="JSON turn_detection object for session.update; legacy-protocol and "
-        "turn-based profiles require it and native ones reject it",
-    )
-    parser.add_argument(
-        "--legacy-tail",
-        type=float,
-        default=LEGACY_TAIL_S,
-        help="Seconds after the input ends before the liveness probe closes a "
-        "legacy-protocol session",
+        help="JSON turn_detection object for session.update; turn-based profiles "
+        "require it and native ones reject it",
     )
 
 

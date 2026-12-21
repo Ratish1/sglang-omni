@@ -39,7 +39,6 @@ def record(args: argparse.Namespace) -> int:
             max_per_subset=args.max_per_subset,
             concurrency=args.concurrency,
             turn_detection=args.turn_detection,
-            legacy_tail_s=args.legacy_tail,
         )
     )
     manifest, _, _ = load_run(args.output)

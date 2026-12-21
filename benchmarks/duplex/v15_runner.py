@@ -24,8 +24,6 @@ from pydantic import JsonValue
 import benchmarks.duplex.v15_dataset as v15_dataset
 from benchmarks.duplex.artifacts import replay_run, source_fingerprint
 from benchmarks.duplex.client import (
-    LEGACY_TAIL_S,
-    LEGACY_TRANSPORT,
     MAX_TIMEOUT_S,
     PACKET_MS,
     SAMPLE_RATE,
@@ -38,7 +36,6 @@ from benchmarks.duplex.client import (
 from benchmarks.duplex.profiles import DEFAULT_PROFILE, PROFILES, ProfileName
 from benchmarks.duplex.v10_dataset import Sample as V10Sample
 from benchmarks.duplex.v15_audio import (
-    LEGACY_BARGE_IN_CUT,
     PACING_TOLERANCE_S,
     TURN_BASED_BARGE_IN_CUT,
     normalize_audio,
@@ -257,13 +254,12 @@ async def run_samples(
     profile: ProfileName = DEFAULT_PROFILE,
     concurrency: int = 1,
     turn_detection: TurnDetection | None = None,
-    legacy_tail_s: float = LEGACY_TAIL_S,
     postprocess: Executor | None = None,
 ) -> dict[str, JsonValue]:
     """Run selected sample variants, retaining failures in the selected denominator.
 
-    turn_detection configures legacy-protocol and turn-based sessions and
-    legacy_tail_s legacy-protocol ones; see benchmarks.duplex.client.run_session.
+    turn_detection configures turn-based sessions; see
+    benchmarks.duplex.client.run_session.
     postprocess runs replay and reconstruction; by default a pool of lower-priority
     processes, owned and shut down by this call.
     """
@@ -280,17 +276,6 @@ async def run_samples(
     else:
         pass
     protocol = profile_protocol(profile, turn_detection)
-    legacy = protocol == "legacy"
-    legacy_config = (
-        {
-            "turn_detection": turn_detection.model_dump(mode="json"),
-            "tail_s": legacy_tail_s,
-            "barge_in_cut": LEGACY_BARGE_IN_CUT,
-            **LEGACY_TRANSPORT,
-        }
-        if legacy
-        else None
-    )
     turn_based_config = (
         {
             "turn_detection": turn_detection.model_dump(mode="json"),
@@ -370,7 +355,6 @@ async def run_samples(
                 "transport": TRANSPORT,
                 "response_cancel": "never sent",
                 "protocol": PROFILES[profile].protocol,
-                "legacy": legacy_config,
                 "turn_based": turn_based_config,
             },
             "samples": [
@@ -436,11 +420,10 @@ async def run_samples(
                     "sha256": hashlib.sha256(pcm).hexdigest(),
                     "duration_s": duration_s,
                 }
-                if duration_s + (legacy_tail_s if legacy else 0.0) >= timeout_s:
+                if duration_s >= timeout_s:
                     variant_state["status"] = "invalid"
                     variant_state["errors"].append(
                         f"input duration {duration_s:.3f}s"
-                        + (f" plus legacy tail {legacy_tail_s}s" if legacy else "")
                         + f" is not below timeout {timeout_s}s"
                     )
                     continue
@@ -470,7 +453,6 @@ async def run_samples(
                             "dataset_sample": sample.id,
                             "dataset_variant": variant,
                             "protocol": PROFILES[profile].protocol,
-                            "legacy": legacy_config,
                             "turn_based": turn_based_config,
                         },
                         "input": {
@@ -568,7 +550,6 @@ async def run_samples(
                         timeout_s=timeout_s,
                         profile=profile,
                         turn_detection=turn_detection,
-                        tail_s=legacy_tail_s,
                     )
                     report = await loop.run_in_executor(
                         postprocess, postprocess_variant, variant_dir, profile

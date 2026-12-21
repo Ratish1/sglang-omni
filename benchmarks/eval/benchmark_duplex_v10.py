@@ -59,7 +59,6 @@ def record(args: argparse.Namespace) -> int:
             profile=args.profile,
             concurrency=args.concurrency,
             turn_detection=args.turn_detection,
-            legacy_tail_s=args.legacy_tail,
         )
     )
     manifest, _, _ = load_run(args.output)
