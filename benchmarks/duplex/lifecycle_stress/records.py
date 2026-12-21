@@ -15,7 +15,7 @@ DEBUG_SETTINGS_PATH = "/debug/lifecycle/settings"
 MS_PER_SECOND = 1000
 
 Scenario = Literal["churn", "drop", "cancel", "idle", "reconnect", "long", "interrupt"]
-Protocol = Literal["native", "legacy"]
+Protocol = Literal["native"]
 LeavePoint = Literal["end", "update", "append", "reply"]
 LeaveStyle = Literal["goodbye", "close_frame", "reset"]
 IdlePoint = Literal["none", "created", "open"]

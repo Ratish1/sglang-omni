@@ -357,66 +357,58 @@ def build_mock_app(settings: MockSettings) -> FastAPI:
     client = Client(HealthyCoordinator())
     first_denial = asyncio.Event()
     reply_holds = ReplyHolds(remaining=settings.held_first_replies)
-    if settings.protocol == "native":
-        slots = (
-            None
-            if settings.model_slots is None
-            else ModelSlots(limit=settings.model_slots)
+    slots = (
+        None if settings.model_slots is None else ModelSlots(limit=settings.model_slots)
+    )
+
+    def speech_turn_adapter() -> InteractionAdapter:
+        return SpeechTurnAdapter(
+            reply_text=settings.reply_text,
+            reply_chunks=settings.reply_chunks,
+            supports_cancel=settings.supports_cancel,
         )
 
-        def speech_turn_adapter() -> InteractionAdapter:
-            return SpeechTurnAdapter(
-                reply_text=settings.reply_text,
-                reply_chunks=settings.reply_chunks,
-                supports_cancel=settings.supports_cancel,
-            )
-
-        def echo_adapter() -> InteractionAdapter:
-            return EchoAdapter(
-                reply_text=settings.reply_text,
-                reply_chunks=settings.reply_chunks,
-                chunk_delay_ms=settings.chunk_delay_ms,
-                close_delay_ms=settings.close_delay_ms,
-                supports_cancel=settings.supports_cancel,
-                reply_holds=reply_holds,
-                close_gate=first_denial if settings.should_close_after_denial else None,
-                slots=slots,
-            )
-
-        capabilities: Capabilities
-        adapter_factory: AdapterFactory
-        if settings.takes_turns:
-            capabilities = Capabilities(
-                interaction="turn_based",
-                turn_control=(TURN_DETECTION_TYPE, None),
-                output_modalities=RECORDER_OUTPUT_MODALITIES,
-                native_unit_ms=settings.unit_ms,
-                supports_cancel=settings.supports_cancel,
-            )
-            adapter_factory = speech_turn_adapter
-        else:
-            capabilities = Capabilities(
-                output_modalities=RECORDER_OUTPUT_MODALITIES,
-                native_unit_ms=settings.unit_ms,
-                supports_cancel=settings.supports_cancel,
-            )
-            adapter_factory = echo_adapter
-        deployment = RealtimeDeployment(
-            capabilities=capabilities,
-            adapter_factory=adapter_factory,
-            limits=RuntimeLimits(
-                cleanup_timeout_s=settings.cleanup_timeout_s,
-                session_update_timeout_s=settings.session_update_timeout_s,
-                idle_timeout_s=settings.idle_timeout_s,
-            ),
-            max_connections=settings.max_connections,
+    def echo_adapter() -> InteractionAdapter:
+        return EchoAdapter(
+            reply_text=settings.reply_text,
+            reply_chunks=settings.reply_chunks,
+            chunk_delay_ms=settings.chunk_delay_ms,
+            close_delay_ms=settings.close_delay_ms,
+            supports_cancel=settings.supports_cancel,
+            reply_holds=reply_holds,
+            close_gate=first_denial if settings.should_close_after_denial else None,
+            slots=slots,
         )
-        app = create_app(
-            client, model_name=MOCK_MODEL_NAME, realtime_deployment=deployment
+
+    capabilities: Capabilities
+    adapter_factory: AdapterFactory
+    if settings.takes_turns:
+        capabilities = Capabilities(
+            interaction="turn_based",
+            turn_control=(TURN_DETECTION_TYPE, None),
+            output_modalities=RECORDER_OUTPUT_MODALITIES,
+            native_unit_ms=settings.unit_ms,
+            supports_cancel=settings.supports_cancel,
         )
+        adapter_factory = speech_turn_adapter
     else:
-        # note (ratish): The per-connection conversation path the legacy mock served is retired; every realtime pipeline is served by a deployment.
-        raise ValueError("the mock serves the native protocol only")
+        capabilities = Capabilities(
+            output_modalities=RECORDER_OUTPUT_MODALITIES,
+            native_unit_ms=settings.unit_ms,
+            supports_cancel=settings.supports_cancel,
+        )
+        adapter_factory = echo_adapter
+    deployment = RealtimeDeployment(
+        capabilities=capabilities,
+        adapter_factory=adapter_factory,
+        limits=RuntimeLimits(
+            cleanup_timeout_s=settings.cleanup_timeout_s,
+            session_update_timeout_s=settings.session_update_timeout_s,
+            idle_timeout_s=settings.idle_timeout_s,
+        ),
+        max_connections=settings.max_connections,
+    )
+    app = create_app(client, model_name=MOCK_MODEL_NAME, realtime_deployment=deployment)
     if settings.should_close_after_denial:
         app.add_middleware(DenialWatcher, denied=first_denial)
     else:

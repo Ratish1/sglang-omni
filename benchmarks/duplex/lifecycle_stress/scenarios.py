@@ -393,38 +393,30 @@ async def run_stress(settings: RunSettings) -> StressSamples:
         else:
             pass
         server_unit_ms: int | None = None
-        # note (Yi Zhao): the legacy path publishes no capabilities and always takes response.cancel.
         server_supports_cancel: bool | None = None
         server_interaction: str | None = None
         turn_detection: TurnDetection | None = None
         server_timeout_s: float | None = None
         unit_packets = 1
         session_timeout_s = SESSION_TIMEOUT_S + input_seconds
-        if settings.protocol == "native":
-            # note (Yi Zhao): the unit and the idle limits belong to the deployment; the client reads them where the server publishes them.
-            response = await http.get(observer.http_url(CAPABILITIES_ROUTE_PATH))
-            response.raise_for_status()
-            published = PublishedCapabilities.model_validate_json(response.text)
-            server_unit_ms = published.native_unit_ms
-            server_supports_cancel = published.supports_cancel
-            server_interaction = published.interaction
-            if server_interaction == TURN_BASED_INTERACTION:
-                # note (Yi Zhao): a turn-based deployment takes its turns, answers and interrupts by the voice detection a session asks for, and the recorder has a profile of its own for it; so every session of the run asks for it, not only those of the interrupt scenario.
-                turn_detection = TurnDetection(type="server_vad")
-            else:
-                pass
-            unit_packets = math.ceil(server_unit_ms / PACKET_MS)
-            if settings.idle_point != "none":
-                server_timeout_s = published.limits.model_dump()[
-                    f"{EXPIRY_LIMITS[settings.idle_point]}_s"
-                ]
-                session_timeout_s = SESSION_TIMEOUT_S + server_timeout_s
-            else:
-                pass
-        elif settings.idle_point != "none":
-            raise ValueError(
-                "the idle scenario needs the native protocol: only its server publishes the idle limits an expiry is checked against"
-            )
+        # note (Yi Zhao): the unit and the idle limits belong to the deployment; the client reads them where the server publishes them.
+        response = await http.get(observer.http_url(CAPABILITIES_ROUTE_PATH))
+        response.raise_for_status()
+        published = PublishedCapabilities.model_validate_json(response.text)
+        server_unit_ms = published.native_unit_ms
+        server_supports_cancel = published.supports_cancel
+        server_interaction = published.interaction
+        if server_interaction == TURN_BASED_INTERACTION:
+            # note (Yi Zhao): a turn-based deployment takes its turns, answers and interrupts by the voice detection a session asks for, and the recorder has a profile of its own for it; so every session of the run asks for it, not only those of the interrupt scenario.
+            turn_detection = TurnDetection(type="server_vad")
+        else:
+            pass
+        unit_packets = math.ceil(server_unit_ms / PACKET_MS)
+        if settings.idle_point != "none":
+            server_timeout_s = published.limits.model_dump()[
+                f"{EXPIRY_LIMITS[settings.idle_point]}_s"
+            ]
+            session_timeout_s = SESSION_TIMEOUT_S + server_timeout_s
         else:
             pass
         if settings.scenario == "interrupt" and turn_detection is None:
@@ -515,31 +507,13 @@ async def run_stress(settings: RunSettings) -> StressSamples:
                 await run_cycle(settings, plan, turn_detection, observer, cycle_index)
             )
             record(None, None, None, None)
-        if settings.protocol == "native":
-            final_session = await run_recorded_session(
-                settings.url,
-                settings.pcm[: settings.packets_per_session * PACKET_BYTES],
-                settings.output / "traces" / "final" / "trace.jsonl",
-                session_timeout_s,
-                turn_detection,
-            )
-        else:
-            # note (Yi Zhao): the recorder's legacy profile needs a turn detector this benchmark does not configure.
-            final_session = await run_lifecycle_session(
-                settings.url,
-                SessionPlan(
-                    protocol=settings.protocol,
-                    pcm=settings.pcm,
-                    packets=settings.packets_per_session,
-                    leave_point="end",
-                    leave_style="close_frame",
-                    idle_point="none",
-                    should_cancel_reply=False,
-                    supports_cancel=True,
-                    turn_detection=None,
-                    timeout_s=session_timeout_s,
-                ),
-            )
+        final_session = await run_recorded_session(
+            settings.url,
+            settings.pcm[: settings.packets_per_session * PACKET_BYTES],
+            settings.output / "traces" / "final" / "trace.jsonl",
+            session_timeout_s,
+            turn_detection,
+        )
         closing_probe: CapacityProbe | None = None
         if settings.max_connections is None:
             pass

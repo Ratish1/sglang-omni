@@ -57,7 +57,6 @@ EXPIRY_LIMITS: dict[IdlePoint, str] = {
 # note (Yi Zhao): the native value is what the duplex recorder sends, so both clients open the same kind of session.
 SESSION_CONFIGURATION: dict[Protocol, dict[str, JsonValue]] = {
     "native": {"output_modalities": ["audio"]},
-    "legacy": {},
 }
 
 

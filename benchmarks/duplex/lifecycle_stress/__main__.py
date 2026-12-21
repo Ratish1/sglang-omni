@@ -52,10 +52,7 @@ def run(arguments: argparse.Namespace) -> None:
     scenario = arguments.scenario
     leave_point = arguments.leave_point
     leave_style = arguments.leave_style
-    if leave_point == "end" and arguments.protocol == "legacy":
-        # note (Yi Zhao): the legacy protocol has no session.close; a close frame is its ordinary goodbye.
-        leave_style = "close_frame"
-    elif leave_point == "end":
+    if leave_point == "end":
         leave_style = "goodbye"
     elif leave_style == "goodbye":
         raise ValueError(
@@ -210,9 +207,7 @@ def main() -> None:
         choices=("churn", "drop", "cancel", "idle", "reconnect", "long", "interrupt"),
         required=True,
     )
-    run_parser.add_argument(
-        "--protocol", choices=("native", "legacy"), default="native"
-    )
+    run_parser.add_argument("--protocol", choices=("native",), default="native")
     run_parser.add_argument(
         "--concurrency",
         type=int,
