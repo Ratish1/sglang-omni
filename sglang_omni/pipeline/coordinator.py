@@ -1396,8 +1396,6 @@ class Coordinator(SessionGraphRunner):
                     self.handle_admin_result(msg.result)
                 else:
                     await self.handle_completion(msg)
-                # note (ratish): A read of an already queued message completes without yielding, so without this turn the loop drains a stage's whole backlog before any pump or sender runs.
-                await asyncio.sleep(0)
         except asyncio.CancelledError:
             logger.info("Coordinator completion loop cancelled")
         except Exception as e:
