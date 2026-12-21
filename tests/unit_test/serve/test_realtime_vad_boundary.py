@@ -282,3 +282,32 @@ async def test_clear_resets_vad_timeline():
         == 2 * VAD_FRAME_SAMPLES
     )
     assert vad.reset_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_minute_of_silence_does_not_overflow_the_turn_buffer():
+    """Audio between turns no longer piles up until the buffer overflows and drops the session."""
+    adapter, commits = make_adapter(FakeVAD([]))
+    unit = make_pcm(25)
+    unit_samples = 25 * VAD_FRAME_SAMPLES
+    for _ in range(61 * VAD_SAMPLE_RATE // unit_samples + 1):
+        await append(adapter, unit)
+    assert adapter.audio_buffer.num_samples < 2 * len(unit) // 2
+    assert commits == []
+    await stop(adapter)
+
+
+@pytest.mark.asyncio
+async def test_an_utterance_after_long_silence_commits_its_own_audio(
+    deterministic_vad_frames,
+):
+    speech = speechish(5, seed=0)
+    adapter, commits = make_adapter()
+    for _ in range(40):
+        await append(adapter, make_pcm(25))
+    await append(adapter, speech + make_pcm(16))
+    assert len(commits) == 1
+    committed = wav_pcm(commits[0][1])
+    assert speech in committed
+    assert len(committed) <= len(speech) + len(make_pcm(16))
+    await stop(adapter)

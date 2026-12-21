@@ -11,7 +11,14 @@ import uuid
 from dataclasses import dataclass, field
 
 from sglang_omni.audio.semantic_vad import SemanticEOUModel, SemanticVADConfig
-from sglang_omni.audio.vad import Emit, StreamingVAD, VADConfig, VADEvent, offsets_to_ms
+from sglang_omni.audio.vad import (
+    VAD_FRAME_SAMPLES,
+    Emit,
+    StreamingVAD,
+    VADConfig,
+    VADEvent,
+    offsets_to_ms,
+)
 from sglang_omni.client import Client, GenerateRequest, Message, SamplingParams
 from sglang_omni.client.audio import DEFAULT_SAMPLE_RATE
 from sglang_omni.proto.streams import SESSION_UNIT_MS
@@ -274,10 +281,30 @@ class CompletionTurnAdapter(InteractionAdapter):
             )
             for emit in emits:
                 await self.handle_vad_emit(emit)
+            self.trim_idle_audio()
         else:
             pass
         self.queue.finish_unit(unit)
         return unit.real_samples
+
+    def trim_idle_audio(self) -> None:
+        """While no utterance is open, keep only the audio a later one can start in: the detector's prefix padding and two frames it may not have read yet."""
+        if self.utterance_start_byte is not None or not self.speech_idle.is_set():
+            return
+        else:
+            pass
+        prefix_padding_ms = int(
+            detector_config(self.turn_detection)["prefix_padding_ms"]
+        )
+        keep_samples = (
+            prefix_padding_ms * INPUT_SAMPLE_RATE_HZ // 1000 + 2 * VAD_FRAME_SAMPLES
+        )
+        drop_samples = self.audio_buffer.num_samples - keep_samples
+        if drop_samples > 0:
+            self.audio_buffer.drop_prefix(drop_samples * 2)
+            self.buffer_origin_samples += drop_samples
+        else:
+            pass
 
     def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
         produced = self.queue.take()
