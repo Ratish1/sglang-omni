@@ -144,9 +144,9 @@ def main() -> None:
     mock_parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     mock_parser.add_argument(
         "--protocol",
-        choices=("native", "legacy"),
+        choices=("native",),
         default=mock_defaults.protocol,
-        help="native serves shared sessions under a connection cap; legacy serves the facade without one",
+        help="native serves shared sessions under a connection cap",
     )
     mock_parser.add_argument(
         "--max-connections", type=int, default=mock_defaults.max_connections

@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
-from starlette.websockets import WebSocketState
 
-from sglang_omni.serve.realtime.events import SessionUpdate, TurnDetection
-from sglang_omni.serve.realtime.session import RealtimeSession
+from sglang_omni.serve.realtime.completion_turns import (
+    CompletionTurnAdapter,
+    completion_turn_capabilities,
+)
+from sglang_omni.serve.realtime.events import TurnDetection
 from sglang_omni.serve.realtime.turn_detector import TurnDetectorBuild
+from sglang_omni.serve.realtime.types import ProtocolError
 
 
 class FakeDetector:
@@ -25,175 +27,129 @@ class FakeDetector:
         self.reset_calls += 1
 
 
-def event(turn_detection: dict) -> SessionUpdate:
-    return SessionUpdate.model_validate(
-        {
-            "type": "session.update",
-            "session": {"turn_detection": turn_detection},
-        }
-    )
+def config(turn_detection: dict) -> dict:
+    return {"audio": {"input": {"turn_detection": turn_detection}}}
 
 
-def make_session(
+def make_adapter(
     initial: FakeDetector,
     *,
     smart_turn_model=MagicMock(),
-) -> RealtimeSession:
+) -> CompletionTurnAdapter:
     with patch(
-        "sglang_omni.serve.realtime.session.StreamingVAD",
+        "sglang_omni.serve.realtime.completion_turns.StreamingVAD",
         return_value=initial,
     ):
-        session = RealtimeSession(
-            MagicMock(),
-            client=MagicMock(),
-            model_name="model",
-            session_id="session",
-            smart_turn_model=smart_turn_model,
+        adapter = CompletionTurnAdapter(
+            MagicMock(), model_name="model", smart_turn_model=smart_turn_model
         )
-    session.send = AsyncMock()
-    return session
+    adapter.queue.wake = asyncio.Event()
+    return adapter
 
 
 @pytest.mark.asyncio
 async def test_semantic_update_replaces_detector_and_clears_pending_audio():
     initial, semantic = FakeDetector(), FakeDetector()
-    session = make_session(initial)
-    session.audio_buffer.buf.extend(b"\x01\x00" * 32)
+    adapter = make_adapter(initial)
+    adapter.audio_buffer.buf.extend(b"\x01\x00" * 32)
     build = TurnDetectorBuild(semantic, {"type": "semantic_vad", "eagerness": "medium"})
     with patch(
-        "sglang_omni.serve.realtime.session.build_turn_detector",
+        "sglang_omni.serve.realtime.completion_turns.build_turn_detector",
         return_value=build,
     ):
-        await session.handle_session_update(
-            event({"type": "semantic_vad", "eagerness": "medium"})
-        )
+        await adapter.update(config({"type": "semantic_vad", "eagerness": "medium"}))
 
-    assert session.vad is semantic and initial.reset_calls == 1
-    assert session.audio_buffer.is_empty()
-    assert session.buffer_origin_samples == 32
-    assert session.session_object.turn_detection.type == "semantic_vad"
-    assert [call.args[0]["type"] for call in session.send.await_args_list] == [
-        "input_audio_buffer.cleared",
-        "session.updated",
-    ]
+    assert adapter.vad is semantic and initial.reset_calls == 1
+    assert adapter.audio_buffer.is_empty()
+    assert adapter.buffer_origin_samples == 32
+    assert adapter.turn_detection.type == "semantic_vad"
 
 
 @pytest.mark.asyncio
 async def test_unavailable_semantic_model_reports_effective_server_vad():
     initial, unused = FakeDetector(), FakeDetector()
-    session = make_session(initial, smart_turn_model=None)
-    session.audio_buffer.buf.extend(b"\x01\x00")
-    build = TurnDetectorBuild(
-        unused,
-        {"type": "server_vad", "eagerness": None},
-    )
+    adapter = make_adapter(initial, smart_turn_model=None)
+    adapter.audio_buffer.buf.extend(b"\x01\x00")
+    build = TurnDetectorBuild(unused, {"type": "server_vad", "eagerness": None})
     with patch(
-        "sglang_omni.serve.realtime.session.build_turn_detector",
+        "sglang_omni.serve.realtime.completion_turns.build_turn_detector",
         return_value=build,
     ):
-        await session.handle_session_update(
-            event({"type": "semantic_vad", "eagerness": "high"})
-        )
+        await adapter.update(config({"type": "semantic_vad", "eagerness": "high"}))
 
-    assert session.vad is initial and initial.reset_calls == 0
-    assert not session.audio_buffer.is_empty()
-    assert session.session_object.turn_detection.type == "server_vad"
-    sent = session.send.await_args.args[0]
-    assert sent["type"] == "session.updated"
-    assert sent["session"]["turn_detection"]["type"] == "server_vad"
+    assert adapter.vad is initial and initial.reset_calls == 0
+    assert not adapter.audio_buffer.is_empty()
+    assert adapter.turn_detection.type == "server_vad"
 
 
 @pytest.mark.asyncio
-async def test_invalid_semantic_update_preserves_live_state():
+async def test_semantic_update_ignores_a_silence_duration():
     initial = FakeDetector()
-    session = make_session(initial)
-    session.audio_buffer.buf.extend(b"\x01\x00")
-
-    await session.handle_session_update(
-        event(
-            {
-                "type": "semantic_vad",
-                "eagerness": "medium",
-                "silence_duration_ms": 500,
-            }
+    adapter = make_adapter(initial)
+    await adapter.update(
+        config(
+            {"type": "semantic_vad", "eagerness": "medium", "silence_duration_ms": 500}
         )
     )
-    assert session.vad is initial and initial.reset_calls == 0
-    assert not session.audio_buffer.is_empty()
-    assert session.session_object.turn_detection is None
-    error = session.send.await_args.args[0]
-    assert error["type"] == "error"
-    assert error["error"]["code"] == "invalid_turn_detection"
+    assert adapter.turn_detection.type == "semantic_vad"
+    assert adapter.turn_detection.silence_duration_ms is None
+
+
+@pytest.mark.asyncio
+async def test_invalid_threshold_preserves_live_state():
+    initial = FakeDetector()
+    adapter = make_adapter(initial)
+    adapter.audio_buffer.buf.extend(b"\x01\x00")
+
+    with pytest.raises(ProtocolError):
+        await adapter.update(config({"type": "server_vad", "threshold": 2.0}))
+    assert adapter.vad is initial and initial.reset_calls == 0
+    assert not adapter.audio_buffer.is_empty()
+    assert adapter.turn_detection is None
 
 
 @pytest.mark.asyncio
 async def test_same_type_partial_update_preserves_semantic_type():
     initial, replacement = FakeDetector(), FakeDetector()
-    session = make_session(initial)
-    session.session_object.turn_detection = TurnDetection(
-        type="semantic_vad", eagerness="low"
-    )
+    adapter = make_adapter(initial)
+    adapter.turn_detection = TurnDetection(type="semantic_vad", eagerness="low")
     build = TurnDetectorBuild(
         replacement, {"type": "semantic_vad", "eagerness": "high"}
     )
     with patch(
-        "sglang_omni.serve.realtime.session.build_turn_detector",
+        "sglang_omni.serve.realtime.completion_turns.build_turn_detector",
         return_value=build,
     ) as builder:
-        await session.handle_session_update(event({"eagerness": "high"}))
-    assert builder.call_args.args[0] == {
-        "type": "semantic_vad",
-        "eagerness": "high",
-    }
-    assert session.vad is replacement
+        await adapter.update(config({"type": "semantic_vad", "eagerness": "high"}))
+    assert builder.call_args.args[0] == {"type": "semantic_vad", "eagerness": "high"}
+    assert adapter.vad is replacement
 
 
 @pytest.mark.asyncio
 async def test_detector_build_failure_preserves_audio_and_state():
     initial = FakeDetector()
-    session = make_session(initial)
-    session.audio_buffer.buf.extend(b"\x01\x00")
+    adapter = make_adapter(initial)
+    adapter.audio_buffer.buf.extend(b"\x01\x00")
     loop = asyncio.get_running_loop()
     with (
         patch(
-            "sglang_omni.serve.realtime.session.build_turn_detector",
+            "sglang_omni.serve.realtime.completion_turns.build_turn_detector",
             side_effect=RuntimeError("failed"),
         ),
         patch.object(loop, "call_exception_handler"),
+        pytest.raises(ProtocolError) as error,
     ):
-        await session.handle_session_update(event({"type": "semantic_vad"}))
-    assert session.vad is initial and initial.reset_calls == 0
-    assert not session.audio_buffer.is_empty()
-    assert session.session_object.turn_detection is None
-    assert session.send.await_args.args[0]["error"]["code"] == (
-        "turn_detection_initialization_failed"
-    )
+        await adapter.update(config({"type": "semantic_vad"}))
+    assert error.value.code == "turn_detection_initialization_failed"
+    assert adapter.vad is initial and initial.reset_calls == 0
+    assert not adapter.audio_buffer.is_empty()
+    assert adapter.turn_detection is None
 
 
-@pytest.mark.asyncio
-async def test_session_created_advertises_turn_detection_capabilities():
-    websocket = MagicMock()
-    websocket.application_state = WebSocketState.CONNECTED
-    websocket.send_text = AsyncMock()
-    websocket.receive = AsyncMock(return_value={"type": "websocket.disconnect"})
-    initial = FakeDetector()
-    with patch(
-        "sglang_omni.serve.realtime.session.StreamingVAD",
-        return_value=initial,
-    ):
-        session = RealtimeSession(
-            websocket,
-            client=MagicMock(),
-            model_name="model",
-            session_id="session",
-            smart_turn_model=MagicMock(),
-        )
-
-    await session.run()
-
-    created = json.loads(websocket.send_text.await_args.args[0])
-    assert created["type"] == "session.created"
-    assert created["session"]["capabilities"]["turn_detection"] == [
-        "server_vad",
-        "semantic_vad",
-    ]
+def test_capabilities_offer_semantic_vad_only_with_smart_turn():
+    assert completion_turn_capabilities(
+        supports_audio_output=True, smart_turn_model=MagicMock()
+    ).turn_control == ("server_vad", "semantic_vad")
+    assert completion_turn_capabilities(
+        supports_audio_output=False, smart_turn_model=None
+    ).turn_control == ("server_vad",)

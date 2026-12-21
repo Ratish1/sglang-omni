@@ -14,9 +14,11 @@ from starlette.websockets import WebSocket
 from sglang_omni.client.client import Client
 from sglang_omni.config import RealtimeTranscriptionConfig
 from sglang_omni.serve.openai_api import create_app
-from sglang_omni.serve.realtime import session as session_module
+from sglang_omni.serve.realtime import completion_turns
+from sglang_omni.serve.realtime.completion_turns import build_completion_turn_deployment
 from sglang_omni.serve.realtime.manager import RealtimeSessionManager
 from sglang_omni.serve.realtime.task_cleanup import close_websocket
+from sglang_omni.serve.realtime.types import RuntimeLimits
 from tests.unit_test.fixtures.realtime_fakes import MODEL_NAME, HealthCoordinator
 
 SESSION_UPDATE = json.dumps({"type": "session.update", "session": {}})
@@ -84,12 +86,19 @@ def websocket_scope(query_string: bytes = b"") -> dict[str, object]:
 
 @pytest.fixture
 def realtime_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
-    monkeypatch.setattr(session_module, "StreamingVAD", FakeVAD)
-    monkeypatch.setattr("sglang_omni.audio.smart_turn.load_smart_turn", lambda: None)
+    monkeypatch.setattr(completion_turns, "StreamingVAD", FakeVAD)
+    client = Client(HealthCoordinator(True))
     return create_app(
-        Client(HealthCoordinator(True)),
+        client,
         model_name=MODEL_NAME,
         enable_realtime=True,
+        realtime_deployment=build_completion_turn_deployment(
+            client,
+            model_name=MODEL_NAME,
+            supports_audio_output=False,
+            smart_turn_model=None,
+            limits=RuntimeLimits(),
+        ),
         realtime_transcription=RealtimeTranscriptionConfig(strategy_cls=IdleStrategy),
     )
 

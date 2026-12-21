@@ -248,7 +248,6 @@ def create_app(
     supported_speech_fields: frozenset[str] | None = None,
     enable_realtime: bool = False,
     realtime_deployment: RealtimeDeployment | None = None,
-    supports_realtime_audio_output: bool = False,
     realtime_transcription: RealtimeTranscriptionConfig | None = None,
     allowed_local_media_path: str | None = None,
     allowed_media_domains: list[str] | None = None,
@@ -295,8 +294,6 @@ def create_app(
         enable_realtime: If True, mount the WebSocket /v1/realtime
             endpoint (OpenAI Realtime API) and the Session protocol on
             /v1/session.
-        supports_realtime_audio_output: Whether the mounted realtime endpoint
-            can request streamed audio from the configured pipeline.
         realtime_transcription: Pipeline-owned live-ASR strategy declaration.
         allowed_local_media_path: Directory that local media references in TTS
             requests must resolve inside. file:// references are disabled
@@ -348,7 +345,6 @@ def create_app(
     )
     app.state.realtime_deployment = realtime_deployment
     app.state.realtime_enabled = enable_realtime or realtime_deployment is not None
-    app.state.supports_realtime_audio_output = supports_realtime_audio_output
     app.state.realtime_transcription = realtime_transcription
     app.state.speaker_sample_store = SpeakerSampleStore()
     app.state.speech_stream_outcomes = SpeechStreamOutcomes(
@@ -1878,31 +1874,16 @@ def session_readiness_denial(app: FastAPI) -> JSONResponse | None:
 
 def register_realtime(app: FastAPI) -> None:
     """Mount the OpenAI-compatible WebSocket Realtime endpoint."""
-    from sglang_omni.audio.smart_turn import load_smart_turn
     from sglang_omni.serve.realtime import RealtimeSessionManager
 
     client: Client = app.state.client
     model_name: str = app.state.model_name
     deployment = app.state.realtime_deployment
-    if deployment is None:
-        try:
-            smart_turn_model = load_smart_turn()
-        except Exception:
-            logger.warning(
-                "Smart Turn model could not be loaded; semantic VAD will fall back "
-                "to server VAD",
-                exc_info=True,
-            )
-            smart_turn_model = None
-    else:
-        smart_turn_model = None
     manager = RealtimeSessionManager(
         deployment=deployment,
         client=client,
         model_name=model_name,
-        supports_audio_output=app.state.supports_realtime_audio_output,
         transcription_config=app.state.realtime_transcription,
-        smart_turn_model=smart_turn_model,
     )
     app.state.realtime_manager = manager
 

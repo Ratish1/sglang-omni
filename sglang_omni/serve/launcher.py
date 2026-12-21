@@ -938,9 +938,6 @@ async def run_server(
                 supported_speech_fields=pipeline_config.supported_speech_fields,
                 enable_realtime=enable_realtime,
                 realtime_deployment=realtime_deployment,
-                supports_realtime_audio_output=(
-                    type(pipeline_config).code2wav_stage() is not None
-                ),
                 realtime_transcription=type(pipeline_config).realtime_transcription,
                 allowed_local_media_path=allowed_local_media_path,
                 allowed_media_domains=allowed_media_domains,

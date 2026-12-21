@@ -6,13 +6,11 @@ from dataclasses import dataclass, field, replace
 
 from fastapi import WebSocket
 
-from sglang_omni.audio.semantic_vad import SemanticEOUModel
 from sglang_omni.client import Client
 from sglang_omni.config.schema import PipelineConfig, RealtimeTranscriptionConfig
 from sglang_omni.proto.session import SessionLimits
 from sglang_omni.serve.realtime.protocol import SharedRealtimeSession
 from sglang_omni.serve.realtime.runtime import SessionRuntime
-from sglang_omni.serve.realtime.session import RealtimeSession
 from sglang_omni.serve.realtime.transcription_session import (
     RealtimeTranscriptionSession,
 )
@@ -20,9 +18,7 @@ from sglang_omni.serve.realtime.types import AdapterFactory, Capabilities, Runti
 
 logger = logging.getLogger(__name__)
 
-RealtimeConnection = (
-    RealtimeSession | SharedRealtimeSession | RealtimeTranscriptionSession
-)
+RealtimeConnection = SharedRealtimeSession | RealtimeTranscriptionSession
 
 
 @dataclass(frozen=True)
@@ -65,16 +61,12 @@ class RealtimeSessionManager:
         deployment: RealtimeDeployment | None = None,
         client: Client,
         model_name: str,
-        supports_audio_output: bool = False,
         transcription_config: RealtimeTranscriptionConfig | None = None,
-        smart_turn_model: SemanticEOUModel | None = None,
     ) -> None:
         self.transcription_config = transcription_config
         self.deployment = deployment
         self.client = client
         self.model_name = model_name
-        self.supports_audio_output = supports_audio_output
-        self.smart_turn_model = smart_turn_model
         self.sessions: dict[str, RealtimeConnection] = {}
 
     def open(
@@ -100,13 +92,7 @@ class RealtimeSessionManager:
                 "Realtime intent must be 'conversation' or 'transcription'."
             )
         elif self.deployment is None:
-            session = RealtimeSession(
-                websocket,
-                client=self.client,
-                model_name=self.model_name,
-                supports_audio_output=self.supports_audio_output,
-                smart_turn_model=self.smart_turn_model,
-            )
+            raise ValueError("This pipeline does not support realtime conversation.")
         else:
             runtime = SessionRuntime(
                 self.model_name,

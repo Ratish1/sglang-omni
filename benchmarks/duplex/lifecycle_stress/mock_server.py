@@ -33,12 +33,8 @@ from benchmarks.duplex.lifecycle_stress.records import (
 )
 from benchmarks.duplex.lifecycle_stress.session_client import INTERRUPTED_REASON
 from sglang_omni.admission import QueueFullError
-from sglang_omni.audio import smart_turn as smart_turn_module
-from sglang_omni.audio.vad import Emit, VADConfig
 from sglang_omni.client.client import Client
 from sglang_omni.serve.openai_api import create_app
-from sglang_omni.serve.realtime import session as session_module
-from sglang_omni.serve.realtime import turn_detector as turn_detector_module
 from sglang_omni.serve.realtime.manager import RealtimeDeployment
 from sglang_omni.serve.realtime.output import (
     OutputEvent,
@@ -75,19 +71,6 @@ class HealthyCoordinator:
 
     def health(self) -> dict[str, bool]:
         return {"running": True}
-
-
-class SilentVAD:
-    """A turn detector that never hears speech, so silence stays silence without Silero."""
-
-    def __init__(self, config: VADConfig | None = None) -> None:
-        self.config: VADConfig | None = config
-
-    def process(self, pcm_bytes: bytes) -> list[Emit]:
-        return []
-
-    def reset(self) -> None:
-        pass
 
 
 class DenialWatcher:
@@ -432,11 +415,8 @@ def build_mock_app(settings: MockSettings) -> FastAPI:
             client, model_name=MOCK_MODEL_NAME, realtime_deployment=deployment
         )
     else:
-        # note (Yi Zhao): #3561 measures the per-connection Silero load; this benchmark measures the session lifecycle around it.
-        session_module.StreamingVAD = SilentVAD
-        turn_detector_module.StreamingVAD = SilentVAD
-        smart_turn_module.load_smart_turn = lambda: None
-        app = create_app(client, model_name=MOCK_MODEL_NAME, enable_realtime=True)
+        # note (ratish): The per-connection conversation path the legacy mock served is retired; every realtime pipeline is served by a deployment.
+        raise ValueError("the mock serves the native protocol only")
     if settings.should_close_after_denial:
         app.add_middleware(DenialWatcher, denied=first_denial)
     else:

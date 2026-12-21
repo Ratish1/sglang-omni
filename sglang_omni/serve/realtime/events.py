@@ -69,20 +69,6 @@ class TranscriptionSessionConfig(EventBase):
     input_audio_format: Literal["pcm16"] | None = None
 
 
-class SessionObject(EventBase):
-    id: str
-    object: Literal["realtime.session"] = "realtime.session"
-    model: str
-    capabilities: dict[str, builtins.object] = Field(default_factory=dict)
-    modalities: list[str] = Field(default_factory=lambda: ["text"])
-    instructions: str = ""
-    input_audio_format: str = "pcm16"
-    output_audio_format: str = "pcm16"
-    turn_detection: TurnDetection | None = None
-    temperature: float = 0.8
-    max_response_output_tokens: int | str = "inf"
-
-
 # ================================
 # Server Events for Transcription Sessions
 # ================================
@@ -213,17 +199,6 @@ class TranscriptionDone(ClientEvent):
     type: Literal["transcription.done"]
 
 
-class ResponseCancel(ClientEvent):
-    type: Literal["response.cancel"]
-
-
-class ConversationItemTruncate(ClientEvent):
-    type: Literal["conversation.item.truncate"]
-    item_id: str
-    content_index: int
-    audio_end_ms: int = Field(ge=0)
-
-
 def make_event(event_type: str, **fields: object) -> dict[str, object]:
     """Construct a server event dict. event_id is filled in by the
     session loop so handlers don't have to."""
@@ -236,14 +211,6 @@ def make_event(event_type: str, **fields: object) -> dict[str, object]:
         payload[k] = v
     return payload
 
-
-_CONVERSATION_CLIENT_EVENT_TYPES: dict[str, type[ClientEvent]] = {
-    "session.update": SessionUpdate,
-    "input_audio_buffer.append": InputAudioBufferAppend,
-    "input_audio_buffer.clear": InputAudioBufferClear,
-    "response.cancel": ResponseCancel,
-    "conversation.item.truncate": ConversationItemTruncate,
-}
 
 _TRANSCRIPTION_CLIENT_EVENT_TYPES: dict[str, type[ClientEvent]] = {
     "session.update": TranscriptionSessionUpdate,
@@ -268,11 +235,6 @@ def parse(
     else:
         pass
     return cls.model_validate(raw)
-
-
-def parse_conversation_client_event(raw: Mapping[str, object]) -> ClientEvent | None:
-    """Parse one client event of a conversation session, return None if not part of its protocol."""
-    return parse(raw, _CONVERSATION_CLIENT_EVENT_TYPES)
 
 
 def parse_transcription_client_event(

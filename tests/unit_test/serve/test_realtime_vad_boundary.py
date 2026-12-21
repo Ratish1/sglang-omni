@@ -23,26 +23,15 @@ from sglang_omni.audio.vad import (
     offsets_to_ms,
 )
 from sglang_omni.serve.realtime.audio_buffer import RealtimeAudioBuffer
-from sglang_omni.serve.realtime.events import (
-    InputAudioBufferAppend,
-    InputAudioBufferClear,
-)
-from sglang_omni.serve.realtime.session import RealtimeSession
+from sglang_omni.serve.realtime.completion_turns import CompletionTurnAdapter
+from sglang_omni.serve.realtime.output import SpeechStarted, SpeechStopped
+from sglang_omni.serve.realtime.types import Unit
 
-BOUNDARY = [
-    "input_audio_buffer.speech_started",
-    "input_audio_buffer.speech_stopped",
-    "input_audio_buffer.committed",
-    "input_audio_buffer.speech_started",
-]
+BOUNDARY = ["speech_started", "speech_stopped", "speech_started"]
 
 
 def make_pcm(frames: int, amp: int = 0) -> bytes:
     return amp.to_bytes(2, "little", signed=True) * (VAD_FRAME_SAMPLES * frames)
-
-
-def b64(pcm: bytes) -> str:
-    return base64.b64encode(pcm).decode()
 
 
 def wav_pcm(uri: str) -> bytes:
@@ -87,52 +76,61 @@ async def empty(*_a: Any, **_k: Any):
         yield None
 
 
-async def stop(session: RealtimeSession) -> None:
-    session.closed = True
-    if session.queue_drainer is not None and not session.queue_drainer.done():
-        session.queue_drainer.cancel()
-        await asyncio.gather(session.queue_drainer, return_exceptions=True)
+async def stop(adapter: CompletionTurnAdapter) -> None:
+    adapter.closed = True
+    if adapter.queue_drainer is not None and not adapter.queue_drainer.done():
+        adapter.queue_drainer.cancel()
+        await asyncio.gather(adapter.queue_drainer, return_exceptions=True)
 
 
-def make_session(
+def make_adapter(
     vad: FakeVAD | None = None,
-) -> tuple[RealtimeSession, list[dict[str, Any]], list[tuple[str, str]]]:
-    sent: list[dict[str, Any]] = []
+) -> tuple[CompletionTurnAdapter, list[tuple[str, str]]]:
     commits: list[tuple[str, str]] = []
     client = MagicMock()
     client.abort = AsyncMock()
     client.completion_stream = MagicMock(side_effect=empty)
-
     if vad is None:
-        session = RealtimeSession(
-            MagicMock(), client=client, model_name="m", session_id="s"
-        )
+        adapter = CompletionTurnAdapter(client, model_name="m", smart_turn_model=None)
     else:
-        with patch("sglang_omni.serve.realtime.session.StreamingVAD", return_value=vad):
-            session = RealtimeSession(
-                MagicMock(), client=client, model_name="m", session_id="s"
+        with patch(
+            "sglang_omni.serve.realtime.completion_turns.StreamingVAD",
+            return_value=vad,
+        ):
+            adapter = CompletionTurnAdapter(
+                client, model_name="m", smart_turn_model=None
             )
-        session.vad = vad
+    adapter.session_id = "s"
+    adapter.queue.wake = asyncio.Event()
+    put_nowait = adapter.response_queue.put_nowait
 
-    orig_put = session.response_queue.put
-
-    async def put(item: tuple[str, str]) -> None:
+    def record(item: tuple[str, str]) -> None:
         commits.append(item)
-        await orig_put(item)
+        put_nowait(item)
 
-    session.response_queue.put = put  # type: ignore[method-assign]
-    session.send = AsyncMock(side_effect=lambda e: sent.append(e))
-    return session, sent, commits
-
-
-async def append(session: RealtimeSession, pcm: bytes) -> None:
-    await session.handle_audio_append(
-        InputAudioBufferAppend(type="input_audio_buffer.append", audio=b64(pcm))
-    )
+    adapter.response_queue.put_nowait = record  # type: ignore[method-assign]
+    return adapter, commits
 
 
-def by_type(sent: list[dict[str, Any]], typ: str) -> list[dict[str, Any]]:
-    return [e for e in sent if e["type"] == typ]
+async def append(adapter: CompletionTurnAdapter, pcm: bytes) -> None:
+    await adapter.process(Unit(0, 0, pcm, len(pcm) // 2))
+
+
+def speech_events(
+    adapter: CompletionTurnAdapter,
+) -> list[SpeechStarted | SpeechStopped]:
+    return [
+        event
+        for event, _ in adapter.queue.items
+        if isinstance(event, (SpeechStarted, SpeechStopped))
+    ]
+
+
+def kinds(adapter: CompletionTurnAdapter) -> list[str]:
+    return [
+        "speech_started" if isinstance(event, SpeechStarted) else "speech_stopped"
+        for event in speech_events(adapter)
+    ]
 
 
 @pytest.mark.asyncio
@@ -147,34 +145,29 @@ async def test_adjacent_turn_retains_suffix_and_second_commit():
             Emit(VADEvent.SPEECH_STARTED, start2),
         ]
     )
-    session, sent, commits = make_session(vad)
+    adapter, commits = make_adapter(vad)
     second = make_pcm(1, 9000)
-    await append(session, make_pcm(1, 12000) + make_pcm(3) + second + make_pcm(1))
+    await append(adapter, make_pcm(1, 12000) + make_pcm(3) + second + make_pcm(1))
 
-    assert [e["type"] for e in sent] == BOUNDARY
+    assert kinds(adapter) == BOUNDARY
     assert vad.reset_calls == 0 and len(commits) == 1
     assert wav_samples(commits[0][1]) == stop1
-    assert session.buffer_origin_samples == stop1 and session.vad_origin_samples == 0
-    assert second in bytes(session.audio_buffer.buf)
+    assert adapter.buffer_origin_samples == stop1 and adapter.vad_origin_samples == 0
+    assert second in bytes(adapter.audio_buffer.buf)
 
-    started, stopped = by_type(sent, BOUNDARY[0]), by_type(sent, BOUNDARY[1])[0]
-    assert started[0]["audio_start_ms"] == 0
-    assert stopped["audio_end_ms"] == offsets_to_ms(stop1)
-    assert started[1]["audio_start_ms"] == offsets_to_ms(start2)
-    assert (
-        started[0]["audio_start_ms"]
-        < stopped["audio_end_ms"]
-        < started[1]["audio_start_ms"]
-    )
+    started = [e for e in speech_events(adapter) if isinstance(e, SpeechStarted)]
+    stopped = [e for e in speech_events(adapter) if isinstance(e, SpeechStopped)][0]
+    assert started[0].audio_start_ms == 0
+    assert stopped.audio_end_ms == offsets_to_ms(stop1)
+    assert started[1].audio_start_ms == offsets_to_ms(start2)
 
     vad.emits = [Emit(VADEvent.SPEECH_STOPPED, stop2)]
-    await append(session, make_pcm(1))
-    committed = by_type(sent, BOUNDARY[2])
-    assert len(committed) == len(commits) == 2
-    assert committed[0]["item_id"] != committed[1]["item_id"]
+    await append(adapter, make_pcm(1))
+    assert len(commits) == 2
+    assert commits[0][0] != commits[1][0]
     assert wav_samples(commits[1][1]) == stop2 - start2
-    assert session.buffer_origin_samples == stop2 and vad.reset_calls == 0
-    await stop(session)
+    assert adapter.buffer_origin_samples == stop2 and vad.reset_calls == 0
+    await stop(adapter)
 
 
 @pytest.fixture
@@ -188,38 +181,31 @@ async def test_silero_silence_threshold_across_appends(deterministic_vad_frames)
     """Silence threshold can accumulate across client appends (network streaming)."""
     first = speechish(5, seed=0)
     second = speechish(5, seed=1)
-    session, sent, commits = make_session()
+    adapter, commits = make_adapter()
     reset_calls = 0
-    orig_reset = session.vad.reset
+    orig_reset = adapter.vad.reset
 
     def counting_reset() -> None:
         nonlocal reset_calls
         reset_calls += 1
         orig_reset()
 
-    session.vad.reset = counting_reset  # type: ignore[method-assign]
+    adapter.vad.reset = counting_reset  # type: ignore[method-assign]
 
-    await append(session, first + make_pcm(15))
-    assert [e["type"] for e in sent] == [BOUNDARY[0]]
+    await append(adapter, first + make_pcm(15))
+    assert kinds(adapter) == [BOUNDARY[0]]
     assert commits == [] and reset_calls == 0
 
-    await append(session, make_pcm(1) + second)
-    assert [e["type"] for e in sent] == BOUNDARY
+    await append(adapter, make_pcm(1) + second)
+    assert kinds(adapter) == BOUNDARY
     assert len(commits) == 1 and reset_calls == 0
-    assert session.vad_origin_samples == 0
-    assert second in bytes(session.audio_buffer.buf)
+    assert adapter.vad_origin_samples == 0
+    assert second in bytes(adapter.audio_buffer.buf)
 
-    started, stopped = by_type(sent, BOUNDARY[0]), by_type(sent, BOUNDARY[1])[0]
-    assert (
-        started[0]["audio_start_ms"]
-        < stopped["audio_end_ms"]
-        < started[1]["audio_start_ms"]
-    )
-
-    await append(session, make_pcm(16))
+    await append(adapter, make_pcm(16))
     assert len(commits) == 2 and reset_calls == 0
     assert second in wav_pcm(commits[1][1])
-    await stop(session)
+    await stop(adapter)
 
 
 def test_vad_streams_share_one_silero_session_but_not_its_state(
@@ -265,36 +251,34 @@ async def test_empty_append_does_not_advance_after_partial_commit(
 ):
     """Empty append must not re-feed retained suffix through VAD."""
     second = speechish(5, seed=1)
-    session, sent, commits = make_session()
-    await append(session, speechish(5, seed=0) + make_pcm(16) + second)
+    adapter, commits = make_adapter()
+    await append(adapter, speechish(5, seed=0) + make_pcm(16) + second)
 
-    assert [e["type"] for e in sent] == BOUNDARY and len(commits) == 1
-    assert not session.audio_buffer.is_empty()
-    samples_before = session.vad.samples_consumed
-    origin_before = session.buffer_origin_samples
-    retained = bytes(session.audio_buffer.buf)
+    assert kinds(adapter) == BOUNDARY and len(commits) == 1
+    assert not adapter.audio_buffer.is_empty()
+    samples_before = adapter.vad.samples_consumed
+    origin_before = adapter.buffer_origin_samples
+    retained = bytes(adapter.audio_buffer.buf)
 
-    await append(session, b"")
+    await append(adapter, b"")
 
-    assert session.vad.samples_consumed == samples_before
-    assert session.buffer_origin_samples == origin_before
-    assert bytes(session.audio_buffer.buf) == retained
+    assert adapter.vad.samples_consumed == samples_before
+    assert adapter.buffer_origin_samples == origin_before
+    assert bytes(adapter.audio_buffer.buf) == retained
     assert len(commits) == 1
-    await stop(session)
+    await stop(adapter)
 
 
 @pytest.mark.asyncio
 async def test_clear_resets_vad_timeline():
     vad = FakeVAD([])
-    session, sent, _ = make_session(vad)
-    session.audio_buffer.append_b64(b64(make_pcm(2, 1000)))
-    await session.handle_audio_clear(
-        InputAudioBufferClear(type="input_audio_buffer.clear")
-    )
-    assert session.audio_buffer.is_empty()
+    adapter, _ = make_adapter(vad)
+    adapter.audio_buffer.append_bytes(make_pcm(2, 1000))
+    assert await adapter.clear() == 0
+    assert adapter.audio_buffer.is_empty()
     assert (
-        session.buffer_origin_samples
-        == session.vad_origin_samples
+        adapter.buffer_origin_samples
+        == adapter.vad_origin_samples
         == 2 * VAD_FRAME_SAMPLES
     )
-    assert vad.reset_calls == 1 and sent[-1]["type"] == "input_audio_buffer.cleared"
+    assert vad.reset_calls == 1

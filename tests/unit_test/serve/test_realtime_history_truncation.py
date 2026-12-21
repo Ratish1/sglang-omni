@@ -3,14 +3,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from typing import Literal
 
 import pytest
 
 from sglang_omni.audio.vad import Emit, VADEvent
 from sglang_omni.client.types import CompletionStreamChunk
-from sglang_omni.serve.realtime import session as session_module
-from tests.unit_test.serve.test_realtime_barge_in import make_chunk, make_session
+from sglang_omni.serve.realtime import completion_turns
+from sglang_omni.serve.realtime.types import ProtocolError
+from tests.unit_test.serve.test_realtime_barge_in import make_adapter, make_chunk
 
 
 def make_assistant_item_id(events: list[dict]) -> str:
@@ -31,12 +31,12 @@ def response_stream() -> AsyncIterator[CompletionStreamChunk]:
 def test_cancelled_assistant_item_tombstones_are_bounded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    session, _, _ = make_session(monkeypatch, [])
+    adapter, _, _ = make_adapter(monkeypatch, [])
 
     for index in range(65):
-        session.remember_cancelled_assistant_item(f"assistant-{index}")
+        adapter.remember_cancelled_assistant_item(f"assistant-{index}")
 
-    assert list(session.cancelled_assistant_item_ids) == [
+    assert list(adapter.cancelled_assistant_item_ids) == [
         f"assistant-{index}" for index in range(1, 65)
     ]
 
@@ -54,32 +54,17 @@ async def test_truncate_before_history_append_omits_pending_assistant(
         yield make_chunk(text="question")
         yield make_chunk(finish_reason="stop")
 
-    session, websocket, _ = make_session(monkeypatch, [response_stream, transcription])
-    turn = asyncio.create_task(session.run_turn("user-item", "audio"))
+    adapter, recorder, _ = make_adapter(monkeypatch, [response_stream, transcription])
+    turn = asyncio.create_task(adapter.run_turn("user-item", "audio"))
     await transcription_started.wait()
-    assistant_item_id = make_assistant_item_id(websocket.events)
 
-    await session.dispatch(
-        {
-            "type": "conversation.item.truncate",
-            "item_id": assistant_item_id,
-            "content_index": 0,
-            "audio_end_ms": 240,
-        }
-    )
+    await adapter.truncate(make_assistant_item_id(recorder.events), 240)
     release_transcription.set()
     await turn
 
-    assert [(item.role, item.text) for item in session.conversation] == [
+    assert [(item.role, item.text) for item in adapter.conversation] == [
         ("user", "question")
     ]
-    truncated = next(
-        event
-        for event in websocket.events
-        if event["type"] == "conversation.item.truncated"
-    )
-    assert truncated["item_id"] == assistant_item_id
-    assert truncated["audio_end_ms"] == 240
 
 
 @pytest.mark.asyncio
@@ -90,26 +75,18 @@ async def test_truncate_after_history_append_removes_recorded_assistant(
         yield make_chunk(text="question")
         yield make_chunk(finish_reason="stop")
 
-    session, websocket, _ = make_session(monkeypatch, [response_stream, transcription])
-    await session.run_turn("user-item", "audio")
-    assistant_item_id = make_assistant_item_id(websocket.events)
+    adapter, recorder, _ = make_adapter(monkeypatch, [response_stream, transcription])
+    await adapter.run_turn("user-item", "audio")
 
-    await session.dispatch(
-        {
-            "type": "conversation.item.truncate",
-            "item_id": assistant_item_id,
-            "content_index": 0,
-            "audio_end_ms": 400,
-        }
-    )
+    await adapter.truncate(make_assistant_item_id(recorder.events), 400)
 
-    assert [(item.role, item.text) for item in session.conversation] == [
+    assert [(item.role, item.text) for item in adapter.conversation] == [
         ("user", "question")
     ]
 
 
 @pytest.mark.asyncio
-async def test_truncate_after_cancelled_response_is_acknowledged(
+async def test_truncate_after_cancelled_response_is_accepted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A late truncate is a no-op after cancellation already omitted the item."""
@@ -129,92 +106,53 @@ async def test_truncate_after_cancelled_response_is_acknowledged(
         yield make_chunk(text="question")
         yield make_chunk(finish_reason="stop")
 
-    session, websocket, _ = make_session(monkeypatch, [response, transcription])
-    turn = asyncio.create_task(session.run_turn("user-item", "audio"))
+    adapter, recorder, _ = make_adapter(monkeypatch, [response, transcription])
+    turn = asyncio.create_task(adapter.run_turn("user-item", "audio"))
     await response_started.wait()
-    await session.handle_vad_emit(Emit(VADEvent.SPEECH_STARTED, 0))
+    await adapter.handle_vad_emit(Emit(VADEvent.SPEECH_STARTED, 0))
     await transcription_started.wait()
 
-    assistant_item_id = make_assistant_item_id(websocket.events)
-    event_count = len(websocket.events)
-    await session.dispatch(
-        {
-            "type": "conversation.item.truncate",
-            "item_id": assistant_item_id,
-            "content_index": 0,
-            "audio_end_ms": 10,
-        }
-    )
-    truncate_events = websocket.events[event_count:]
+    await adapter.truncate(make_assistant_item_id(recorder.events), 10)
 
     release_transcription.set()
     await turn
-
-    assert [event["type"] for event in truncate_events] == [
-        "conversation.item.truncated"
-    ]
-    assert [(item.role, item.text) for item in session.conversation] == [
+    assert [(item.role, item.text) for item in adapter.conversation] == [
         ("user", "question")
     ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("item_id", "content_index", "expected_code"),
-    [
-        ("missing-item", 0, "item_not_found"),
-        ("assistant-item", 1, "invalid_content_index"),
-    ],
-)
-async def test_invalid_truncate_does_not_mutate_history(
-    item_id: str,
-    content_index: int,
-    expected_code: str,
+async def test_unknown_truncate_item_does_not_mutate_history(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def transcription() -> AsyncIterator[CompletionStreamChunk]:
         yield make_chunk(text="question")
         yield make_chunk(finish_reason="stop")
 
-    session, websocket, _ = make_session(monkeypatch, [response_stream, transcription])
-    await session.run_turn("user-item", "audio")
-    assistant_item_id = make_assistant_item_id(websocket.events)
-    if item_id == "assistant-item":
-        item_id = assistant_item_id
-    history_before = list(session.conversation)
+    adapter, _, _ = make_adapter(monkeypatch, [response_stream, transcription])
+    await adapter.run_turn("user-item", "audio")
+    history_before = list(adapter.conversation)
 
-    await session.dispatch(
-        {
-            "type": "conversation.item.truncate",
-            "item_id": item_id,
-            "content_index": content_index,
-            "audio_end_ms": 10,
-        }
-    )
+    with pytest.raises(ProtocolError) as error:
+        await adapter.truncate("missing-item", 10)
 
-    assert session.conversation == history_before
-    error = next(
-        event for event in reversed(websocket.events) if event["type"] == "error"
-    )
-    assert error["error"]["code"] == expected_code
+    assert error.value.code == "item_not_found"
+    assert adapter.conversation == history_before
 
 
-@pytest.mark.parametrize(
-    ("response_token_cap", "response_max_new_tokens"), [(8, 8), ("inf", None)]
-)
+@pytest.mark.parametrize(("response_token_cap"), [8, None])
 def test_transcription_pass_has_its_own_token_cap(
     monkeypatch: pytest.MonkeyPatch,
-    response_token_cap: int | Literal["inf"],
-    response_max_new_tokens: int | None,
+    response_token_cap: int | None,
 ) -> None:
-    session, _, _ = make_session(monkeypatch, [])
-    session.session_object.max_response_output_tokens = response_token_cap
+    adapter, _, _ = make_adapter(monkeypatch, [])
+    adapter.max_new_tokens = response_token_cap
 
-    response_request = session.build_response_request("audio")
-    transcription_request = session.build_transcription_request("audio")
+    response_request = adapter.build_response_request("audio")
+    transcription_request = adapter.build_transcription_request("audio")
 
-    assert response_request.sampling.max_new_tokens == response_max_new_tokens
+    assert response_request.sampling.max_new_tokens == response_token_cap
     assert (
         transcription_request.sampling.max_new_tokens
-        == session_module.TRANSCRIPTION_MAX_NEW_TOKENS
+        == completion_turns.TRANSCRIPTION_MAX_NEW_TOKENS
     )

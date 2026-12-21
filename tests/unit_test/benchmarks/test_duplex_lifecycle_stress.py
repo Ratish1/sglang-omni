@@ -47,9 +47,6 @@ from benchmarks.duplex.lifecycle_stress.session_client import (
     take_slot,
 )
 from benchmarks.duplex.lifecycle_stress.summary import WARMUP_CYCLES, summarize
-from sglang_omni.audio import smart_turn as smart_turn_module
-from sglang_omni.serve.realtime import session as session_module
-from sglang_omni.serve.realtime import turn_detector as turn_detector_module
 
 CLEANUP_WAIT_S = 5.0
 PACKETS_PER_SESSION = 2
@@ -943,49 +940,6 @@ def test_the_process_tree_holds_a_child_this_process_started() -> None:
         child.wait()
     assert tree[0] == os.getpid()
     assert child.pid in tree
-
-
-@pytest.fixture
-def restored_legacy_modules(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The legacy mock replaces these module attributes; registering them restores the real ones after the test."""
-    monkeypatch.setattr(session_module, "StreamingVAD", session_module.StreamingVAD)
-    monkeypatch.setattr(
-        turn_detector_module, "StreamingVAD", turn_detector_module.StreamingVAD
-    )
-    monkeypatch.setattr(
-        smart_turn_module, "load_smart_turn", smart_turn_module.load_smart_turn
-    )
-
-
-def test_the_idle_scenario_is_refused_on_the_legacy_protocol(
-    tmp_path: Path, restored_legacy_modules: None
-) -> None:
-    """The legacy server publishes no idle limits, so an expiry could not be told from an early close; the run has to say so before it opens a session."""
-    with pytest.raises(ValueError, match="native protocol"):
-        asyncio.run(
-            stress_against_mock(
-                MockSettings(protocol="legacy"),
-                tmp_path,
-                scenario="idle",
-                leave_style="close_frame",
-                idle_point="open",
-            )
-        )
-
-
-def test_legacy_sessions_close_with_a_frame_and_are_released(
-    tmp_path: Path, restored_legacy_modules: None
-) -> None:
-    """The legacy protocol has no session.close and no connection cap; a close frame is its goodbye."""
-    samples = asyncio.run(
-        stress_against_mock(
-            MockSettings(protocol="legacy"), tmp_path, leave_style="close_frame"
-        )
-    )
-    summary = summarize(samples)
-    assert summary.session_outcomes == {"completed": 2}
-    assert summary.sessions_left == 0
-    assert summary.unmeasured_checks == ["slots_recovered"]
 
 
 def test_summary_fails_on_leftover_sessions_and_measures_growth_after_warmup() -> None:

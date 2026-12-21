@@ -2,33 +2,15 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import json
-from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from starlette.websockets import WebSocketState
 
 from sglang_omni.audio.vad import Emit, VADEvent
-from sglang_omni.serve.realtime import session as session_module
-from sglang_omni.serve.realtime.events import InputAudioBufferAppend
-from sglang_omni.serve.realtime.session import RealtimeSession
-
-
-class RecordingWebSocket:
-    application_state = WebSocketState.CONNECTED
-    client_state = WebSocketState.CONNECTED
-
-    def __init__(self) -> None:
-        self.events: list[dict[str, Any]] = []
-
-    async def send_text(self, payload: str) -> None:
-        self.events.append(json.loads(payload))
-
-    async def close(self) -> None:
-        self.application_state = WebSocketState.DISCONNECTED
-        self.client_state = WebSocketState.DISCONNECTED
+from sglang_omni.serve.realtime import completion_turns
+from sglang_omni.serve.realtime.completion_turns import CompletionTurnAdapter
+from sglang_omni.serve.realtime.output import SpeechStarted, SpeechStopped
+from sglang_omni.serve.realtime.types import Unit
 
 
 class StopStartVAD:
@@ -50,50 +32,37 @@ async def test_stop_then_start_in_one_append_retains_the_next_utterance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     vad = StopStartVAD()
-    monkeypatch.setattr(session_module, "StreamingVAD", lambda config: vad)
-    websocket = RecordingWebSocket()
-    session = RealtimeSession(
-        websocket,  # type: ignore[arg-type]
-        client=object(),  # type: ignore[arg-type]
+    monkeypatch.setattr(completion_turns, "StreamingVAD", lambda config: vad)
+    adapter = CompletionTurnAdapter(
+        object(),  # type: ignore[arg-type]
         model_name="qwen3-omni",
-        supports_audio_output=True,
+        smart_turn_model=None,
     )
-    session.session_object.modalities = ["text", "audio"]
-    session.utterance_start_byte = 0
-    session.utterance_item_id = "first-item"
+    adapter.queue.wake = asyncio.Event()
+    adapter.output_modalities = ("text", "audio")
+    adapter.utterance_start_byte = 0
+    adapter.utterance_item_id = "first-item"
     response_started = asyncio.Event()
 
     async def run_turn(_item_id: str, payload: str) -> None:
         response_started.set()
 
-    session.run_turn = AsyncMock(side_effect=run_turn)  # type: ignore[method-assign]
+    adapter.run_turn = AsyncMock(side_effect=run_turn)  # type: ignore[method-assign]
     pcm = bytes(4096)
 
-    await session.handle_audio_append(
-        InputAudioBufferAppend(
-            type="input_audio_buffer.append",
-            audio=base64.b64encode(pcm).decode(),
-        )
-    )
+    await adapter.process(Unit(0, 0, pcm, len(pcm) // 2))
 
-    assert session.audio_buffer.num_bytes == 3072
-    assert session.buffer_origin_samples == 512
+    assert adapter.audio_buffer.num_bytes == 3072
+    assert adapter.buffer_origin_samples == 512
     assert vad.reset_calls == 0
-    assert session.utterance_start_byte == 1024
-    assert not session.speech_idle.is_set()
-    stopped = next(
-        event
-        for event in websocket.events
-        if event["type"] == "input_audio_buffer.speech_stopped"
-    )
-    started = next(
-        event
-        for event in websocket.events
-        if event["type"] == "input_audio_buffer.speech_started"
-    )
-    assert stopped["audio_end_ms"] == 32
-    assert started["audio_start_ms"] == 64
+    assert adapter.utterance_start_byte == 1024
+    assert not adapter.speech_idle.is_set()
+    events = [event for event, _ in adapter.queue.items]
+    stopped = next(event for event in events if isinstance(event, SpeechStopped))
+    started = next(event for event in events if isinstance(event, SpeechStarted))
+    assert stopped.audio_end_ms == 32
+    assert started.audio_start_ms == 64
 
-    await session.handle_vad_emit(Emit(VADEvent.SPEECH_STOPPED, 1536))
+    await adapter.handle_vad_emit(Emit(VADEvent.SPEECH_STOPPED, 1536))
     await asyncio.wait_for(response_started.wait(), 1)
-    await session.teardown()
+    await adapter.close()

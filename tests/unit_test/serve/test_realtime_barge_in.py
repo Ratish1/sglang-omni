@@ -2,18 +2,21 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from starlette.websockets import WebSocketState
 
 from sglang_omni.audio.vad import Emit, VADEvent
 from sglang_omni.client.types import CompletionStreamChunk
-from sglang_omni.serve.realtime import session as session_module
-from sglang_omni.serve.realtime.session import RealtimeSession
+from sglang_omni.serve.realtime import completion_turns
+from sglang_omni.serve.realtime.completion_turns import CompletionTurnAdapter
+from sglang_omni.serve.realtime.output import (
+    AudioFinished,
+    ResponseFinished,
+    TextFinished,
+)
 
 
 class FakeVAD:
@@ -22,19 +25,34 @@ class FakeVAD:
     def reset(self) -> None: ...
 
 
-class RecordingWebSocket:
-    application_state = WebSocketState.CONNECTED
-    client_state = WebSocketState.CONNECTED
+class Recorder:
+    """The adapter's closing events under their wire names."""
 
-    def __init__(self) -> None:
-        self.events: list[dict[str, Any]] = []
+    def __init__(self, adapter: CompletionTurnAdapter) -> None:
+        self.adapter = adapter
 
-    async def send_text(self, payload: str) -> None:
-        self.events.append(json.loads(payload))
-
-    async def close(self) -> None:
-        self.application_state = WebSocketState.DISCONNECTED
-        self.client_state = WebSocketState.DISCONNECTED
+    @property
+    def events(self) -> list[dict[str, Any]]:
+        events: list[dict[str, Any]] = []
+        for event, _ in self.adapter.queue.items:
+            if isinstance(event, TextFinished):
+                events.append({"type": "response.output_text.done"})
+            elif isinstance(event, AudioFinished):
+                events.append({"type": "response.output_audio.done"})
+            elif isinstance(event, ResponseFinished):
+                events.append(
+                    {
+                        "type": "response.done",
+                        "response": {
+                            "status": event.status,
+                            "status_details": {"reason": event.reason},
+                            "output": [{"id": event.item_id}],
+                        },
+                    }
+                )
+            else:
+                pass
+        return events
 
 
 StreamFactory = Callable[[], AsyncIterator[CompletionStreamChunk]]
@@ -73,20 +91,19 @@ def make_chunk(
     )
 
 
-def make_session(
+def make_adapter(
     monkeypatch: pytest.MonkeyPatch, streams: list[StreamFactory]
-) -> tuple[RealtimeSession, RecordingWebSocket, ScriptedClient]:
-    monkeypatch.setattr(session_module, "StreamingVAD", FakeVAD)
-    websocket = RecordingWebSocket()
+) -> tuple[CompletionTurnAdapter, Recorder, ScriptedClient]:
+    monkeypatch.setattr(completion_turns, "StreamingVAD", FakeVAD)
     client = ScriptedClient(streams)
-    session = RealtimeSession(
-        websocket,  # type: ignore[arg-type]
-        client=client,  # type: ignore[arg-type]
+    adapter = CompletionTurnAdapter(
+        client,  # type: ignore[arg-type]
         model_name="qwen3-omni",
-        supports_audio_output=True,
+        smart_turn_model=None,
     )
-    session.session_object.modalities = ["text", "audio"]
-    return session, websocket, client
+    adapter.queue.wake = asyncio.Event()
+    adapter.output_modalities = ("text", "audio")
+    return adapter, Recorder(adapter), client
 
 
 @pytest.mark.asyncio
@@ -112,7 +129,7 @@ async def test_abort_finishes_before_transcription_and_omits_cancelled_history(
         yield make_chunk(text="original question")
         yield make_chunk(finish_reason="stop")
 
-    session, websocket, client = make_session(monkeypatch, [response, transcription])
+    adapter, recorder, client = make_adapter(monkeypatch, [response, transcription])
 
     async def abort() -> None:
         abort_started.set()
@@ -120,10 +137,10 @@ async def test_abort_finishes_before_transcription_and_omits_cancelled_history(
         abort_done.set()
 
     client.abort_hook = abort
-    turn = asyncio.create_task(session.run_turn("item-user", "audio"))
+    turn = asyncio.create_task(adapter.run_turn("item-user", "audio"))
     await response_started.wait()
     cancel = asyncio.create_task(
-        session.handle_vad_emit(Emit(VADEvent.SPEECH_STARTED, 0))
+        adapter.handle_vad_emit(Emit(VADEvent.SPEECH_STARTED, 0))
     )
     await abort_started.wait()
     await asyncio.sleep(0)
@@ -134,13 +151,13 @@ async def test_abort_finishes_before_transcription_and_omits_cancelled_history(
     await turn
 
     assert dispatch_returned_before_abort
-    assert [item.text for item in session.conversation] == ["original question"]
-    types = [event["type"] for event in websocket.events]
-    assert types.count("response.text.done") == 1
-    assert types.count("response.audio.done") == 1
+    assert [item.text for item in adapter.conversation] == ["original question"]
+    types = [event["type"] for event in recorder.events]
+    assert types.count("response.output_text.done") == 1
+    assert types.count("response.output_audio.done") == 1
     assert types.count("response.done") == 1
     response = next(
-        e["response"] for e in websocket.events if e["type"] == "response.done"
+        e["response"] for e in recorder.events if e["type"] == "response.done"
     )
     assert response["status_details"]["reason"] == "turn_detected"
 
@@ -165,15 +182,15 @@ async def test_failed_abort_cancels_local_response_before_transcription(
         yield make_chunk(text="original question")
         yield make_chunk(finish_reason="stop")
 
-    session, websocket, client = make_session(monkeypatch, [response, transcription])
+    adapter, recorder, client = make_adapter(monkeypatch, [response, transcription])
 
     async def abort() -> None:
         raise RuntimeError("abort failed")
 
     client.abort_hook = abort
-    turn = asyncio.create_task(session.run_turn("item-user", "audio"))
+    turn = asyncio.create_task(adapter.run_turn("item-user", "audio"))
     await response_started.wait()
-    await session.dispatch({"type": "response.cancel"})
+    await adapter.cancel()
 
     try:
         await asyncio.wait_for(transcription_started.wait(), 0.05)
@@ -181,7 +198,7 @@ async def test_failed_abort_cancels_local_response_before_transcription(
     except TimeoutError:
         transcription_started_before_stream_end = False
     terminal_count_before_stream_end = sum(
-        event["type"] == "response.done" for event in websocket.events
+        event["type"] == "response.done" for event in recorder.events
     )
 
     release_response.set()
@@ -191,7 +208,7 @@ async def test_failed_abort_cancels_local_response_before_transcription(
     assert terminal_count_before_stream_end == 1
     response_done = next(
         event["response"]
-        for event in websocket.events
+        for event in recorder.events
         if event["type"] == "response.done"
     )
     assert response_done["status_details"]["reason"] == "client_cancelled"
@@ -216,11 +233,11 @@ async def test_response_cancel_during_transcription_is_a_noop(
         yield make_chunk(text="question")
         yield make_chunk(finish_reason="stop")
 
-    session, _, client = make_session(monkeypatch, [response, transcription])
-    turn = asyncio.create_task(session.run_turn("item-user", "audio"))
+    adapter, _, client = make_adapter(monkeypatch, [response, transcription])
+    turn = asyncio.create_task(adapter.run_turn("item-user", "audio"))
     await transcription_started.wait()
 
-    await session.dispatch({"type": "response.cancel"})
+    await adapter.cancel()
 
     assert client.aborted == []
     release_transcription.set()
@@ -231,37 +248,37 @@ async def test_response_cancel_during_transcription_is_a_noop(
 async def test_speech_blocks_queued_response_until_speech_stops(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    session, _, _ = make_session(monkeypatch, [])
+    adapter, _, _ = make_adapter(monkeypatch, [])
     response_started = asyncio.Event()
 
     async def run_turn(_item_id: str, _audio: str) -> None:
         response_started.set()
 
-    session.run_turn = AsyncMock(side_effect=run_turn)  # type: ignore[method-assign]
-    await session.handle_vad_emit(Emit(VADEvent.SPEECH_STARTED, 0))
-    await session.response_queue.put(("queued", "audio"))
-    session.queue_drainer = asyncio.create_task(session.drain_queue())
+    adapter.run_turn = AsyncMock(side_effect=run_turn)  # type: ignore[method-assign]
+    await adapter.handle_vad_emit(Emit(VADEvent.SPEECH_STARTED, 0))
+    await adapter.response_queue.put(("queued", "audio"))
+    adapter.queue_drainer = asyncio.create_task(adapter.drain_queue())
     await asyncio.sleep(0)
-    session.run_turn.assert_not_awaited()
+    adapter.run_turn.assert_not_awaited()
 
-    await session.handle_vad_emit(Emit(VADEvent.SPEECH_STOPPED, 0))
+    await adapter.handle_vad_emit(Emit(VADEvent.SPEECH_STOPPED, 0))
     await asyncio.wait_for(response_started.wait(), 1)
-    session.run_turn.assert_awaited_once_with("queued", "audio")
-    await session.teardown()
+    adapter.run_turn.assert_awaited_once_with("queued", "audio")
+    await adapter.close()
 
 
 @pytest.mark.asyncio
 async def test_pending_response_is_cancelled_before_stream_start(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    session, websocket, client = make_session(monkeypatch, [])
-    session.response_start_pending = True
-    await session.handle_vad_emit(Emit(VADEvent.SPEECH_STARTED, 0))
+    adapter, recorder, client = make_adapter(monkeypatch, [])
+    adapter.response_start_pending = True
+    await adapter.handle_vad_emit(Emit(VADEvent.SPEECH_STARTED, 0))
 
-    assert (await session.run_response("audio")).text == ""
+    assert (await adapter.run_response("audio")).text == ""
     assert client.requests == []
     response = next(
-        e["response"] for e in websocket.events if e["type"] == "response.done"
+        e["response"] for e in recorder.events if e["type"] == "response.done"
     )
     assert response["status_details"]["reason"] == "turn_detected"
 
@@ -277,13 +294,13 @@ async def test_teardown_cancels_turn_without_starting_transcription(
         await asyncio.Event().wait()
         yield make_chunk()
 
-    session, _, client = make_session(monkeypatch, [response])
-    turn = asyncio.create_task(session.run_turn("item-user", "audio"))
-    session.active_task = turn
+    adapter, _, client = make_adapter(monkeypatch, [response])
+    turn = asyncio.create_task(adapter.run_turn("item-user", "audio"))
+    adapter.active_task = turn
     await response_started.wait()
 
-    await session.teardown()
+    await adapter.close()
 
     assert turn.cancelled()
     assert len(client.requests) == 1
-    assert session.conversation == []
+    assert adapter.conversation == []
