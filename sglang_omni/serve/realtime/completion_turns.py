@@ -241,6 +241,18 @@ class CompletionTurnAdapter(InteractionAdapter):
                 raise ProtocolError(
                     "invalid_request", str(exc), "session.audio.input.turn_detection"
                 ) from exc
+            except Exception as exc:
+                asyncio.get_running_loop().call_exception_handler(
+                    {
+                        "message": "Realtime turn detector initialization failed",
+                        "exception": exc,
+                    }
+                )
+                raise ProtocolError(
+                    "turn_detection_initialization_failed",
+                    "The requested turn detector could not be initialized.",
+                    "session.audio.input.turn_detection",
+                ) from exc
         sampling = config.get("sglang", {}).get("sampling") or {}
         self.instructions = config.get("instructions") or DEFAULT_INSTRUCTIONS
         self.output_modalities = tuple(config.get("output_modalities") or ("text",))
