@@ -404,3 +404,135 @@ async def test_unknown_truncate_item_is_refused() -> None:
     with pytest.raises(ProtocolError) as error:
         await adapter.truncate("item_missing", 0.0)
     assert error.value.code == "item_not_found"
+
+
+async def open_adapter(
+    monkeypatch: pytest.MonkeyPatch, streams: list[StreamFactory]
+) -> CompletionTurnAdapter:
+    monkeypatch.setattr(completion_turns, "StreamingVAD", ScriptedVAD)
+    adapter = CompletionTurnAdapter(
+        RecordingClient(streams),  # type: ignore[arg-type]
+        model_name="qwen3-omni",
+        smart_turn_model=None,
+    )
+    await adapter.open("sess", {"output_modalities": ["text"]}, asyncio.Event())
+    return adapter
+
+
+def read_position(adapter: CompletionTurnAdapter, unit: Unit) -> int | None:
+    return next(
+        (
+            index
+            for index, (event, owner) in enumerate(adapter.queue.items)
+            if isinstance(event, UnitRead) and owner is unit
+        ),
+        None,
+    )
+
+
+def finished_position(adapter: CompletionTurnAdapter) -> int:
+    return next(
+        index
+        for index, (event, _) in enumerate(adapter.queue.items)
+        if isinstance(event, ResponseFinished)
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_last_unit_is_read_after_the_reply_in_flight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ScriptedVAD.script = [
+        [Emit(VADEvent.SPEECH_STARTED, 0)],
+        [Emit(VADEvent.SPEECH_STOPPED, 1024)],
+    ]
+    streaming = asyncio.Event()
+    hold = asyncio.Event()
+
+    async def reply() -> AsyncIterator[CompletionStreamChunk]:
+        yield chunk(text="Answer")
+        streaming.set()
+        await hold.wait()
+        yield chunk(finish_reason="stop")
+
+    async def transcript() -> AsyncIterator[CompletionStreamChunk]:
+        yield chunk(text="question", finish_reason="stop")
+
+    adapter = await open_adapter(monkeypatch, [reply, transcript])
+    await adapter.process(Unit(0, 0, PCM, 1024))
+    await adapter.process(Unit(1, 1024, PCM, 1024))
+    await asyncio.wait_for(streaming.wait(), 5)
+    last = Unit(2, 2048, b"", 0, eos=True)
+    await adapter.process(last)
+    await asyncio.sleep(0)
+    assert read_position(adapter, last) is None
+    hold.set()
+    await asyncio.wait_for(adapter.input_end_task, 5)
+    last_read = read_position(adapter, last)
+    assert last_read is not None and finished_position(adapter) < last_read
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_an_utterance_open_at_the_input_end_is_answered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ScriptedVAD.script = [[Emit(VADEvent.SPEECH_STARTED, 0)]]
+
+    async def reply() -> AsyncIterator[CompletionStreamChunk]:
+        yield chunk(text="Answer", finish_reason="stop")
+
+    async def transcript() -> AsyncIterator[CompletionStreamChunk]:
+        yield chunk(text="question", finish_reason="stop")
+
+    adapter = await open_adapter(monkeypatch, [reply, transcript])
+    await adapter.process(Unit(0, 0, PCM, 1024))
+    last = Unit(1, 1024, b"", 0, eos=True)
+    await adapter.process(last)
+    await asyncio.wait_for(adapter.input_end_task, 5)
+    assert adapter_trace(adapter)[:6] == [
+        ("speech_started", 0),
+        ("speech_stopped", 64),
+        ("response_started",),
+        ("text_delta", "Answer"),
+        ("text_finished", "Answer"),
+        ("response_finished", "completed", "stop", "Answer", False),
+    ]
+    assert read_position(adapter, last) == len(adapter.queue.items) - 1
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_a_reply_open_at_close_is_ended_by_end_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ScriptedVAD.script = [
+        [Emit(VADEvent.SPEECH_STARTED, 0)],
+        [Emit(VADEvent.SPEECH_STOPPED, 1024)],
+    ]
+    streaming = asyncio.Event()
+
+    async def reply() -> AsyncIterator[CompletionStreamChunk]:
+        yield chunk(text="Answer")
+        streaming.set()
+        await asyncio.Event().wait()
+        yield chunk(finish_reason="stop")
+
+    adapter = await open_adapter(monkeypatch, [reply])
+    await adapter.process(Unit(0, 0, PCM, 1024))
+    await adapter.process(Unit(1, 1024, PCM, 1024))
+    await asyncio.wait_for(streaming.wait(), 5)
+    await adapter.close()
+    assert not any(
+        isinstance(event, ResponseFinished) for event, _ in adapter.queue.items
+    )
+    [finished] = [
+        event
+        for event in adapter.end_response("cancelled", "client_closed")
+        if isinstance(event, ResponseFinished)
+    ]
+    assert (finished.status, finished.reason, finished.text) == (
+        "cancelled",
+        "client_closed",
+        "Answer",
+    )

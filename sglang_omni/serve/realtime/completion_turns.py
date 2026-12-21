@@ -211,6 +211,7 @@ class CompletionTurnAdapter(InteractionAdapter):
         # The detector may end a turn while the pipeline still answers an earlier one, so turns wait here in order.
         self.response_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
         self.queue_drainer: asyncio.Task[None] | None = None
+        self.input_end_task: asyncio.Task[None] | None = None
 
     async def open(
         self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
@@ -286,8 +287,28 @@ class CompletionTurnAdapter(InteractionAdapter):
             self.trim_idle_audio()
         else:
             pass
-        self.queue.finish_unit(unit)
+        if unit.eos:
+            await self.end_input(unit)
+        else:
+            self.queue.finish_unit(unit)
         return unit.real_samples
+
+    async def end_input(self, unit: Unit) -> None:
+        """An utterance still open at the input's end is a turn, as if the detector heard its end; the last unit is read once every turn is answered, so the drain follows the answers."""
+        if self.utterance_start_byte is not None:
+            end_offset = (
+                self.buffer_origin_samples
+                + self.audio_buffer.num_samples
+                - self.vad_origin_samples
+            )
+            await self.handle_vad_emit(Emit(VADEvent.SPEECH_STOPPED, end_offset))
+        else:
+            pass
+        self.input_end_task = asyncio.create_task(self.read_input_end(unit))
+
+    async def read_input_end(self, unit: Unit) -> None:
+        await self.response_queue.join()
+        self.queue.finish_unit(unit)
 
     def trim_idle_audio(self) -> None:
         """While no utterance is open, keep only the audio a later one can start in: the detector's prefix padding and two frames it may not have read yet."""
@@ -486,19 +507,24 @@ class CompletionTurnAdapter(InteractionAdapter):
     async def drain_queue(self) -> None:
         while not self.closed:
             item_id, payload = await self.response_queue.get()
-            await self.speech_idle.wait()
-            if self.closed:
-                break
-            else:
-                pass
-            self.response_start_pending = True
             try:
-                self.active_task = asyncio.create_task(self.run_turn(item_id, payload))
-                await asyncio.gather(self.active_task, return_exceptions=True)
+                await self.speech_idle.wait()
+                if self.closed:
+                    break
+                else:
+                    pass
+                self.response_start_pending = True
+                try:
+                    self.active_task = asyncio.create_task(
+                        self.run_turn(item_id, payload)
+                    )
+                    await asyncio.gather(self.active_task, return_exceptions=True)
+                finally:
+                    self.active_task = None
+                    self.response_start_pending = False
+                    self.pending_response_cancel_reason = None
             finally:
-                self.active_task = None
-                self.response_start_pending = False
-                self.pending_response_cancel_reason = None
+                self.response_queue.task_done()
 
     async def run_turn(self, item_id: str, audio_payload: str) -> None:
         """The reply first, which the client hears; then the transcript, which fills the history."""
@@ -747,7 +773,8 @@ class CompletionTurnAdapter(InteractionAdapter):
                 retain_for_history = wants_audio
                 return ResponseOutput(item_id=response.item_id, text=response_text)
         except asyncio.CancelledError:
-            if not response.is_done:
+            # note (ratish): A reply open at close is ended by the runtime's end_response, after its reader has stopped.
+            if not response.is_done and not self.closed:
                 await self.claim_terminal(request_id)
                 self.put(
                     self.finish_response(
@@ -782,7 +809,7 @@ class CompletionTurnAdapter(InteractionAdapter):
             )
             return ResponseOutput(item_id=response.item_id, text="")
         finally:
-            if self.response is response:
+            if self.response is response and not self.closed:
                 self.response = None
             else:
                 pass
@@ -920,6 +947,7 @@ class CompletionTurnAdapter(InteractionAdapter):
         else:
             pass
         await self.cancel_and_abort(self.queue_drainer, None)
+        await self.cancel_and_abort(self.input_end_task, None)
         if self.queue.wake is not None:
             self.queue.wake.set()
         else:
