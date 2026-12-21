@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import dataclasses
 import hashlib
 import json
@@ -32,6 +33,20 @@ from tests.unit_test.fixtures.completion_turns_golden import GOLDEN
 
 StreamFactory = Callable[[], AsyncIterator[CompletionStreamChunk]]
 PCM = bytes(range(256)) * 8
+GA_TERMINALS = {
+    ("cancelled", "turn_detected"): ("cancelled", "interrupted"),
+    ("completed", "length"): ("incomplete", "max_output_tokens"),
+}
+
+
+def ga_golden(name: str) -> dict[str, Any]:
+    golden = copy.deepcopy(GOLDEN[name])
+    for entry in golden["trace"]:
+        if entry[0] == "response_finished":
+            entry[1:3] = GA_TERMINALS.get(tuple(entry[1:3]), tuple(entry[1:3]))
+        else:
+            pass
+    return golden
 
 
 class ScriptedVAD:
@@ -234,7 +249,7 @@ async def test_two_spoken_turns_match_the_recorded_connection(
         await settle(implementation, client, 4)
 
     result = await run_adapter(monkeypatch, two_turn_streams, scenario)
-    assert result == GOLDEN["two_spoken_turns"]
+    assert result == ga_golden("two_spoken_turns")
     assert result["history"] == [
         ["user", "hi"],
         ["assistant", "Hello there"],
@@ -294,8 +309,8 @@ async def test_barge_in_and_truncate_match_the_recorded_connection(
         await implementation.truncate(assistant.item_id, 120.0)
 
     result = await run_adapter(monkeypatch, streams, scenario)
-    assert result == GOLDEN["barge_in_and_truncate"]
-    assert ["response_finished", "cancelled", "turn_detected", "Long", True] in result[
+    assert result == ga_golden("barge_in_and_truncate")
+    assert ["response_finished", "cancelled", "interrupted", "Long", True] in result[
         "trace"
     ]
     assert result["history"] == [["user", "first"], ["user", "second"]]
@@ -341,7 +356,7 @@ async def test_failed_and_audio_missing_replies_match_the_recorded_connection(
 
     asyncio.get_running_loop().set_exception_handler(lambda loop, context: None)
     result = await run_adapter(monkeypatch, streams, scenario)
-    assert result == GOLDEN["failed_and_audio_missing"]
+    assert result == ga_golden("failed_and_audio_missing")
     statuses = [
         entry[1:3] for entry in result["trace"] if entry[0] == "response_finished"
     ]
@@ -374,7 +389,7 @@ async def test_text_only_session_matches_the_recorded_connection(
         await settle(implementation, implementation.client, 2)
 
     result = await run_adapter(monkeypatch, streams, scenario, modalities=("text",))
-    assert result == GOLDEN["text_only"]
+    assert result == ga_golden("text_only")
     assert result["requests"][0][-1] == "wav"
 
 

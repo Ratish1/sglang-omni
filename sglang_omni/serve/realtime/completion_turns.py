@@ -62,6 +62,8 @@ TRANSCRIPTION_PROMPT = (
 MAX_CANCELLED_ASSISTANT_ITEM_IDS = 64
 # note (Tianyao Wu): 10 tokens a second over the 60 s audio buffer cap; speech is 3-5.
 TRANSCRIPTION_MAX_NEW_TOKENS = 600
+# note (ratish): a reply the model stopped at its token budget ends incomplete, as the session bridge ends one.
+LENGTH_FINISH_REASON = "length"
 DEFAULT_TEMPERATURE = 0.8
 INPUT_SAMPLE_RATE_HZ = 16000
 
@@ -342,7 +344,7 @@ class CompletionTurnAdapter(InteractionAdapter):
                 self.response_start_pending and "audio" in self.output_modalities
             )
             if response_has_audio and interrupt_response:
-                await self.cancel_active_response("turn_detected")
+                await self.cancel_active_response("interrupted")
             else:
                 pass
         elif emit.event_type == VADEvent.SPEECH_STOPPED:
@@ -733,12 +735,13 @@ class CompletionTurnAdapter(InteractionAdapter):
                 )
                 return ResponseOutput(item_id=response.item_id, text="")
             else:
+                is_truncated = finish_reason == LENGTH_FINISH_REASON
                 self.put(
                     self.finish_response(
                         response,
                         include_audio=wants_audio,
-                        status="completed",
-                        reason=finish_reason,
+                        status="incomplete" if is_truncated else "completed",
+                        reason="max_output_tokens" if is_truncated else finish_reason,
                     )
                 )
                 retain_for_history = wants_audio

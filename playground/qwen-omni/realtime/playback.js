@@ -258,7 +258,7 @@
       const response = this.responseItems.get(responseId);
       const itemId = response ? response.itemId : null;
       const interrupted =
-        this.staleResponseIds.has(responseId) || reason === "turn_detected";
+        this.staleResponseIds.has(responseId) || reason === "interrupted";
       if (response) response.finished = true;
       if (responseId === this.activeResponseId) {
         this.activeResponseId = null;

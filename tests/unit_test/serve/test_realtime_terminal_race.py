@@ -63,7 +63,7 @@ async def test_completion_wins_if_cancel_arrives_after_the_stream_ends(
     await client.finished.wait()
     for _ in range(5):
         await asyncio.sleep(0)
-    cancel = asyncio.create_task(adapter.cancel_active_response("turn_detected"))
+    cancel = asyncio.create_task(adapter.cancel_active_response("interrupted"))
     await asyncio.sleep(0)
     adapter.response_state_lock.release()
 

@@ -159,7 +159,7 @@ async def test_abort_finishes_before_transcription_and_omits_cancelled_history(
     response = next(
         e["response"] for e in recorder.events if e["type"] == "response.done"
     )
-    assert response["status_details"]["reason"] == "turn_detected"
+    assert response["status_details"]["reason"] == "interrupted"
 
 
 @pytest.mark.asyncio
@@ -280,7 +280,7 @@ async def test_pending_response_is_cancelled_before_stream_start(
     response = next(
         e["response"] for e in recorder.events if e["type"] == "response.done"
     )
-    assert response["status_details"]["reason"] == "turn_detected"
+    assert response["status_details"]["reason"] == "interrupted"
 
 
 @pytest.mark.asyncio

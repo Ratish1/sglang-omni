@@ -121,7 +121,7 @@ node --test playground/qwen-omni/realtime/playback.test.js
   history. It removes the whole assistant transcript because audio and text are
   not aligned.
 - Automatic interruption ends with `response.done.status="cancelled"` and
-  reason `turn_detected`; explicit `response.cancel` uses `client_cancelled`.
+  reason `interrupted`; explicit `response.cancel` uses `client_cancelled`.
 - To opt out for a specific audio session, set:
 
   ```json

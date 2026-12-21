@@ -175,7 +175,7 @@ test("turn-detected terminal remains interrupted after pending state clears", ()
   turns.clearPendingInterruption();
   turns.beginResponse("response-a");
 
-  assert.deepEqual(turns.finishResponse("response-a", "turn_detected"), {
+  assert.deepEqual(turns.finishResponse("response-a", "interrupted"), {
     itemId: "item-a",
     interrupted: true,
   });
