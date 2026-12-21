@@ -48,8 +48,8 @@ from benchmarks.duplex.mpe.vad import SileroActivityConfig, SileroVadModel
 
 logger = logging.getLogger(__name__)
 
-RealtimeProtocolMode = Literal["native", "turn_based", "legacy"]
-RealtimeProtocolSelection = Literal["auto", "native", "turn_based", "legacy"]
+RealtimeProtocolMode = Literal["native", "turn_based"]
+RealtimeProtocolSelection = Literal["auto", "native", "turn_based"]
 
 DEFAULT_INPUT_SAMPLE_RATE_HZ = 16000
 DEFAULT_OUTPUT_SAMPLE_RATE_HZ = 24000
@@ -61,7 +61,6 @@ ADMISSION_BACKOFF_S = 0.25
 WEBSOCKET_SUPPORTS_PROXY: bool = (
     "proxy" in inspect.signature(websockets.connect).parameters
 )
-LEGACY_TAIL_WAIT_SECONDS = 1.0
 DEFAULT_SESSION_TIMEOUT_SECONDS = 420.0
 DEFAULT_MAX_PACING_LAG_SECONDS = 0.5
 HANDSHAKE_TIMEOUT_SECONDS = 30.0
@@ -123,26 +122,18 @@ def is_admission_rejection(event: dict[str, JsonValue]) -> bool:
     )
 
 
-def turn_detection_block(
-    session: JsonValue, protocol: RealtimeProtocolMode
-) -> dict[str, JsonValue] | None:
-    """Extract the turn_detection mapping from top-level legacy session or turn-based audio.input."""
+def turn_detection_block(session: JsonValue) -> dict[str, JsonValue] | None:
+    """Extract the turn_detection mapping from the session's audio.input."""
     fields = session if isinstance(session, dict) else {}
-    if protocol == "turn_based":
-        audio = fields.get("audio")
-        audio_input = audio.get("input") if isinstance(audio, dict) else None
-        fields = audio_input if isinstance(audio_input, dict) else {}
-    else:
-        pass
-    turn = fields.get("turn_detection")
+    audio = fields.get("audio")
+    audio_input = audio.get("input") if isinstance(audio, dict) else None
+    turn = audio_input.get("turn_detection") if isinstance(audio_input, dict) else None
     return turn if isinstance(turn, dict) else None
 
 
-def turn_detection_type(
-    session: JsonValue, protocol: RealtimeProtocolMode
-) -> JsonValue:
-    """Extract turn_detection.type from top-level legacy session or turn-based audio.input."""
-    turn = turn_detection_block(session, protocol)
+def turn_detection_type(session: JsonValue) -> JsonValue:
+    """Extract turn_detection.type from the session's audio.input."""
+    turn = turn_detection_block(session)
     return turn.get("type") if turn is not None else None
 
 
@@ -401,16 +392,7 @@ def extract_session_created_capabilities(
     else:
         pass
 
-    legacy_caps = session_payload.get("capabilities")
-    if isinstance(legacy_caps, dict) and "turn_detection" in legacy_caps:
-        return (
-            "legacy",
-            detected_input_rate,
-            detected_output_rate,
-            reported_model,
-            True,
-        )
-    elif isinstance(audio_block, dict):
+    if isinstance(audio_block, dict):
         return (
             "native",
             detected_input_rate,
@@ -487,12 +469,9 @@ async def probe_session_created_over_websocket(
             session_payload = parsed_event["session"]
             assert isinstance(session_payload, dict)
             result = extract_session_created_capabilities(session_payload)
-            if result[0] != "legacy":
-                await websocket.send(
-                    json.dumps({"type": "session.close", "event_id": uuid.uuid4().hex})
-                )
-            else:
-                pass
+            await websocket.send(
+                json.dumps({"type": "session.close", "event_id": uuid.uuid4().hex})
+            )
             return result
 
 
@@ -579,14 +558,7 @@ async def negotiate_realtime_endpoint(
         ):
             detected_protocol = "native"
         elif interaction == "turn_based":
-            detected_protocol = (
-                "turn_based"
-                if "turn_control" in capabilities_payload
-                or "native_unit_ms" in capabilities_payload
-                else "legacy"
-            )
-        elif "turn_detection" in capabilities_payload:
-            detected_protocol = "legacy"
+            detected_protocol = "turn_based"
         elif protocol_selection == "auto":
             raise ValueError(f"Unrecognized capabilities schema from {endpoint_origin}")
         else:
@@ -988,12 +960,6 @@ def build_session_update_payload(
 ) -> dict[str, JsonValue]:
     if endpoint_spec.protocol == "native":
         return {"output_modalities": ["audio"]}
-    elif endpoint_spec.protocol == "legacy":
-        assert endpoint_spec.turn_detection is not None
-        return {
-            "modalities": ["text", "audio"],
-            "turn_detection": endpoint_spec.turn_detection,
-        }
     else:
         assert endpoint_spec.turn_detection is not None
         return {
@@ -1011,10 +977,10 @@ def validate_accepted_session(
         raise RuntimeError("session.updated lacks a session object")
     else:
         pass
-    if endpoint_spec.protocol in ("turn_based", "legacy"):
+    if endpoint_spec.protocol == "turn_based":
         assert endpoint_spec.turn_detection is not None
         requested_detector = endpoint_spec.turn_detection.get("type")
-        echoed_turn = turn_detection_block(session_payload, endpoint_spec.protocol)
+        echoed_turn = turn_detection_block(session_payload)
         echoed_detector = echoed_turn.get("type") if echoed_turn is not None else None
         if echoed_detector != requested_detector:
             raise RuntimeError("session.updated echoed unexpected turn_detection.type")
@@ -1065,9 +1031,7 @@ def validate_accepted_session(
         else None
     )
     if endpoint_spec.protocol == "native":
-        if turn_detection_type(session_payload, "turn_based") is not None or (
-            turn_detection_type(session_payload, "legacy") is not None
-        ):
+        if turn_detection_type(session_payload) is not None:
             raise RuntimeError(
                 "session.updated enabled turn_detection on a native full-duplex session"
             )
@@ -1103,43 +1067,24 @@ def validate_accepted_session(
             format_block = sglang_granted.get(granted_key)
         else:
             pass
-        if endpoint_spec.protocol in ("native", "turn_based"):
-            if not isinstance(format_block, dict):
-                raise RuntimeError(
-                    f"session.updated lacks {direction_key} audio format declaration"
-                )
-            else:
-                format_type = format_block.get("type")
-                format_rate = format_block.get("rate")
-                if format_type != "audio/pcm":
-                    raise RuntimeError(
-                        f"session.updated {direction_key} audio format is not audio/pcm"
-                    )
-                elif type(format_rate) is not int or format_rate != expected_rate_hz:
-                    raise RuntimeError(
-                        f"session.updated {direction_key} sample rate differs from "
-                        f"configured {expected_rate_hz} Hz"
-                    )
-                else:
-                    pass
-        elif isinstance(format_block, dict):
+        if not isinstance(format_block, dict):
+            raise RuntimeError(
+                f"session.updated lacks {direction_key} audio format declaration"
+            )
+        else:
             format_type = format_block.get("type")
             format_rate = format_block.get("rate")
-            if format_type is not None and format_type != "audio/pcm":
+            if format_type != "audio/pcm":
                 raise RuntimeError(
                     f"session.updated {direction_key} audio format is not audio/pcm"
                 )
-            elif format_rate is not None and (
-                type(format_rate) is not int or format_rate != expected_rate_hz
-            ):
+            elif type(format_rate) is not int or format_rate != expected_rate_hz:
                 raise RuntimeError(
                     f"session.updated {direction_key} sample rate differs from "
                     f"configured {expected_rate_hz} Hz"
                 )
             else:
                 pass
-        else:
-            pass
 
 
 def compute_effective_scenario_timeout_seconds(
@@ -1325,16 +1270,7 @@ async def run_realtime_scenario(
     )
 
     playback_buffer = PlaybackTimelineBuffer(endpoint_spec.output_sample_rate_hz)
-    audio_delta_event_type = (
-        "response.audio.delta"
-        if endpoint_spec.protocol == "legacy"
-        else "response.output_audio.delta"
-    )
-    interrupt_on_speech_started = (
-        endpoint_spec.protocol == "legacy"
-        and endpoint_spec.turn_detection is not None
-        and endpoint_spec.turn_detection.get("interrupt_response") is not False
-    )
+    audio_delta_event_type = "response.output_audio.delta"
 
     effective_trust_env = endpoint_spec.trust_env if trust_env is None else trust_env
 
@@ -1354,7 +1290,6 @@ async def run_realtime_scenario(
             admission_rejected_event = asyncio.Event()
             aborted_event = asyncio.Event()
             receiver_done_event = asyncio.Event()
-            awaiting_legacy_terminal_echo = False
             is_closing_expected = False
             stream_epoch_seconds: float | None = None
             total_input_samples = 0
@@ -1366,13 +1301,9 @@ async def run_realtime_scenario(
             input_ended_receipt_seen = False
             input_drained_receipt_seen = False
             send_lock = asyncio.Lock()
-            truncate_supported = (
-                True
-                if endpoint_spec.protocol == "legacy"
-                else bool(
-                    endpoint_spec.protocol == "turn_based"
-                    and endpoint_spec.supports_truncate is True
-                )
+            truncate_supported = bool(
+                endpoint_spec.protocol == "turn_based"
+                and endpoint_spec.supports_truncate is True
             )
             truncations_sent = 0
             active_response_ids: set[str] = set()
@@ -1542,10 +1473,7 @@ async def run_realtime_scenario(
                         else:
                             event_type = str(parsed_event["type"])
                         latest_events[event_type] = parsed_event
-                        if event_type == "session.closed" or (
-                            awaiting_legacy_terminal_echo
-                            and event_type == "session.updated"
-                        ):
+                        if event_type == "session.closed":
                             is_closing_expected = True
                         else:
                             pass
@@ -1599,7 +1527,7 @@ async def run_realtime_scenario(
                                     raw_delta
                                 )
                                 if (
-                                    endpoint_spec.protocol in ("turn_based", "legacy")
+                                    endpoint_spec.protocol == "turn_based"
                                     and delta_response_id is not None
                                     and delta_response_id in cancelled_response_ids
                                 ):
@@ -1809,7 +1737,7 @@ async def run_realtime_scenario(
                                 else:
                                     pass
                                 if (
-                                    endpoint_spec.protocol in ("turn_based", "legacy")
+                                    endpoint_spec.protocol == "turn_based"
                                     and response_payload.get("status") == "cancelled"
                                 ):
                                     if done_response_id is not None:
@@ -1829,20 +1757,6 @@ async def run_realtime_scenario(
                                     await send_playback_truncations(truncation_records)
                                 else:
                                     pass
-                        elif endpoint_spec.protocol == "legacy" and (
-                            event_type == "output_audio_buffer.cleared"
-                            or (
-                                interrupt_on_speech_started
-                                and event_type == "input_audio_buffer.speech_started"
-                            )
-                        ):
-                            for open_response_id in list(active_response_ids):
-                                cancelled_response_ids.add(open_response_id)
-                            active_response_ids.clear()
-                            truncation_records = playback_buffer.cancel_unplayed(
-                                arrival_seconds
-                            )
-                            await send_playback_truncations(truncation_records)
                         else:
                             pass
                         event_waiters.setdefault(event_type, asyncio.Event()).set()
@@ -2132,31 +2046,21 @@ async def run_realtime_scenario(
                     if stream_epoch_seconds is None
                     else monotonic_clock() - stream_epoch_seconds
                 )
-                if endpoint_spec.protocol == "legacy":
-                    if realtime_pacing:
-                        await asyncio.sleep(LEGACY_TAIL_WAIT_SECONDS)
-                    else:
-                        pass
-                    event_waiters["session.updated"].clear()
-                    awaiting_legacy_terminal_echo = True
-                    await send_client_event("session.update", session_payload={})
-                    await wait_for_server_event("session.updated")
+                event_waiters.setdefault(
+                    "sglang.input_audio.drained", asyncio.Event()
+                ).clear()
+                frozen_final_input_samples = total_input_samples
+                eos_requested = True
+                await send_client_event("sglang.input_audio.end")
+                await wait_for_server_event("sglang.input_audio.drained")
+                closed_waiter = event_waiters.setdefault(
+                    "session.closed", asyncio.Event()
+                )
+                if not closed_waiter.is_set():
+                    await send_client_event("session.close")
+                    await wait_for_server_event("session.closed")
                 else:
-                    event_waiters.setdefault(
-                        "sglang.input_audio.drained", asyncio.Event()
-                    ).clear()
-                    frozen_final_input_samples = total_input_samples
-                    eos_requested = True
-                    await send_client_event("sglang.input_audio.end")
-                    await wait_for_server_event("sglang.input_audio.drained")
-                    closed_waiter = event_waiters.setdefault(
-                        "session.closed", asyncio.Event()
-                    )
-                    if not closed_waiter.is_set():
-                        await send_client_event("session.close")
-                        await wait_for_server_event("session.closed")
-                    else:
-                        pass
+                    pass
 
                 if playback_buffer.tail_samples > rendered_output_samples:
                     drain_tail_waveform = playback_buffer.render_interval(

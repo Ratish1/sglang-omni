@@ -1233,7 +1233,7 @@ async def run_duplex_mpe_evaluation(
         if isinstance(report.get("realtime_protocol"), str)
         and report.get("realtime_protocol")
     }
-    valid_protocols = {"native", "turn_based", "legacy"}
+    valid_protocols = {"native", "turn_based"}
     unknown_protocols = observed_report_protocols - valid_protocols
     if unknown_protocols:
         raise ValueError(
@@ -1572,7 +1572,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--protocol",
-        choices=("auto", "native", "turn_based", "legacy"),
+        choices=("auto", "native", "turn_based"),
         default="auto",
         help="Realtime session protocol (auto probes capabilities or session.created).",
     )
