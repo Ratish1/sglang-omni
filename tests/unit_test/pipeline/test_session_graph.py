@@ -69,6 +69,7 @@ from sglang_omni.proto.streams import (
     REPLY_DELIVERED,
     REPLY_PROGRESS,
     REPLY_RETIRED,
+    REPLY_SENTENCE,
     RESUME_OUTPUT,
     SESSION_CONTROL,
     SPEECH_ID,
@@ -817,6 +818,15 @@ async def test_a_route_counts_what_its_stage_sent_since_the_reader_last_emptied_
         runner.emit(session, text_output("five"))
     assert runner.take_graph_output(graph).payload == {"text": "three"}
     runner.emit(session, text_output("six"))
+
+
+@pytest.mark.asyncio
+async def test_a_route_gives_its_client_every_control_its_stage_sends():
+    """The client of a graph hears no control between nodes; a route has one node, and its client lost them too."""
+    runner = RouteRunner()
+    graph, session = await open_test_route(runner)
+    runner.emit(session, control_chunk(REPLY_SENTENCE, turn=1))
+    assert control_type(runner.take_graph_output(graph)) == REPLY_SENTENCE
 
 
 def bounded_reader_runtime(sessions: SessionGraphRunner) -> SessionGraphRuntime:

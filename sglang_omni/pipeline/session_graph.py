@@ -961,8 +961,6 @@ class SessionGraphRunner(CoordinatorSessions):
                 # note (ratish): One node reads a route's input and numbers it as the client does, so the node's confirmation is the client's and keeps its place among the node's outputs.
                 graph.pending_input_done.pop(client_seq, None)
                 graph.playback.offer(name, output, graph.playback.pacers[name], size)
-        elif not self.is_client_output(graph, name, output):
-            pass
         else:
             graph.playback.offer(name, output, graph.playback.pacers[name], size)
 
