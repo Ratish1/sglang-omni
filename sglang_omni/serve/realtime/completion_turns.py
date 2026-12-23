@@ -342,7 +342,11 @@ class CompletionTurnAdapter(InteractionAdapter):
     async def send(self, event: OutputEvent) -> None:
         """Put an event of a turn and wait until it is sent, so a turn is made no faster than its client reads it and a cancel finds the reply open."""
         self.queue.put(event, None)
-        await self.queue.all_sent.wait()
+        self.is_answering = False
+        try:
+            await self.queue.all_sent.wait()
+        finally:
+            self.is_answering = True
 
     def absolute_sample(self, sample_offset: int) -> int:
         return self.vad_origin_samples + sample_offset
@@ -518,6 +522,7 @@ class CompletionTurnAdapter(InteractionAdapter):
                 else:
                     pass
                 self.response_start_pending = True
+                self.is_answering = True
                 try:
                     self.active_task = asyncio.create_task(
                         self.run_turn(item_id, payload)
@@ -525,6 +530,7 @@ class CompletionTurnAdapter(InteractionAdapter):
                     await asyncio.gather(self.active_task, return_exceptions=True)
                 finally:
                     self.active_task = None
+                    self.is_answering = False
                     self.response_start_pending = False
                     self.pending_response_cancel_reason = None
             finally:

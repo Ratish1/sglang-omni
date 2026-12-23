@@ -931,7 +931,12 @@ class SessionRuntime:
                 remaining_seconds = self.admission_deadline_seconds - time.monotonic()
             else:
                 timeout_seconds = self.limits.idle_timeout_s
-                is_busy = self.is_unit_in_flight or self.command_lock.locked()
+                assert self.adapter is not None
+                is_busy = (
+                    self.is_unit_in_flight
+                    or self.command_lock.locked()
+                    or self.adapter.is_answering
+                )
                 remaining_seconds = (
                     self.last_activity_seconds + timeout_seconds - time.monotonic()
                 )

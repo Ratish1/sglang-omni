@@ -15,6 +15,7 @@ import pytest
 from sglang_omni.audio.vad import Emit, VADEvent
 from sglang_omni.client.types import CompletionStreamChunk
 from sglang_omni.serve.realtime import completion_turns
+from sglang_omni.serve.realtime import runtime as runtime_module
 from sglang_omni.serve.realtime.completion_turns import (
     CompletionTurnAdapter,
     completion_turn_capabilities,
@@ -34,7 +35,7 @@ from sglang_omni.serve.realtime.output import (
 from sglang_omni.serve.realtime.runtime import SessionRuntime
 from sglang_omni.serve.realtime.types import ProtocolError, RuntimeLimits, Unit
 from tests.unit_test.fixtures.completion_turns_golden import GOLDEN
-from tests.unit_test.fixtures.realtime_fakes import ReadQueue
+from tests.unit_test.fixtures.realtime_fakes import FakeClock, ReadQueue
 from tests.unit_test.serve.test_realtime_duplex_runtime import (
     running_runtime,
     sending_session,
@@ -572,6 +573,52 @@ async def test_a_cancel_stops_a_reply_the_client_is_still_receiving(
         "response.output_audio.done",
         "response.done",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_client_reading", [True, False])
+async def test_the_idle_limit_waits_for_the_model_and_not_for_the_client(
+    monkeypatch: pytest.MonkeyPatch, is_client_reading: bool
+) -> None:
+    """A model that thought for longer than the idle limit lost its session; a client that stops reading a reply still does."""
+    ScriptedVAD.script = [
+        [Emit(VADEvent.SPEECH_STARTED, 0), Emit(VADEvent.SPEECH_STOPPED, 1024)]
+    ]
+    monkeypatch.setattr(completion_turns, "StreamingVAD", ScriptedVAD)
+    clock = FakeClock()
+    monkeypatch.setattr(runtime_module, "time", clock)
+    monkeypatch.setattr(asyncio, "sleep", clock.sleep)
+    is_thinking = asyncio.Event()
+    has_thought = asyncio.Event()
+
+    async def reply() -> AsyncIterator[CompletionStreamChunk]:
+        yield chunk(text="Well")
+        is_thinking.set()
+        await has_thought.wait()
+        yield chunk(finish_reason="stop")
+
+    async def transcript() -> AsyncIterator[CompletionStreamChunk]:
+        yield chunk(text="question", finish_reason="stop")
+
+    runtime = completion_runtime([reply, transcript], supports_audio_output=False)
+    held_event_types = set() if is_client_reading else {"response.output_text.delta"}
+    async with running_runtime(runtime):
+        await runtime.update({}, "open")
+        async with sending_session(runtime, held_event_types) as (transport, _):
+            await runtime.append(PCM, 0, None, "append")
+            if is_client_reading:
+                await asyncio.wait_for(is_thinking.wait(), 5)
+            else:
+                await asyncio.wait_for(transport.send_started.get(), 5)
+            for _ in range(3):
+                await clock.advance(runtime.limits.idle_timeout_s)
+            assert (runtime.state == "OPEN") == is_client_reading
+            has_thought.set()
+            transport.send_releases.put_nowait(None)
+            done = await transport.wait_for_event("response.done")
+    assert done["response"]["status_details"]["reason"] == (
+        "stop" if is_client_reading else "idle_timeout"
+    )
 
 
 @pytest.mark.asyncio

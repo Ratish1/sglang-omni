@@ -364,6 +364,8 @@ class InteractionAdapter:
 
     # Set, before the wake, by an adapter whose session has ended: what is left to take ends with the reason.
     has_ended: bool = False
+    # Set by an adapter while its model works on a turn outside process, however long it says nothing; not while a turn waits for the client.
+    is_answering: bool = False
 
     def set_limits(self, limits: RuntimeLimits) -> None:
         pass
