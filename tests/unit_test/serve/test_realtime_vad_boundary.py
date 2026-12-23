@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import threading
 import wave
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -283,6 +284,37 @@ async def test_clear_resets_vad_timeline():
         == 2 * VAD_FRAME_SAMPLES
     )
     assert vad.reset_calls == 1
+
+
+class HeldVAD(FakeVAD):
+    """Holds the detector's thread inside a call until the test lets it go."""
+
+    def __init__(self, emits: list[Emit]) -> None:
+        super().__init__(emits)
+        self.is_reading = threading.Event()
+        self.may_return = threading.Event()
+
+    def process(self, pcm_bytes: bytes) -> list[Emit]:
+        self.is_reading.set()
+        assert self.may_return.wait(5)
+        return super().process(pcm_bytes)
+
+
+@pytest.mark.asyncio
+async def test_a_clear_waits_for_the_detector_to_place_the_audio_before_it():
+    """A clear that came while the detector read emptied the buffer first, and the speech found in the cleared audio then opened an utterance."""
+    vad = HeldVAD([Emit(VADEvent.SPEECH_STARTED, 0)])
+    adapter, commits = make_adapter(vad)
+    appending = asyncio.create_task(append(adapter, make_pcm(2, 1000)))
+    await asyncio.to_thread(vad.is_reading.wait, 5)
+    clearing = asyncio.create_task(adapter.clear())
+    await asyncio.sleep(0)
+    vad.may_return.set()
+    await asyncio.gather(appending, clearing)
+    assert kinds(adapter) == ["speech_started"]
+    assert adapter.utterance_start_byte is None
+    assert adapter.audio_buffer.is_empty() and vad.reset_calls == 1
+    assert commits == []
 
 
 @pytest.mark.asyncio

@@ -179,6 +179,8 @@ class CompletionTurnAdapter(InteractionAdapter):
         self.max_new_tokens: int | None = None
         self.turn_detection: TurnDetection | None = None
         self.vad: TurnDetector = StreamingVAD(VADConfig())
+        # note (ratish): The detector reads in a thread, so a clear or a new detector waits until the audio before it is placed.
+        self.input_lock = asyncio.Lock()
         self.audio_buffer = RealtimeAudioBuffer(
             source_sr=INPUT_SAMPLE_RATE_HZ, target_sr=INPUT_SAMPLE_RATE_HZ
         )
@@ -267,27 +269,31 @@ class CompletionTurnAdapter(InteractionAdapter):
         self.output_modalities = tuple(config.get("output_modalities") or ("text",))
         self.temperature = sampling.get("temperature", DEFAULT_TEMPERATURE)
         self.max_new_tokens = sampling.get("max_new_tokens")
-        has_dropped_audio = replacement_vad is not None and (
-            not self.audio_buffer.is_empty() or self.utterance_item_id is not None
-        )
-        if replacement_vad is not None:
-            self.drop_buffer_and_reset_vad()
-            self.speech_idle.set()
-            self.vad = replacement_vad
-        else:
-            pass
-        self.turn_detection = candidate
+        async with self.input_lock:
+            has_dropped_audio = replacement_vad is not None and (
+                not self.audio_buffer.is_empty() or self.utterance_item_id is not None
+            )
+            if replacement_vad is not None:
+                self.drop_buffer_and_reset_vad()
+                self.speech_idle.set()
+                self.vad = replacement_vad
+            else:
+                pass
+            self.turn_detection = candidate
         return has_dropped_audio
 
     async def process(self, unit: Unit) -> int:
         if unit.real_samples:
-            appended = self.audio_buffer.append_bytes(unit.pcm[: unit.real_samples * 2])
-            emits = await asyncio.to_thread(
-                self.vad.process, self.audio_buffer.tail(appended)
-            )
-            for emit in emits:
-                await self.handle_vad_emit(emit)
-            self.trim_idle_audio()
+            async with self.input_lock:
+                appended = self.audio_buffer.append_bytes(
+                    unit.pcm[: unit.real_samples * 2]
+                )
+                emits = await asyncio.to_thread(
+                    self.vad.process, self.audio_buffer.tail(appended)
+                )
+                for emit in emits:
+                    await self.handle_vad_emit(emit)
+                self.trim_idle_audio()
         else:
             pass
         if unit.eos:
@@ -429,8 +435,9 @@ class CompletionTurnAdapter(InteractionAdapter):
 
     async def clear(self) -> int:
         """Drop the audio no turn took; it counted as consumed when processed, so none is discarded here."""
-        self.drop_buffer_and_reset_vad()
-        self.speech_idle.set()
+        async with self.input_lock:
+            self.drop_buffer_and_reset_vad()
+            self.speech_idle.set()
         return 0
 
     async def cancel(self) -> None:
