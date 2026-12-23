@@ -54,6 +54,7 @@
   let semanticVadSupported = false;
   let eventSequence = 0;
   let appends = new AppendSequence();
+  let sentInstructions = null;
   let turnCounter = 0;
   // Each turn card is keyed by the audio item_id minted at speech_started,
   // which speech_stopped repeats when the turn is taken.
@@ -127,13 +128,14 @@
     if (modalities.includes("audio")) {
       audio.output = { format: { type: "audio/pcm", rate: 24000 } };
     }
+    sentInstructions = instructionsEl.value;
     wsSend({
       type: "session.update",
       event_id: nextEventId("update"),
       session: {
         type: "realtime",
         output_modalities: modalities,
-        instructions: instructionsEl.value,
+        instructions: sentInstructions,
         audio,
       },
     });
@@ -141,10 +143,11 @@
 
   function sendInstructionsUpdate() {
     if (!sessionReady) return;
+    sentInstructions = instructionsEl.value;
     wsSend({
       type: "session.update",
       event_id: nextEventId("update"),
-      session: { instructions: instructionsEl.value },
+      session: { instructions: sentInstructions },
     });
   }
 
@@ -466,6 +469,7 @@
           updatePresentation(false);
         }
         sessionReady = true;
+        if (instructionsEl.value !== sentInstructions) sendInstructionsUpdate();
         micStartBtn.disabled = false;
         setStatus(
           `${connectionWantsAudio() ? "Text + audio" : "Text only"} · ` +
