@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 
 import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from starlette.types import Message
 from starlette.websockets import WebSocket
 
@@ -84,23 +86,40 @@ def websocket_scope(query_string: bytes = b"") -> dict[str, object]:
     }
 
 
-@pytest.fixture
-def realtime_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
-    monkeypatch.setattr(completion_turns, "StreamingVAD", FakeVAD)
+def build_realtime_app() -> FastAPI:
     client = Client(HealthCoordinator(True))
+    deployment = build_completion_turn_deployment(
+        client,
+        model_name=MODEL_NAME,
+        supports_audio_output=False,
+        smart_turn_model=None,
+        limits=RuntimeLimits(),
+    )
     return create_app(
         client,
         model_name=MODEL_NAME,
         enable_realtime=True,
-        realtime_deployment=build_completion_turn_deployment(
-            client,
-            model_name=MODEL_NAME,
-            supports_audio_output=False,
-            smart_turn_model=None,
-            limits=RuntimeLimits(),
-        ),
+        realtime_deployment=replace(deployment, max_connections=1),
         realtime_transcription=RealtimeTranscriptionConfig(strategy_cls=IdleStrategy),
     )
+
+
+@pytest.fixture
+def realtime_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
+    monkeypatch.setattr(completion_turns, "StreamingVAD", FakeVAD)
+    return build_realtime_app()
+
+
+def test_a_transcription_is_not_bound_by_the_deployment_of_the_conversations(
+    realtime_app: FastAPI,
+) -> None:
+    """Every pipeline has a deployment for conversations, whose model check and connection limit closed the transcription clients of an ASR server."""
+    client = TestClient(realtime_app)
+    transcription = "/v1/realtime?intent=transcription&model=openai/whisper-large-v3"
+    with client.websocket_connect("/v1/realtime") as conversation:
+        assert conversation.receive_json()["type"] == "session.created"
+        with client.websocket_connect(transcription) as websocket:
+            assert websocket.receive_json()["type"] != "error"
 
 
 @pytest.mark.asyncio

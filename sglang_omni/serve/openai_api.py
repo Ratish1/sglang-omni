@@ -1907,15 +1907,18 @@ def register_realtime(app: FastAPI) -> None:
     @app.websocket("/v1/realtime")
     async def realtime(websocket: WebSocket) -> None:
         denial = session_readiness_denial(app)
+        intent = websocket.query_params.get("intent", "conversation")
+        # note (ratish): The deployment serves conversations, so neither its connection limit nor its model name holds for a transcription.
+        uses_deployment = (
+            deployment is not None and intent.strip().casefold() != "transcription"
+        )
         if denial is not None:
             await websocket.send_denial_response(denial)
-        elif deployment is not None and len(manager.sessions) >= (
-            deployment.max_connections
-        ):
+        elif uses_deployment and len(manager.sessions) >= deployment.max_connections:
             await websocket.send_denial_response(
                 realtime_unavailable_response("connection capacity exhausted")
             )
-        elif deployment is not None and (
+        elif uses_deployment and (
             "session_id" in websocket.query_params
             or websocket.query_params.get("model", model_name) != model_name
         ):
@@ -1923,10 +1926,7 @@ def register_realtime(app: FastAPI) -> None:
         else:
             # Note (Junnan Li): Open before accept; a shared deployment counts the connection before the upgrade yields.
             try:
-                session = manager.open(
-                    websocket,
-                    intent=websocket.query_params.get("intent", "conversation"),
-                )
+                session = manager.open(websocket, intent=intent)
             except ValueError as exc:
                 await websocket.accept()
                 await websocket.send_json(
