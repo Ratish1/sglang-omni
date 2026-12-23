@@ -8,8 +8,9 @@ import base64
 import hashlib
 import math
 import random
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
+from functools import partial
 from multiprocessing.queues import Queue
 from pathlib import Path
 
@@ -3256,6 +3257,71 @@ async def test_an_interrupt_drops_the_turn_output_the_client_has_not_taken():
     ]
     assert graph.playback.output_bytes == 0
     await outputs.aclose()
+
+
+def slow_connection_runtime(
+    runner: SessionGraphRunner,
+) -> tuple[SessionGraphRuntime, Callable[[], OutputChunk | None]]:
+    """A paced speaker that publishes words with its audio, read by a connection that takes only when the test says so."""
+    graph = paced_speaker_runtime(runner)
+    graph.graph = replace(
+        graph.graph,
+        publish={
+            "speaker": ("pcm16", "text_delta", "session"),
+            "dialog": ("session",),
+        },
+    )
+    graph.playback.has_connection = True
+    graph.playback.publish = partial(runner.publish_to_connection, graph)
+    return graph, runner.graph_output_taker(graph)
+
+
+@pytest.mark.asyncio
+async def test_an_interrupt_leaves_a_slow_connection_the_words_it_was_given():
+    """The words of a stopped reply that waited for a slow client were lost; main drops only their audio, and the response still ends the audio it had."""
+    runner = NodeOutputsRunner([])
+    graph, take = slow_connection_runtime(runner)
+    runner.node_outputs = [
+        speaker_audio(1, 0),
+        reply_output("text_delta", {"text": "said"}, 1),
+        speaker_audio(1, 1000),
+    ]
+    await runner.route_graph_outputs(graph, "speaker")
+    await asyncio.sleep(0)
+    interrupt = TimedChunk("control", 0, 0, 0, {"type": "interrupt"}, "session", turn=1)
+    await runner.control_graph(graph, interrupt, None, False)
+    runner.node_outputs = [reply_output("session", {"type": "turn.interrupted"}, 1)]
+    await runner.route_graph_outputs(graph, "dialog")
+
+    assert [output.payload for output in iter(take, None)] == [
+        {"text": "said"},
+        {"type": "turn.interrupted", "audio_dropped": True},
+    ]
+    assert graph.playback.output_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_a_reply_ends_in_the_session_before_a_slow_connection_reads_it():
+    """The end of a reply waited for a slow client to read its audio, so its node and its readers heard of it late and an interrupt took it back."""
+    runner = NodeOutputsRunner([])
+    graph, take = slow_connection_runtime(runner)
+    runner.node_outputs = [
+        speaker_audio(1, 0),
+        reply_output("session", {"type": "turn.done"}, 1),
+    ]
+    await runner.route_graph_outputs(graph, "speaker")
+    await wait_until(lambda: runner.controls)
+    assert [control_type(event) for event in runner.controls] == [TURN_DONE]
+    assert [
+        control_type(item.chunk) for item in graph.nodes["listener"].inbox.queued
+    ] == [TURN_DONE]
+    interrupt = TimedChunk("control", 0, 0, 0, {"type": "interrupt"}, "session", turn=1)
+    await runner.control_graph(graph, interrupt, None, False)
+
+    assert [control_type(output) or output.format for output in iter(take, None)] == [
+        "pcm16",
+        TURN_DONE,
+    ]
 
 
 @pytest.mark.asyncio

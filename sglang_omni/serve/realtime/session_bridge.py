@@ -25,6 +25,7 @@ from sglang_omni.proto.session import (
 )
 from sglang_omni.proto.streams import (
     AUDIO,
+    AUDIO_DROPPED,
     COMMIT,
     CONFIGURE,
     CONFIGURED,
@@ -715,6 +716,10 @@ class SessionBridge(InteractionAdapter):
         else:
             pass
         events = self.start_response(output)
+        if output.payload.get(AUDIO_DROPPED) is True:
+            self.response.has_audio = True
+        else:
+            pass
         ids = (self.response.response_id, self.response.item_id)
         events.extend(self.response.finish(status, reason))
         self.ended_response = (self.response_turn, *ids, status)

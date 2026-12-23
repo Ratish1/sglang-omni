@@ -10,6 +10,7 @@ import uuid
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Coroutine
 from dataclasses import replace
+from functools import partial
 
 from sglang_omni.admission import QueueFullError
 from sglang_omni.pipeline.session_delivery import DeliveryPacer
@@ -39,6 +40,7 @@ from sglang_omni.proto.session import (
 )
 from sglang_omni.proto.streams import (
     AUDIO,
+    AUDIO_DROPPED,
     AUDIO_FORMATS,
     CONFIGURE,
     CONTROL,
@@ -573,7 +575,10 @@ class SessionGraphRunner(CoordinatorSessions):
             metadata={**request.metadata, **recovery_metadata},
         )
         nodes = await self.open_graph_nodes(node_request, graph, limits, session_id)
+        has_connection = output_wake is not None
         output_wake = output_wake or asyncio.Event()
+        # note (ratish): A connection's sender wakes at a release, not at every output a pacer still holds.
+        pacer_wake = asyncio.Event() if has_connection else output_wake
         if graph.is_route:
             # note (ratish): A route is its node, so it has the node's identity and takes no open index of its own.
             session_identity = next(iter(nodes.values())).session_identity
@@ -588,7 +593,7 @@ class SessionGraphRunner(CoordinatorSessions):
             playback=Playback(
                 output_wake=output_wake,
                 pacers={
-                    name: DeliveryPacer(self.max_output_lead_ms, output_wake)
+                    name: DeliveryPacer(self.max_output_lead_ms, pacer_wake)
                     for name in graph.order()
                     if graph.publish.get(name, ()) is None
                     or AUDIO_FORMATS & set(graph.publish.get(name) or ())
@@ -603,6 +608,7 @@ class SessionGraphRunner(CoordinatorSessions):
                     )
                 ),
                 notifies_output_control=notifies_output_control,
+                has_connection=has_connection,
             ),
             client_sequences={name: {} for name in nodes},
             tentative_barge_in_policy=(
@@ -612,6 +618,7 @@ class SessionGraphRunner(CoordinatorSessions):
             ),
             tentative_barge_in_sources=tentative_barge_in_sources,
         )
+        runtime.playback.publish = partial(self.publish_to_connection, runtime)
         self.graphs[session_id] = runtime
         self.start_graph_tasks(runtime)
         return runtime.session_identity
@@ -1219,6 +1226,17 @@ class SessionGraphRunner(CoordinatorSessions):
             self.release_client_eos(graph)
         else:
             pass
+        if event == TURN_INTERRUPTED and graph.playback.has_connection:
+            graph.playback.drop_unsent_audio(output.turn)
+            if output.turn in graph.playback.audio_dropped_turns:
+                graph.playback.audio_dropped_turns.discard(output.turn)
+                output = replace(
+                    output, payload={**output.payload, AUDIO_DROPPED: True}
+                )
+            else:
+                pass
+        else:
+            pass
         return replace(
             output,
             seq=seq,
@@ -1358,43 +1376,71 @@ class SessionGraphRunner(CoordinatorSessions):
         now = asyncio.get_running_loop().time()
         while (item := graph.playback.take(now)) is not None:
             output, size, name = item
-            # note (ratish): A paced node's input confirmations wait in unpaced, already published.
-            is_paced = name in graph.playback.pacers and output.kind == "data"
+            # note (ratish): A paced node's input confirmations wait in unpaced, already published, and so does all that was released to a connection, which an interrupt no longer takes back.
+            is_paced = (
+                name in graph.playback.pacers
+                and output.kind == "data"
+                and not graph.playback.has_connection
+            )
             if is_paced and self.is_interrupted(graph, name, output):
                 graph.playback.output_bytes -= size
                 graph.drain_wake.set()
                 continue
-            elif graph.playback.is_presentation_interrupted(name, output):
+            elif is_paced and graph.playback.is_presentation_interrupted(name, output):
                 graph.playback.output_bytes -= size
                 graph.drain_wake.set()
                 continue
             elif is_paced:
-                published = self.publish_graph_output(
-                    graph, name, output, graph.next_output
-                )
+                published = self.hand_over(graph, name, output)
             else:
-                published = replace(output, seq=graph.next_output)
+                published = output
+            published = replace(published, seq=graph.next_output)
             graph.playback.sent(name, published, size)
             graph.drain_wake.set()
             graph.next_output += 1
-            if is_paced and control_type(output) == TURN_DONE:
-                graph.playback.end_active_response(published)
-                if (
-                    graph.tentative_barge_in_policy is not None
-                    and output.turn is not None
-                ):
-                    graph.tentative_barge_in_policy.reply_finished(output.turn)
-                else:
-                    pass
-                turn_end = asyncio.create_task(self.put_turn_end(graph, name, output))
-                graph.tasks.append(turn_end)
-                turn_end.add_done_callback(graph.tasks.remove)
-            elif control_type(output) in (TURN_EMPTY, TURN_INTERRUPTED):
+            if control_type(output) in (TURN_EMPTY, TURN_INTERRUPTED):
                 graph.playback.end_active_response(published)
             else:
                 pass
             return published
         return None
+
+    def hand_over(
+        self, graph: SessionGraphRuntime, name: str, output: OutputChunk
+    ) -> OutputChunk:
+        """An output of a paced node reaches the client: a turn.done ends the active reply and goes on to the node's readers and back to the node."""
+        published = self.publish_graph_output(graph, name, output, 0)
+        if control_type(output) == TURN_DONE:
+            graph.playback.end_active_response(published)
+            if graph.tentative_barge_in_policy is not None and output.turn is not None:
+                graph.tentative_barge_in_policy.reply_finished(output.turn)
+            else:
+                pass
+            turn_end = asyncio.create_task(self.put_turn_end(graph, name, output))
+            graph.tasks.append(turn_end)
+            turn_end.add_done_callback(graph.tasks.remove)
+        else:
+            pass
+        return published
+
+    def publish_to_connection(
+        self, graph: SessionGraphRuntime, name: str, output: OutputChunk
+    ) -> OutputChunk:
+        """Hand over what a pacer released; a failure fails the graph, as in the task of a node's router."""
+        graph.drain_wake.set()
+        if output.kind != "data":
+            return output
+        else:
+            pass
+        try:
+            return self.hand_over(graph, name, output)
+        except Exception as error:
+            logger.warning(
+                f"graph {graph.session_identity.id} node {name} failed", exc_info=error
+            )
+            graph.error = graph.error or error
+            self.begin_graph_close(graph)
+            return output
 
     def graph_output_taker(
         self, graph: SessionGraphRuntime
