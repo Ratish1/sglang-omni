@@ -2704,6 +2704,51 @@ async def test_accepted_eos_releases_a_held_reply_and_drains_it_before_input_don
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_feedback", [True, False])
+async def test_the_end_of_the_input_follows_the_last_turn_end_to_the_nodes_that_read_it(
+    monkeypatch: pytest.MonkeyPatch, has_feedback: bool
+) -> None:
+    """The turn counted as over once the client took its end, so the input's end overtook that end on its way to the dialog that waits for it, and the client heard the input confirmed while the listener had yet to get the turn's end."""
+    runner = NodeOutputsRunner([])
+    graph, _ = output_control_runtime(runner)
+    leave_graph_open(monkeypatch, runner)
+    if has_feedback:
+        nodes = dict(graph.graph.nodes)
+        feedback = DataEdge("speaker:session", overflow="drop_oldest", feedback=True)
+        nodes["dialog"] = replace(nodes["dialog"], inputs=("input", feedback))
+        graph.graph = replace(graph.graph, nodes=nodes)
+        graph.open_turns.add(1)
+    else:
+        pass
+    graph.playback.pacers["speaker"].offer(
+        reply_output("session", {"type": TURN_DONE}, 1), 10
+    )
+    graph.playback.output_bytes = 10
+    eos = chunk(0, eos=True)
+    runner.append_graph(graph, eos)
+    for name in () if has_feedback else ("dialog", "speaker"):
+        graph.nodes[name].inbox.clear()
+        runner.confirm_graph_input(graph, name, eos)
+    await asyncio.sleep(0)
+
+    outputs = runner.graph_outputs(graph)
+    [turn_end] = await collect(outputs, 1)
+    assert control_type(turn_end) == TURN_DONE
+    listener = graph.nodes["listener"].inbox
+    await wait_until(lambda: len(listener.queued) == 1)
+    if has_feedback:
+        dialog = graph.nodes["dialog"].inbox
+        assert [item.source for item in dialog.queued] == ["speaker", GRAPH_INPUT]
+    else:
+        assert not graph.drain_task.done()
+        listener.finish(listener.take())
+        graph.drain_wake.set()
+        [input_done] = await collect(outputs, 1)
+        assert input_done.kind == "input_done" and input_done.eos
+    await outputs.aclose()
+
+
+@pytest.mark.asyncio
 async def test_eos_does_not_resume_a_reply_already_interrupted() -> None:
     runner = NodeOutputsRunner([])
     graph, _ = output_control_runtime(runner, include_listener=False)

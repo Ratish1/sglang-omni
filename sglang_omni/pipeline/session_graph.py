@@ -1160,10 +1160,11 @@ class SessionGraphRunner(CoordinatorSessions):
         event = control_type(output)
         if event == TURN_QUEUED:
             graph.open_turns.add(output.turn)
+        elif event == TURN_DONE and name in graph.playback.pacers:
+            # note (ratish): The nodes that read a paced node get its turn end after the client (put_turn_end), and the input's end must not reach them or the client before it.
+            graph.open_turns.add(output.turn)
         elif event in (TURN_DONE, TURN_EMPTY, TURN_INTERRUPTED):
-            graph.open_turns.discard(output.turn)
-            graph.drain_wake.set()
-            self.release_client_eos(graph)
+            self.close_turn(graph, output.turn)
         else:
             pass
         return replace(
@@ -1176,6 +1177,11 @@ class SessionGraphRunner(CoordinatorSessions):
                 else max(graph.next_input - 1, 0)
             ),
         )
+
+    def close_turn(self, graph: SessionGraphRuntime, turn: int | None) -> None:
+        graph.open_turns.discard(turn)
+        graph.drain_wake.set()
+        self.release_client_eos(graph)
 
     def filter_tentative_barge_in_metadata(
         self,
@@ -1372,6 +1378,7 @@ class SessionGraphRunner(CoordinatorSessions):
         encoded_bytes = wire_size(chunk.to_dict())
         for reader in graph.graph.reading_nodes(name, output.format):
             await self.put_graph_inbox(graph, reader, name, chunk, encoded_bytes)
+        self.close_turn(graph, output.turn)
         self.return_turn_end(graph.nodes[name], output)
 
     def begin_graph_close(self, graph: SessionGraphRuntime) -> None:
