@@ -636,11 +636,18 @@ class SessionGraphRunner(CoordinatorSessions):
 
     def start_graph_tasks(self, graph: SessionGraphRuntime) -> None:
         """Start, per node, the task routing its outputs."""
-        # note (ratish): A route's node publishes its own output (publish_route_output), so only the nodes of a larger graph get a router.
-        for name in () if graph.graph.is_route else graph.nodes:
-            graph.tasks.append(
-                self.graph_task(graph, name, self.route_graph_outputs(graph, name))
-            )
+        if graph.graph.is_route:
+            # note (ratish): A route's node publishes its own output (publish_route_output) and gets no router, so what it sent before its conversation existed is published here.
+            ((name, node),) = graph.nodes.items()
+            while node.outputs:
+                output, size = node.outputs.popleft()
+                node.output_bytes -= size
+                self.publish_route_output(graph, name, output, size)
+        else:
+            for name in graph.nodes:
+                graph.tasks.append(
+                    self.graph_task(graph, name, self.route_graph_outputs(graph, name))
+                )
         if graph.reply_admission_target is not None:
             graph.reply_admission_queue = asyncio.Queue(
                 maxsize=max(1, graph.limits.max_pending_chunks)

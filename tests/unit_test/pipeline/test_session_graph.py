@@ -35,6 +35,7 @@ from sglang_omni.pipeline.sessions import (
     Session,
     SessionGraphRuntime,
     output_chunk,
+    route_graph,
 )
 from sglang_omni.pipeline.types import SessionOutputBudgetError
 from sglang_omni.proto import OmniRequest, StagePayload
@@ -748,6 +749,37 @@ async def test_an_interrupted_node_publishes_only_the_end_of_the_interrupted_tur
         ({"type": "turn.interrupted"}, 1),
         ({"text": "next"}, 2),
     ]
+
+
+class EarlyOutputRunner(SessionGraphRunner):
+    """A route whose stage emits as soon as it is read, before its open has returned."""
+
+    async def open_route(
+        self, request, *, stages, limits, session_id, begins_at_entry_stage
+    ) -> SessionIdentity:
+        session = Session(
+            session_identity=SessionIdentity(session_id),
+            request=request,
+            stages=tuple(stages),
+            bindings={},
+            limits=limits,
+        )
+        self.sessions[session_id] = session
+        greeting = TimedChunk("text", 0, 0, 0, {"text": "hello"}, "text")
+        self.emit_session_output(session, "read", 0, greeting)
+        return session.session_identity
+
+
+@pytest.mark.asyncio
+async def test_what_a_route_s_stage_sends_before_its_open_returned_reaches_the_client():
+    runner = EarlyOutputRunner()
+    await runner.open_graph(
+        OmniRequest(None), graph=route_graph(["reply"]), limits=None, session_id="s"
+    )
+    graph = runner.graphs["s"]
+    assert runner.take_graph_output(graph).payload == {"text": "hello"}
+    assert runner.take_graph_output(graph) is None
+    assert graph.playback.output_bytes == graph.nodes["route"].output_bytes == 0
 
 
 def bounded_reader_runtime(sessions: SessionGraphRunner) -> SessionGraphRuntime:
