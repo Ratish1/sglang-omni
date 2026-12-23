@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 import math
 import uuid
@@ -154,7 +155,7 @@ def output_chunk(output: OutputChunk) -> TimedChunk:
     )
 
 
-@dataclass(kw_only=True, slots=True)
+@dataclass(kw_only=True, slots=True, eq=False)
 class InboxItem:
     """An input a session has not taken: its source, the client seq it carries, its request id, its wire bytes against max_pending_bytes, and its arrival number, which places it against the session's waiting controls."""
 
@@ -168,13 +169,35 @@ class InboxItem:
 
 @dataclass(kw_only=True)
 class NodeInbox:
-    """What a session has not taken yet, in arrival order: the items each source holds, the bytes it holds until their appends finish, the next arrival number, and wake, set whenever the inbox, a control or the session changes."""
+    """What a session has not taken yet, in arrival order. The session admits its oldest items within max_pending_chunks and max_pending_bytes, and each counts against both until its appends finish; the items behind those wait on their edges, counted by source. wake is set whenever the inbox, a control or the session changes."""
 
+    limits: SessionLimits
     queued: deque[InboxItem] = field(default_factory=deque)
-    counts: Counter[str] = field(default_factory=Counter)
+    # How many of queued, from its left, the session has admitted.
+    admitted: int = 0
+    held_chunks: int = 0
     held_bytes: int = 0
+    waiting: Counter[str] = field(default_factory=Counter)
     next_arrival: int = 0
     wake: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def has_room(self, encoded_bytes: int) -> bool:
+        """Whether the session may admit an item of encoded_bytes; one that holds nothing takes any."""
+        return self.held_chunks < self.limits.max_pending_chunks and (
+            self.held_bytes == 0
+            or self.held_bytes + encoded_bytes <= self.limits.max_pending_bytes
+        )
+
+    def admit(self) -> None:
+        while self.admitted < len(self.queued):
+            item = self.queued[self.admitted]
+            if not self.has_room(item.encoded_bytes):
+                break
+            else:
+                self.admitted += 1
+                self.held_chunks += 1
+                self.held_bytes += item.encoded_bytes
+                self.waiting[item.source] -= 1
 
     def put(
         self,
@@ -193,16 +216,43 @@ class NodeInbox:
         )
         self.queued.append(item)
         self.next_arrival += 1
-        self.counts[source] += 1
-        self.held_bytes += encoded_bytes
+        self.waiting[source] += 1
+        self.admit()
         self.wake.set()
         return item
 
-    def drop(self, item: InboxItem) -> None:
-        self.queued.remove(item)
-        self.counts[item.source] -= 1
+    def take(self) -> InboxItem:
+        self.admitted -= 1
+        return self.queued.popleft()
+
+    def finish(self, item: InboxItem) -> None:
+        """The appends of an admitted item are over, or it was dropped: its room goes to the oldest waiting items."""
+        self.held_chunks -= 1
         self.held_bytes -= item.encoded_bytes
+        self.admit()
         self.wake.set()
+
+    def drop(self, item: InboxItem) -> None:
+        position = self.queued.index(item)
+        del self.queued[position]
+        if position < self.admitted:
+            self.admitted -= 1
+            self.finish(item)
+        else:
+            self.waiting[item.source] -= 1
+            self.wake.set()
+
+    def oldest_waiting(self, source: str) -> InboxItem:
+        return next(
+            item
+            for item in itertools.islice(self.queued, self.admitted, None)
+            if item.source == source
+        )
+
+    def clear(self) -> None:
+        self.queued.clear()
+        self.waiting.clear()
+        self.admitted = self.held_chunks = self.held_bytes = 0
 
 
 @dataclass(kw_only=True)
@@ -216,7 +266,7 @@ class Session:
     conversation: SessionGraphRuntime | None = None
     name: str = ""
     opened: list[str] = field(default_factory=list)
-    inbox: NodeInbox = field(default_factory=NodeInbox)
+    inbox: NodeInbox = field(init=False)
     # Note (Junnan Li): Waiting controls in arrival order, each with the input seq it arrived at; the pump stops before the first.
     control_barriers: deque[tuple[int, object]] = field(default_factory=deque)
     in_flight_append: Literal["accepted", "submitted"] | None = None
@@ -237,6 +287,9 @@ class Session:
     has_output_consumer: bool = False
     error: BaseException | None = None
     cleanup_error: BaseException | None = None
+
+    def __post_init__(self) -> None:
+        self.inbox = NodeInbox(limits=self.limits)
 
 
 @dataclass(kw_only=True)
@@ -260,7 +313,6 @@ class SessionGraphRuntime:
     client_sequences: dict[str, dict[int, int]] = field(default_factory=dict)
     # The nodes that read the client's input, by its format, and the chunks each edge holds, by target and source: looked up once each.
     input_readers: dict[str | None, tuple[str, ...]] = field(default_factory=dict)
-    edge_capacities: dict[tuple[str, str], int] = field(default_factory=dict)
     pending_input_done: dict[int, int] = field(default_factory=dict)
     output_end_ms: float = 0.0
     reply_start_ms: float = 0.0
@@ -726,7 +778,7 @@ class CoordinatorSessions:
                         continue
                 else:
                     pass
-                inbox.queued.popleft()
+                inbox.take()
                 try:
                     for chunk, continues, request_id in self.take_input(session, item):
                         session.in_flight_append = "accepted"
@@ -757,10 +809,7 @@ class CoordinatorSessions:
                         )
                 finally:
                     session.in_flight_append = None
-                    # note (ratish): An edge's count holds the item until its appends finish.
-                    inbox.counts[item.source] -= 1
-                    inbox.held_bytes -= item.encoded_bytes
-                    inbox.wake.set()
+                    inbox.finish(item)
                     if session.conversation is not None:
                         session.conversation.drain_wake.set()
                     else:
@@ -1189,9 +1238,7 @@ class CoordinatorSessions:
                 return
         else:
             pass
-        session.inbox.queued.clear()
-        session.inbox.counts.clear()
-        session.inbox.held_bytes = 0
+        session.inbox.clear()
         unconfirmed = list(session.opened)
         for owner in reversed(session.opened):
             try:

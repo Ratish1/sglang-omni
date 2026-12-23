@@ -136,12 +136,12 @@ async def data_until_input_done(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "max_pending_chunks, queued_appends",
-    [(1, 1), (REALTIME_MAX_PENDING_CHUNKS, 2)],
+    "max_pending_chunks, unsent_appends",
+    [(1, 0), (REALTIME_MAX_PENDING_CHUNKS, 2)],
     ids=["no_unsent_appends", "unsent_appends"],
 )
 async def test_interrupt_drops_queued_stale_output_but_not_the_next_turn(
-    tmp_path, max_pending_chunks, queued_appends
+    tmp_path, max_pending_chunks, unsent_appends
 ):
     """Declared downstream first, the nodes still open upstream first, take the interrupt upstream first and close downstream first.
 
@@ -163,7 +163,7 @@ async def test_interrupt_drops_queued_stale_output_but_not_the_next_turn(
         await settle()
         assert log.of("append", "tts") == ["text:llm(old0)"]
         tts_node = coordinator.graphs[identity.id].nodes["tts"]
-        await wait_until(lambda: len(tts_node.inbox.queued) == queued_appends)
+        await wait_until(lambda: tts_node.inbox.admitted == unsent_appends)
         await append(coordinator, identity, speech_chunk(3, turn=1))
         await wait_until(lambda: log.names("control") == ["llm", "tts"])
         gates.release("tts")
@@ -399,7 +399,7 @@ async def test_blocking_edge_holds_producer_until_consumer_drains(tmp_path):
         ]
         await settle()
         assert receipts == [0, 1]
-        assert coordinator.graphs[identity.id].nodes["sink"].inbox.counts["src"] == 2
+        assert coordinator.graphs[identity.id].nodes["sink"].inbox.waiting["src"] == 1
         gates.release("sink")
         await wait_until(lambda: len(log.of("append", "sink")) == 3)
         assert log.of("append", "sink") == ["text:src(0)", "text:src(1)", "text:src(2)"]

@@ -31,6 +31,7 @@ from sglang_omni.pipeline.session_delivery import MIN_SLICE_MS, DeliveryPacer
 from sglang_omni.pipeline.session_graph import SessionGraphRunner
 from sglang_omni.pipeline.sessions import (
     CoordinatorSessions,
+    NodeInbox,
     Session,
     SessionGraphRuntime,
     output_chunk,
@@ -766,7 +767,7 @@ def bounded_reader_runtime(sessions: SessionGraphRunner) -> SessionGraphRuntime:
     runtime = SessionGraphRuntime(
         session_identity=SessionIdentity("graph"),
         graph=SessionGraph(nodes=nodes, publish={"reply": ("text_delta", "session")}),
-        nodes=node_sessions(nodes),
+        nodes=node_sessions(nodes, limits=SessionLimits(max_pending_chunks=0)),
         limits=SessionLimits(max_pending_chunks=0),
         playback=Playback(limits=SessionLimits()),
         client_sequences={name: {} for name in nodes},
@@ -828,43 +829,78 @@ async def test_a_node_without_a_pacer_waits_while_the_client_has_max_output_chun
     ]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("overflow", ["block", "drop_oldest"])
-async def test_an_edge_within_its_chunk_bound_but_over_the_node_byte_bound_holds_or_drops(
-    overflow,
-):
-    """Nothing bounded the bytes that wait for a node, so its edges held their full chunk count of chunks up to 1 MiB; a chunk that would take the node's inbox over max_pending_bytes waits for room on a blocking edge and drops the edge's oldest chunk on a drop_oldest edge."""
-    runner = SessionGraphRunner()
+def two_edge_reader(
+    limits: SessionLimits, overflow: str
+) -> tuple[SessionGraphRunner, SessionGraphRuntime, NodeInbox]:
+    """A reader whose pump is not started, with an edge of two chunks from writer and one of one chunk from other."""
     nodes = {
         "writer": SessionNode(("writer",), ("input",)),
+        "other": SessionNode(("other",), ("input",)),
         "reader": SessionNode(
-            ("reader",), (DataEdge("writer:text", capacity=4, overflow=overflow),)
+            ("reader",),
+            (
+                DataEdge("writer:text", capacity=2, overflow=overflow),
+                DataEdge("other:text", capacity=1),
+            ),
         ),
     }
     graph = SessionGraphRuntime(
         session_identity=SessionIdentity("graph"),
         graph=SessionGraph(nodes=nodes, publish={}),
-        nodes=node_sessions(nodes),
-        limits=SessionLimits(max_pending_bytes=1000),
+        nodes=node_sessions(nodes, limits=limits),
+        limits=limits,
         playback=Playback(limits=SessionLimits()),
         client_sequences={name: {} for name in nodes},
     )
-    inbox = graph.nodes["reader"].inbox
-    first = TimedChunk("text", 0, 0, 0, {"text": "first"}, "text", turn=1)
-    second = TimedChunk("text", 0, 0, 0, {"text": "second"}, "text", turn=1)
-    await runner.put_graph_inbox(graph, "reader", "writer", first, 600)
-    putting = asyncio.create_task(
-        runner.put_graph_inbox(graph, "reader", "writer", second, 600)
+    return SessionGraphRunner(), graph, graph.nodes["reader"].inbox
+
+
+def reader_text(seq: int) -> TimedChunk:
+    return TimedChunk("text", 0, 0, seq, {"text": str(seq)}, "text", turn=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("overflow", "queued"), [("block", [0, 1, 2]), ("drop_oldest", [0, 2, 3])]
+)
+async def test_the_edges_of_a_node_share_its_session_s_room_and_hold_their_own_bound_behind_it(
+    overflow, queued
+):
+    """Every edge had the session's room to itself, so a node with two edges held more than its bounds, and a drop took a chunk the session had admitted."""
+    runner, graph, inbox = two_edge_reader(
+        SessionLimits(max_pending_chunks=1), overflow
+    )
+    for seq in range(3):
+        await runner.put_graph_inbox(graph, "reader", "writer", reader_text(seq), 10)
+    await runner.put_graph_inbox(graph, "reader", "other", reader_text(10), 10)
+    fourth = asyncio.create_task(
+        runner.put_graph_inbox(graph, "reader", "writer", reader_text(3), 10)
+    )
+    second_of_other = asyncio.create_task(
+        runner.put_graph_inbox(graph, "reader", "other", reader_text(11), 10)
     )
     await asyncio.sleep(0)
-    if overflow == "block":
-        assert not putting.done()
-        inbox.drop(inbox.queued[0])
-    else:
-        pass
-    await asyncio.wait_for(putting, OUTPUT_TIMEOUT_S)
-    assert [item.chunk for item in inbox.queued] == [second]
-    assert inbox.held_bytes == 600
+    assert [
+        item.chunk.seq for item in inbox.queued if item.source == "writer"
+    ] == queued
+    assert fourth.done() == (overflow == "drop_oldest") and not second_of_other.done()
+    while inbox.queued:
+        inbox.finish(inbox.take())
+        await asyncio.sleep(0)
+    assert fourth.done() and second_of_other.done()
+    assert inbox.held_chunks == 0 and not any(inbox.waiting.values())
+
+
+@pytest.mark.asyncio
+async def test_a_chunk_over_the_session_s_byte_bound_waits_on_its_edge():
+    runner, graph, inbox = two_edge_reader(
+        SessionLimits(max_pending_bytes=1000), "block"
+    )
+    for seq in range(2):
+        await runner.put_graph_inbox(graph, "reader", "writer", reader_text(seq), 600)
+    assert (inbox.admitted, inbox.held_bytes, inbox.waiting["writer"]) == (1, 600, 1)
+    inbox.finish(inbox.take())
+    assert (inbox.admitted, inbox.held_bytes, inbox.waiting["writer"]) == (1, 600, 0)
 
 
 def timeline_runtime(
@@ -1084,7 +1120,7 @@ def input_runtime(
     return SessionGraphRuntime(
         session_identity=SessionIdentity("graph"),
         graph=SessionGraph(nodes=nodes, publish={}),
-        nodes=node_sessions(nodes),
+        nodes=node_sessions(nodes, limits=limits),
         limits=limits,
         playback=Playback(limits=limits),
         client_sequences={name: {} for name in nodes},
@@ -2645,8 +2681,7 @@ async def test_accepted_eos_releases_a_held_reply_and_drains_it_before_input_don
         # This fixture isolates the graph boundary, so it takes the EOS from each node itself, given to the node or still waiting for it.
         for name in ("speaker", "dialog"):
             graph.eos_waiting.pop(name, None)
-            graph.nodes[name].inbox.queued.clear()
-            graph.nodes[name].inbox.counts.clear()
+            graph.nodes[name].inbox.clear()
             runner.confirm_graph_input(graph, name, eos)
 
         handed = await collect(outputs, 2)
@@ -2803,7 +2838,7 @@ async def test_an_interrupt_preserves_scope_without_purging_dialog_appends(
         (graph.nodes["dialog"].session_identity, event, False, True, ())
     ]
     assert [item.chunk for item in inbox.queued] == [semantic_chunk]
-    assert inbox.counts["speaker"] == 1 and inbox.held_bytes == 20
+    assert (inbox.admitted, inbox.held_bytes) == (1, 20)
     if turn is None:
         assert not graph.playback.interrupted_output
     else:
@@ -2846,7 +2881,7 @@ async def test_interrupt_selects_submitted_reply_request_ids(
         (graph.nodes["speaker"].session_identity, event, True, False, request_ids)
     ]
     assert [item.chunk for item in inbox.queued] == [queued_chunk]
-    assert (inbox.counts["dialog"], inbox.held_bytes) == (1, unrelated_bytes)
+    assert (inbox.admitted, inbox.held_bytes) == (1, unrelated_bytes)
 
 
 @pytest.mark.asyncio
@@ -3527,9 +3562,8 @@ async def test_an_interrupt_drops_the_turns_unsent_fragments(monkeypatch):
     # note (luojiaxuan): the reader's node session has no running stages, so the control it forwards is recorded instead.
     monkeypatch.setattr(sessions, "control_node", control_node)
     reader.inbox.put("writer", blob_unit(1, 5000), None, 0)
-    appends = sessions.take_input(reader, reader.inbox.queued[0])
-    reader.inbox.queued.popleft()
-    reader.inbox.counts["writer"] -= 1
+    unit = reader.inbox.take()
+    appends = sessions.take_input(reader, unit)
     taken = [next(appends), next(appends)]
     await sessions.control_edge(
         graph,
@@ -3538,11 +3572,9 @@ async def test_an_interrupt_drops_the_turns_unsent_fragments(monkeypatch):
         replace(control_chunk(INTERRUPT, turn=1), format="session"),
     )
     assert list(appends) == [] and len(taken) == 2
-    assert (
-        reader.inbox.counts["writer"],
-        reader.inbox.held_bytes,
-        list(reader.inbox.queued),
-    ) == (0, 0, [])
+    assert reader.inbox.held_chunks == 1 and not reader.inbox.queued
+    reader.inbox.finish(unit)
+    assert reader.inbox.held_chunks == 0
     assert controlled == [graph.nodes["reader"].session_identity]
 
 

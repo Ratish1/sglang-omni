@@ -788,35 +788,25 @@ class SessionGraphRunner(CoordinatorSessions):
             for name in reading_nodes
             if self.is_edge_full(graph, name, GRAPH_INPUT, encoded_bytes)
         ]
-        if full:
-            oldest_inputs = {
-                name: next(
-                    (
-                        item
-                        for item in graph.nodes[name].inbox.queued
-                        if item.source == GRAPH_INPUT
-                    ),
-                    None,
-                )
-                for name in full
-            }
-            # Note (Junnan Li): Every input the append confirms, its own or a dropped one, needs an output slot before anything changes.
-            dropped_inputs = Counter(
-                item.client_sequence
-                for item in oldest_inputs.values()
-                if item is not None
-            )
-            confirmations = sum(
-                count == graph.pending_input_done[seq]
-                for seq, count in dropped_inputs.items()
-            ) + (0 if reading_nodes else 1)
-        else:
-            oldest_inputs = {}
-            confirmations = 0 if reading_nodes else 1
         if any(
             graph.graph.nodes[name].bound(GRAPH_INPUT).overflow == "block"
             for name in full
-        ) or self.is_output_full(graph, confirmations):
+        ):
+            raise QueueFullError()
+        else:
+            pass
+        oldest_inputs = {
+            name: graph.nodes[name].inbox.oldest_waiting(GRAPH_INPUT) for name in full
+        }
+        # Note (Junnan Li): Every input the append confirms, its own or a dropped one, needs an output slot before anything changes.
+        dropped_inputs = Counter(
+            item.client_sequence for item in oldest_inputs.values()
+        )
+        confirmations = sum(
+            count == graph.pending_input_done[seq]
+            for seq, count in dropped_inputs.items()
+        ) + (0 if reading_nodes else 1)
+        if self.is_output_full(graph, confirmations):
             raise QueueFullError()
         else:
             pass
@@ -825,12 +815,9 @@ class SessionGraphRunner(CoordinatorSessions):
         else:
             self.emit_graph_input_done(graph, GRAPH_INPUT, chunk)
         for name, dropped in oldest_inputs.items():
-            if dropped is None:
-                pass
-            else:
-                graph.nodes[name].inbox.drop(dropped)
-                graph.drain_wake.set()
-                self.confirm_graph_input(graph, name, dropped.chunk)
+            graph.nodes[name].inbox.drop(dropped)
+            graph.drain_wake.set()
+            self.confirm_graph_input(graph, name, dropped.chunk)
         if chunk.eos and not graph.graph.is_route:
             graph.end_input = chunk
             graph.eos_waiting = dict.fromkeys(reading_nodes, encoded_bytes)
@@ -907,21 +894,11 @@ class SessionGraphRunner(CoordinatorSessions):
     def edge_capacity(
         self, graph: SessionGraphRuntime, target: str, source: str
     ) -> int:
-        """The chunks an edge holds that the target's pump has not taken: the edge's bound plus max_pending_chunks. An edge with no declared bound holds max_pending_chunks more, and none more into the one node of a route, which has no edge in front of its session."""
-        edge_capacity = graph.edge_capacities.get((target, source))
-        if edge_capacity is not None:
-            return edge_capacity
-        else:
-            pass
         capacity = graph.graph.nodes[target].bound(source).capacity
-        if capacity is not None:
-            edge_capacity = capacity + graph.limits.max_pending_chunks
-        elif graph.graph.is_route:
-            edge_capacity = graph.limits.max_pending_chunks
+        if capacity is None:
+            return graph.limits.max_pending_chunks
         else:
-            edge_capacity = 2 * graph.limits.max_pending_chunks
-        graph.edge_capacities[(target, source)] = edge_capacity
-        return edge_capacity
+            return capacity
 
     def is_edge_full(
         self,
@@ -930,12 +907,12 @@ class SessionGraphRunner(CoordinatorSessions):
         source: str,
         encoded_bytes: int,
     ) -> bool:
-        """Whether the edge from source into target holds its chunk bound, or a chunk of encoded_bytes would take target's inbox over max_pending_bytes; an empty inbox takes any chunk."""
+        """Whether the edge from source into target holds its bound of chunks that target's session has not admitted. A route has no edge in front of its session, which takes a chunk of encoded_bytes or refuses it."""
         inbox = graph.nodes[target].inbox
-        return inbox.counts[source] >= self.edge_capacity(graph, target, source) or (
-            inbox.held_bytes > 0
-            and inbox.held_bytes + encoded_bytes > graph.limits.max_pending_bytes
-        )
+        if graph.graph.is_route:
+            return not inbox.has_room(encoded_bytes)
+        else:
+            return inbox.waiting[source] >= self.edge_capacity(graph, target, source)
 
     async def put_graph_inbox(
         self,
@@ -960,13 +937,7 @@ class SessionGraphRunner(CoordinatorSessions):
         elif overflow == "drop_oldest" and self.is_edge_full(
             graph, target, source, encoded_bytes
         ):
-            oldest = next(
-                (item for item in inbox.queued if item.source == source), None
-            )
-            if oldest is None:
-                pass
-            else:
-                inbox.drop(oldest)
+            inbox.drop(inbox.oldest_waiting(source))
         else:
             pass
         inbox.put(source, chunk, None, encoded_bytes)
