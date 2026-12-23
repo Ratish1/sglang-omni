@@ -7,6 +7,7 @@ import asyncio
 import itertools
 import logging
 import math
+import time
 import uuid
 from collections import Counter, deque
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
@@ -157,7 +158,7 @@ def output_chunk(output: OutputChunk) -> TimedChunk:
 
 @dataclass(kw_only=True, slots=True, eq=False)
 class InboxItem:
-    """An input a session has not taken: its source, the client seq it carries, its request id, its wire bytes against max_pending_bytes, and its arrival number, which places it against the session's waiting controls."""
+    """An input a session has not taken: its source, the client seq it carries, its request id, its wire bytes against max_pending_bytes, its arrival number, which places it against the session's waiting controls, and when the session admitted it."""
 
     source: str
     chunk: TimedChunk
@@ -165,6 +166,7 @@ class InboxItem:
     request_id: str
     encoded_bytes: int
     arrival: int
+    admitted_at_ns: int | None = None
 
 
 @dataclass(kw_only=True)
@@ -194,6 +196,7 @@ class NodeInbox:
             if not self.has_room(item.encoded_bytes):
                 break
             else:
+                item.admitted_at_ns = time.time_ns()
                 self.admitted += 1
                 self.held_chunks += 1
                 self.held_bytes += item.encoded_bytes
@@ -611,6 +614,7 @@ class CoordinatorSessions:
         chunk: TimedChunk,
         ready_timestamp_ns: int | None,
         ready_run_id: str | None,
+        admitted_at_ns: int | None = None,
     ) -> None:
         emit_session_unit_ready_event(
             request_id=request_id,
@@ -624,6 +628,7 @@ class CoordinatorSessions:
             event_name="session_unit_admitted",
             session_identity=session.session_identity,
             input_chunk=chunk,
+            timestamp_ns=admitted_at_ns,
         )
 
     def session_outputs(
@@ -850,7 +855,9 @@ class CoordinatorSessions:
                 else:
                     session.next_input = fragment.seq + 1
                     request_id = f"session-{uuid.uuid4()}"
-                    self.emit_input_events(session, request_id, fragment, None, None)
+                    self.emit_input_events(
+                        session, request_id, fragment, None, None, item.admitted_at_ns
+                    )
                     yield fragment, continues, request_id
         else:
             chunk = replace(item.chunk, seq=seq)
@@ -860,7 +867,9 @@ class CoordinatorSessions:
             else:
                 pass
             if item.client_sequence is None or not graph.graph.is_route:
-                self.emit_input_events(session, item.request_id, chunk, None, None)
+                self.emit_input_events(
+                    session, item.request_id, chunk, None, None, item.admitted_at_ns
+                )
             else:
                 # note (ratish): A route's unit was admitted when the conversation took it.
                 pass

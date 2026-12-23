@@ -8,6 +8,7 @@ import base64
 import hashlib
 import math
 import random
+import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from multiprocessing.queues import Queue
@@ -27,6 +28,7 @@ from sglang_omni.models.streaming_cascade.base import (
 )
 from sglang_omni.models.streaming_cascade.config import StreamingCascadePipelineConfig
 from sglang_omni.models.streaming_cascade.recognizers import UtteranceRecognizer
+from sglang_omni.pipeline import sessions as sessions_module
 from sglang_omni.pipeline.coordinator import Coordinator
 from sglang_omni.pipeline.session_delivery import MIN_SLICE_MS, DeliveryPacer
 from sglang_omni.pipeline.session_graph import SessionGraphRunner
@@ -1012,6 +1014,27 @@ async def test_the_edges_of_a_node_share_its_session_s_room_and_hold_their_own_b
         await asyncio.sleep(0)
     assert fourth.done() and second_of_other.done()
     assert inbox.held_chunks == 0 and not any(inbox.waiting.values())
+
+
+@pytest.mark.asyncio
+async def test_a_node_s_input_is_recorded_as_admitted_when_its_session_admitted_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The record was made when the pump took the input, so the profile no longer showed how long an admitted input waited."""
+    runner, graph, inbox = two_edge_reader(SessionLimits(), "block")
+    recorded = []
+    monkeypatch.setattr(
+        sessions_module,
+        "emit_session_unit_event",
+        lambda **event: recorded.append(event["timestamp_ns"]),
+    )
+    before = time.time_ns()
+    await runner.put_graph_inbox(graph, "reader", "writer", reader_text(0), 10)
+    after = time.time_ns()
+    await asyncio.sleep(0.002)
+    list(runner.take_input(graph.nodes["reader"], inbox.take()))
+    [admitted_at_ns] = recorded
+    assert before <= admitted_at_ns <= after
 
 
 @pytest.mark.asyncio
