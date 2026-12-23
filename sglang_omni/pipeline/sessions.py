@@ -79,6 +79,10 @@ class SessionStreamHandler(Protocol):
     def __call__(self, message: StreamMessage) -> None: ...
 
 
+# note (ratish): An input's start and the sum that gives the last one's end round apart by far less than this, and one sample at 192 kHz is 5,000 times longer.
+TIMING_ROUNDING_MS = 1e-6
+
+
 def check_timing(chunk: TimedChunk, modality_end_ms: dict[str, float] | None) -> None:
     """Finite timing and, against a timeline per modality, one that does not move backwards."""
     if (
@@ -89,7 +93,7 @@ def check_timing(chunk: TimedChunk, modality_end_ms: dict[str, float] | None) ->
         raise ValueError("input timing must be finite with a non-negative duration")
     elif modality_end_ms is None:
         pass
-    elif chunk.t_start_ms < modality_end_ms.get(chunk.modality, 0):
+    elif chunk.t_start_ms < modality_end_ms.get(chunk.modality, 0) - TIMING_ROUNDING_MS:
         raise ValueError("input timing overlaps or moves backwards")
     else:
         pass

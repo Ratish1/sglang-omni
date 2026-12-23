@@ -1155,6 +1155,26 @@ def test_a_graph_append_keeps_the_input_contract():
     assert graph.next_input == 2
 
 
+def test_an_input_starts_where_the_last_one_ended_whatever_the_rounding() -> None:
+    sessions = SessionGraphRunner()
+    graph = input_runtime(
+        {"reply": SessionNode(("reply",), ("input",))}, SessionLimits()
+    )
+    start_ms, middle_ms, end_ms, overlap_ms = (
+        samples * 1000 / 24000 for samples in (770, 2690, 4610, 4609)
+    )
+    assert middle_ms < start_ms + (middle_ms - start_ms)
+    for seq, (from_ms, to_ms) in enumerate(
+        ((start_ms, middle_ms), (middle_ms, end_ms))
+    ):
+        sessions.append_graph(
+            graph, TimedChunk("audio", from_ms, to_ms - from_ms, seq, b"pcm")
+        )
+    with pytest.raises(ValueError, match="overlaps"):
+        sessions.append_graph(graph, TimedChunk("audio", overlap_ms, 80, 2, b"pcm"))
+    assert graph.next_input == 2
+
+
 def test_a_graph_append_learns_its_input_is_done_once_every_reader_confirmed_it():
     sessions = SessionGraphRunner()
     graph = input_runtime(
