@@ -27,7 +27,7 @@ class Playback:
     unpaced: deque[tuple[OutputChunk, int, str]] = field(default_factory=deque)
     output_wake: asyncio.Event = field(default_factory=asyncio.Event)
     output_bytes: int = 0
-    # The outputs a route's node handed over since the client's reader last took one; with no reader they reach limits.max_output_chunks.
+    # The outputs a route's node handed over since the client's reader last emptied its pacer.
     unread_outputs: int = 0
     pacers: dict[str, DeliveryPacer] = field(default_factory=dict)
     active_reply_turn: int | None = None
@@ -147,13 +147,19 @@ class Playback:
         else:
             pass
 
+    def has_room(self, size: int) -> bool:
+        """Whether a route's node may hand over an output of size bytes."""
+        return (
+            self.unread_outputs < self.limits.max_output_chunks
+            and self.output_bytes + size <= self.limits.max_output_bytes
+        )
+
     def is_full(self) -> bool:
         """Whether unpaced holds max_output_chunks outputs."""
         return self.limits.max_output_chunks <= len(self.unpaced)
 
     def take(self, now: float) -> tuple[OutputChunk, int, str] | None:
         """The next output for the client and its budgeted bytes and node: a notice first, then unpaced output, then what a pacer released, in node order; a pacer whose released output is all taken releases at now when its queue changed or its first held output is due; None when nothing may leave."""
-        self.unread_outputs = 0
         if self.notices:
             return self.notices.popleft(), 0, GRAPH_INPUT
         elif self.unpaced:
@@ -176,6 +182,7 @@ class Playback:
                 pass
             elif delay_s == 0 or name in self.changed_pacers:
                 self.changed_pacers.discard(name)
+                self.unread_outputs = 0
                 pacer.unsent.extend(pacer.release(now))
                 delay_s = None if pacer.unsent else pacer.delay_s(now)
             else:

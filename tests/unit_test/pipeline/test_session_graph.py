@@ -751,8 +751,16 @@ async def test_an_interrupted_node_publishes_only_the_end_of_the_interrupted_tur
     ]
 
 
-class EarlyOutputRunner(SessionGraphRunner):
-    """A route whose stage emits as soon as it is read, before its open has returned."""
+def text_output(text: str) -> TimedChunk:
+    return TimedChunk("text", 0, 0, 0, {"text": text}, "text")
+
+
+class RouteRunner(SessionGraphRunner):
+    """A route without its stages: a test emits what they would send. Given early_output, the stage sends it before the open has returned."""
+
+    def __init__(self, early_output: TimedChunk | None = None) -> None:
+        super().__init__()
+        self.early_output = early_output
 
     async def open_route(
         self, request, *, stages, limits, session_id, begins_at_entry_stage
@@ -765,21 +773,50 @@ class EarlyOutputRunner(SessionGraphRunner):
             limits=limits,
         )
         self.sessions[session_id] = session
-        greeting = TimedChunk("text", 0, 0, 0, {"text": "hello"}, "text")
-        self.emit_session_output(session, "read", 0, greeting)
+        if self.early_output is not None:
+            self.emit(session, self.early_output)
+        else:
+            pass
         return session.session_identity
+
+    def emit(self, session: Session, chunk: TimedChunk) -> None:
+        self.emit_session_output(session, "read", 0, chunk)
+
+
+async def open_test_route(
+    runner: RouteRunner, limits: SessionLimits | None = None
+) -> tuple[SessionGraphRuntime, Session]:
+    await runner.open_graph(
+        OmniRequest(None), graph=route_graph(["reply"]), limits=limits, session_id="s"
+    )
+    graph = runner.graphs["s"]
+    return graph, graph.nodes["route"]
 
 
 @pytest.mark.asyncio
 async def test_what_a_route_s_stage_sends_before_its_open_returned_reaches_the_client():
-    runner = EarlyOutputRunner()
-    await runner.open_graph(
-        OmniRequest(None), graph=route_graph(["reply"]), limits=None, session_id="s"
-    )
-    graph = runner.graphs["s"]
+    runner = RouteRunner(early_output=text_output("hello"))
+    graph, session = await open_test_route(runner)
     assert runner.take_graph_output(graph).payload == {"text": "hello"}
     assert runner.take_graph_output(graph) is None
-    assert graph.playback.output_bytes == graph.nodes["route"].output_bytes == 0
+    assert graph.playback.output_bytes == session.output_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_a_route_counts_what_its_stage_sent_since_the_reader_last_emptied_it():
+    """Every single output the reader took started the count again, so a slow reader never met the limit."""
+    runner = RouteRunner()
+    graph, session = await open_test_route(runner, SessionLimits(max_output_chunks=2))
+    for text in ("one", "two"):
+        runner.emit(session, text_output(text))
+    assert runner.take_graph_output(graph).payload == {"text": "one"}
+    runner.emit(session, text_output("three"))
+    assert runner.take_graph_output(graph).payload == {"text": "two"}
+    runner.emit(session, text_output("four"))
+    with pytest.raises(SessionOutputBudgetError, match="session output budget"):
+        runner.emit(session, text_output("five"))
+    assert runner.take_graph_output(graph).payload == {"text": "three"}
+    runner.emit(session, text_output("six"))
 
 
 def bounded_reader_runtime(sessions: SessionGraphRunner) -> SessionGraphRuntime:

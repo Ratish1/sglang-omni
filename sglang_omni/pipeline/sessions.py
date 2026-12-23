@@ -729,10 +729,17 @@ class CoordinatorSessions:
         else:
             pass
         size = wire_size(output.to_dict())
-        if (
-            len(session.outputs) >= session.limits.max_output_chunks
-            or session.output_bytes + size > session.limits.max_output_bytes
-        ):
+        graph = session.conversation
+        # note (ratish): A route has no readers and no edges, so its node's output goes straight to what the client hears, as one hop.
+        is_route = graph is not None and graph.graph.is_route
+        if is_route:
+            has_room = graph.playback.has_room(size)
+        else:
+            has_room = (
+                len(session.outputs) < session.limits.max_output_chunks
+                and session.output_bytes + size <= session.limits.max_output_bytes
+            )
+        if not has_room:
             raise SessionOutputBudgetError()
         else:
             pass
@@ -745,9 +752,7 @@ class CoordinatorSessions:
                 session_identity=session.session_identity,
                 input_chunk=chunk,
             )
-        graph = session.conversation
-        if graph is not None and graph.graph.is_route:
-            # note (ratish): A route has no readers and no edges, so its node's output goes straight to what the client hears, as one hop.
+        if is_route:
             self.publish_route_output(graph, session.name, output, size)
         else:
             session.outputs.append((output, size))

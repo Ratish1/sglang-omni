@@ -21,7 +21,6 @@ from sglang_omni.pipeline.sessions import (
     check_timing,
     output_chunk,
 )
-from sglang_omni.pipeline.types import SessionOutputBudgetError
 from sglang_omni.proto import OmniRequest
 from sglang_omni.proto.session import (
     GRAPH_INPUT,
@@ -952,11 +951,8 @@ class SessionGraphRunner(CoordinatorSessions):
     def publish_route_output(
         self, graph: SessionGraphRuntime, name: str, output: OutputChunk, size: int
     ) -> None:
-        """Hand a route's node output to the client's playback as the node made it: a confirmation closes its client input, and a reply chunk is dropped when its turn was interrupted. Outputs no reader has taken count against the playback's max_output_chunks."""
-        if graph.playback.limits.max_output_chunks <= graph.playback.unread_outputs:
-            raise SessionOutputBudgetError()
-        else:
-            graph.playback.unread_outputs += 1
+        """Hand a route's node output to the client's playback as the node made it; a confirmation closes its client input."""
+        graph.playback.unread_outputs += 1
         if output.kind == "input_done":
             client_seq = graph.client_sequences[name].pop(output.input_seq, None)
             if client_seq is None:
@@ -965,11 +961,7 @@ class SessionGraphRunner(CoordinatorSessions):
                 # note (ratish): One node reads a route's input and numbers it as the client does, so the node's confirmation is the client's and keeps its place among the node's outputs.
                 graph.pending_input_done.pop(client_seq, None)
                 graph.playback.offer(name, output, graph.playback.pacers[name], size)
-        elif (
-            self.is_interrupted(graph, name, output)
-            or not self.is_client_output(graph, name, output)
-            or graph.playback.is_presentation_interrupted(name, output)
-        ):
+        elif not self.is_client_output(graph, name, output):
             pass
         else:
             graph.playback.offer(name, output, graph.playback.pacers[name], size)
