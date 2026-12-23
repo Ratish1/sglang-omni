@@ -170,7 +170,7 @@ class CodecState:
     emitted_samples: int = 0
     is_ended: bool = False
     tool_call_count: int = 0
-    # note (ratish): The session is one reply: its turn opens at the first unit that says something and ends with the input.
+    # note (ratish): The session is one reply: its turn opens with its first unit and ends with the input.
     is_turn_open: bool = False
 
 
@@ -258,16 +258,17 @@ class CodecHooks(SessionHooks):
             )
         else:
             pass
+        duration_ms = len(pcm) * 1000 / (PCM16_SAMPLE_BYTES * OUTPUT_SAMPLE_RATE)
         context.emit(
             TimedChunk(
                 "audio",
                 chunk.t_start_ms,
-                len(pcm) * 1000 / (PCM16_SAMPLE_BYTES * OUTPUT_SAMPLE_RATE),
+                duration_ms,
                 chunk.seq,
                 payload.data,
                 format=VOICE_UNIT,
                 eos=eos,
-                turn=turn if state.is_turn_open else chunk.turn,
+                turn=turn,
             )
         )
         tool_calls = model_output.get(TOOL_CALLS)
@@ -291,9 +292,13 @@ class CodecHooks(SessionHooks):
             )
         else:
             pass
-        if eos and state.is_turn_open:
+        if eos:
             state.is_turn_open = False
-            context.emit(session_control(TURN_DONE, chunk.t_start_ms, chunk.seq, turn))
+            context.emit(
+                session_control(
+                    TURN_DONE, chunk.t_start_ms + duration_ms, chunk.seq, turn
+                )
+            )
         else:
             pass
         return payload

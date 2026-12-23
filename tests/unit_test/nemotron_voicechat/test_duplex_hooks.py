@@ -317,6 +317,26 @@ def test_codec_preserves_reply_turn_separately_from_call_ids(reply_turn) -> None
     ]
 
 
+def test_the_reply_ends_where_its_last_audio_ends() -> None:
+    hooks = CodecHooks(ConstantFrameDecoder(), "cpu")
+    session_identity = SessionIdentity("reply-end")
+    hooks.open(session_identity, OmniRequest(None))
+    emitted: list[TimedChunk] = []
+    context = SessionContext(
+        session_identity=session_identity,
+        cancelled=threading.Event(),
+        emit=emitted.append,
+    )
+    hooks.append(
+        TimedChunk("audio", 8000, 80, 100, bytes(2560), "pcm16", eos=True),
+        stage_payload({"codes": torch.zeros(1, 1, dtype=torch.long), "eos": True}),
+        context,
+    )
+    started, voice, ended = emitted
+    assert voice.duration_ms > 0
+    assert (started.t_start_ms, ended.t_start_ms) == (8000, 8000 + voice.duration_ms)
+
+
 def test_codec_empty_session_drains_without_audio() -> None:
     hooks = CodecHooks(ConstantFrameDecoder(), "cpu")
     session_identity = SessionIdentity("empty-codec")
