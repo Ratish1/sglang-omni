@@ -205,7 +205,7 @@ class GenerationState:
     output_channels: int
     emitted_samples: int = 0
     frames_stepped: int = 0
-    # The session is one reply: its turn opens with the first audio and ends with the input. The audio carries no turn, since the pacer times a spoken reply and this music leaves as it is made.
+    # The session is one reply: its turn opens with the first frame, which has no samples yet, and ends with the input. The audio carries no turn, since the pacer times a spoken reply and this music leaves as it is made.
     is_turn_open: bool = False
 
 
@@ -323,7 +323,7 @@ class MagentaRT3Hooks(BatchedSessionHooks):
             else:
                 samples = mono_samples[sample_offset : sample_offset + sample_count]
                 chunk_format = PCM16
-            if not state.is_turn_open and sample_count:
+            if not state.is_turn_open:
                 state.is_turn_open = True
                 append.context.emit(
                     session_control(
@@ -343,7 +343,7 @@ class MagentaRT3Hooks(BatchedSessionHooks):
                     eos=append.chunk.eos,
                 )
             )
-            if append.chunk.eos and state.is_turn_open:
+            if append.chunk.eos:
                 state.is_turn_open = False
                 append.context.emit(
                     session_control(

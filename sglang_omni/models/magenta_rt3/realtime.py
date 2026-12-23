@@ -24,6 +24,7 @@ from sglang_omni.models.magenta_rt3.session_hooks import (
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import OutputChunk, SessionLimits, TimedChunk
 from sglang_omni.proto.streams import (
+    AUDIO_FORMATS,
     CONFIGURE,
     CONTROL,
     PCM16,
@@ -35,7 +36,7 @@ from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
-from sglang_omni.serve.realtime.output import OutputEvent, ReplyFormat, TurnFailure
+from sglang_omni.serve.realtime.output import ReplyFormat, TurnFailure
 from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import (
@@ -106,18 +107,23 @@ class MagentaRT3RealtimeAdapter(SessionBridge):
             limits=session_limits,
             request_builder=self.build_session_request,
             reply_format=ReplyFormat(
-                "{session}-o{open}", "{response}-message", has_text=False
+                "{session}-o{open}",
+                "{response}-message",
+                has_text=False,
+                has_audio=True,
             ),
         )
 
-    def on_audio(self, output: OutputChunk) -> list[OutputEvent]:
-        """Every frame belongs to the session's one accompaniment; a frame with no samples sends no delta."""
-        events = self.start_response(output)
-        if output.payload:
-            events.append(self.response.write_audio(self.decode_output(output.payload)))
+    def on_release(self, output: OutputChunk) -> list[OutputChunk]:
+        """A frame with no samples sends no delta."""
+        if (
+            output.kind == "data"
+            and output.format in AUDIO_FORMATS
+            and not output.payload
+        ):
+            return []
         else:
-            pass
-        return events
+            return [output]
 
     def build_session_request(self, session: SessionConfiguration) -> OmniRequest:
         """The session's controls and output channel count, plus its reference audio as an audio style prompt."""

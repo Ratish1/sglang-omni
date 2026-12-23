@@ -285,17 +285,23 @@ def test_an_empty_end_of_input_emits_the_flushed_last_answer(hooks):
     assert final.eos and len(final.payload) == FRAME_SAMPLES * 2
 
 
-def test_the_end_of_input_ends_the_accompaniment_as_input_audio_ended(hooks):
+@pytest.mark.parametrize("has_audio", [True, False])
+def test_the_accompaniment_s_turn_runs_from_the_first_frame_to_the_input_s_end(
+    hooks, has_audio: bool
+):
     ingest, generate = hooks
     session = Session(ingest, generate, "a", {})
-    generate.append_batch([session.ingest_unit(bytes(FRAME_SAMPLES * 2))])
+    if has_audio:
+        generate.append_batch([session.ingest_unit(bytes(FRAME_SAMPLES * 2))])
+    else:
+        pass
     generate.append_batch([session.ingest_unit(b"", eos=True)])
-    assert [
-        chunk.payload for chunk in session.emitted if chunk.format == SESSION_CONTROL
-    ] == [
-        {"type": TURN_STARTED},
-        {"type": TURN_DONE, TURN_END_REASON: "input_audio_ended"},
-    ]
+    assert session.emitted[0].payload == {"type": TURN_STARTED}
+    assert session.emitted[-1].payload == {
+        "type": TURN_DONE,
+        TURN_END_REASON: "input_audio_ended",
+    }
+    assert all(chunk.format == PCM16 for chunk in session.emitted[1:-1])
 
 
 def test_a_text_style_update_rides_on_the_next_unit(hooks):

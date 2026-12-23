@@ -10,17 +10,27 @@ from sglang_omni.models.magenta_rt3.config import (
     INGEST_STAGE,
     MagentaRT3SessionPipelineConfig,
 )
+from sglang_omni.models.magenta_rt3.controls import StyleResolver
 from sglang_omni.models.magenta_rt3.realtime import (
     MagentaRT3RealtimeAdapter,
     create_realtime_deployment,
 )
-from sglang_omni.proto.session import SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import AUDIO, CONFIGURE, PCM16
+from sglang_omni.models.magenta_rt3.session_hooks import IngestHooks, MagentaRT3Hooks
+from sglang_omni.proto.session import OutputChunk, SessionIdentity, TimedChunk
+from sglang_omni.proto.streams import CONFIGURE
 from sglang_omni.serve.realtime.negotiation import SessionNegotiation
-from sglang_omni.serve.realtime.output import AudioDelta, ResponseStarted, UnitRead
+from sglang_omni.serve.realtime.output import (
+    AudioDelta,
+    AudioFinished,
+    ResponseFinished,
+    ResponseStarted,
+    UnitRead,
+)
 from sglang_omni.serve.realtime.schema import AudioReference
-from sglang_omni.serve.realtime.types import ProtocolError
+from sglang_omni.serve.realtime.types import ProtocolError, Unit
 from tests.unit_test.fixtures.session_client import FakeSessionClient, start_sender
+from tests.unit_test.magenta_rt3.conftest import FakeMusicCoCa, create_engine
+from tests.unit_test.magenta_rt3.test_session_hooks import FRAME_SAMPLES, Session
 
 MONO_AUDIO = {
     "input": {"format": {"type": "audio/pcm", "rate": 48_000}},
@@ -214,9 +224,42 @@ def test_negotiation_grants_stereo_in_and_out():
         )
 
 
+class StageClient(FakeSessionClient):
+    """A session whose output is what the real stages emit for each input."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.generate = MagentaRT3Hooks(create_engine(max_rows=1))
+        self.stage = Session(
+            IngestHooks(StyleResolver(FakeMusicCoCa())), self.generate, "a", {}
+        )
+
+    def answer(self, chunk: TimedChunk) -> None:
+        emitted_count = len(self.stage.emitted)
+        self.generate.append_batch(
+            [self.stage.ingest_unit(chunk.payload, eos=chunk.eos)]
+        )
+        for output in self.stage.emitted[emitted_count:]:
+            self.outputs.put_nowait(
+                OutputChunk(
+                    self.identity,
+                    0,
+                    chunk.seq,
+                    output.modality,
+                    output.t_start_ms,
+                    output.duration_ms,
+                    output.payload,
+                    output.format,
+                    eos=output.eos,
+                    turn=output.turn,
+                )
+            )
+
+
 @pytest.mark.asyncio
-async def test_an_empty_frame_opens_the_accompaniment_without_a_delta():
-    client = FakeSessionClient()
+async def test_the_accompaniment_is_one_response_that_ends_with_the_input():
+    """The response opened on the first frame, which has no samples, and the stage's turn on the second, so the turn's end closed nothing and the client never got a response.done."""
+    client = StageClient()
     adapter = MagentaRT3RealtimeAdapter(client)
     events = []
 
@@ -226,12 +269,17 @@ async def test_an_empty_frame_opens_the_accompaniment_without_a_delta():
     wake = asyncio.Event()
     await adapter.open("rt", {"audio": MONO_AUDIO}, wake)
     sender = start_sender(adapter, sink, wake)
-    client.emit(AUDIO, PCM16, b"")
-    client.emit(AUDIO, PCM16, b"\1\0")
+    await adapter.process(Unit(0, 0, bytes(FRAME_SAMPLES * 2), FRAME_SAMPLES))
+    await adapter.process(Unit(1, FRAME_SAMPLES, b"", 0, eos=True))
     await asyncio.sleep(0.01)
-    assert [event for event in events if not isinstance(event, UnitRead)] == [
-        ResponseStarted("session-o3"),
-        AudioDelta("session-o3", "session-o3-message", b"\1\0"),
-    ]
+    response, item = "session-o3", "session-o3-message"
+    started, first_read, delta, audio_finished, finished, last_read = events
+    assert started == ResponseStarted(response)
+    assert isinstance(delta, AudioDelta) and len(delta.pcm) == FRAME_SAMPLES * 2
+    assert audio_finished == AudioFinished(response, item)
+    assert finished == ResponseFinished(
+        response, item, "", True, "completed", "input_audio_ended"
+    )
+    assert first_read == last_read == UnitRead()
     await adapter.close()
     await sender
