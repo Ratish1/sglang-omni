@@ -7,6 +7,8 @@ import logging
 from array import array
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from functools import partial
+from queue import Queue
 from typing import Protocol
 
 import torch
@@ -37,6 +39,7 @@ from sglang_omni.proto.session import (
     find_session_operation,
 )
 from sglang_omni.scheduling.message import OutgoingMessage
+from sglang_omni.scheduling.session import ChunkEmitter
 from sglang_omni.scheduling.sglang_backend.history_cut import (
     DraftSessionKV,
     HistoryCut,
@@ -116,6 +119,7 @@ class BridgeScheduler(Protocol):
     token_to_kv_pool_allocator: TokenToKVPoolAllocator
     model_config: ModelVocabulary
     waiting_queue: IndexedReqList
+    outbox: Queue[OutgoingMessage]
     max_running_requests: int
     max_req_len: int
 
@@ -187,6 +191,11 @@ class ARSessionAdapter:
 
     def open(self, session_identity: SessionIdentity, request: OmniRequest) -> None:
         """Initialize auxiliary model history after the streaming session is created."""
+
+    def attach_output_stream(
+        self, session_identity: SessionIdentity, emit: ChunkEmitter
+    ) -> None:
+        """Take the session's output stream for chunks emitted outside a unit's generation; an adapter that emits only from its units lets it pass."""
 
     def close(self, session_identity: SessionIdentity) -> None:
         """Release auxiliary history after streaming session work and KV are released."""
@@ -323,7 +332,7 @@ class BridgeSession:
     unit: SessionUnit | None = None
     # note (Junnan Li): KV rebuilds need embeddings from every completed unit.
     embedding_spans: list[EmbeddingSpan] = field(default_factory=list)
-    # The session's read; an AR stage emits only inside appends, so the close answers it.
+    # The session's read: what the adapter emits outside a unit's generation streams on it, and the close answers it.
     output_read: StagePayload | None = None
     # note (bianyutong): The finished unit a draft unit follows, until the draft starts or the next input arrives first.
     draft_source_unit: SessionUnit | None = None
@@ -374,6 +383,9 @@ class ARSessionBridge:
                     session_identity=session_identity
                 )
                 self.adapter.open(session_identity, payload.request)
+                self.adapter.attach_output_stream(
+                    session_identity, partial(self.emit_output, session_identity)
+                )
                 payload.data = {"opened": True}
                 return [payload]
             else:
@@ -404,6 +416,21 @@ class ARSessionBridge:
             return [payload]
         else:
             raise ValueError("unknown session operation")
+
+    def emit_output(self, session_identity: SessionIdentity, chunk: TimedChunk) -> None:
+        """Stream a chunk emitted outside a unit's generation on the session's read."""
+        reader = self.sessions[session_identity.id].output_read
+        if reader is None:
+            raise RuntimeError("session has no output reader")
+        else:
+            self.bridge_scheduler.outbox.put(
+                OutgoingMessage(
+                    request_id=reader.request_id,
+                    type="stream",
+                    data=chunk.to_dict(),
+                    metadata={"modality": chunk.modality},
+                )
+            )
 
     def accept(self, payload: StagePayload, operation: SessionOperation) -> SessionUnit:
         chunk = operation.chunk

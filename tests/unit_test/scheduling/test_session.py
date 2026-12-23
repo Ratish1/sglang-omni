@@ -926,15 +926,22 @@ def test_an_ar_stage_holds_the_read_takes_a_control_and_answers_the_read_at_clos
         answered = []
         while not scheduler.outbox.empty():
             message = scheduler.outbox.get_nowait()
-            answered.append((message.request_id, message.data.data))
+            data = message.data if message.type == "stream" else message.data.data
+            answered.append((message.request_id, data))
         return answered
 
     assert route("open", "open") == [("open", {"opened": True})]
     assert route("read", "read") == []
+    # What the adapter emits at a control streams on the read, ahead of the control's answer.
+    (_, emit), _ = adapter.attach_output_stream.call_args
+    stopped = control_chunk("turn.interrupted")
+    adapter.control.side_effect = lambda *_: emit(stopped)
     assert route("control", "control", chunk=event) == [
-        ("control", {"controlled": True})
+        ("read", stopped.to_dict()),
+        ("control", {"controlled": True}),
     ]
     adapter.control.assert_called_once_with(identity, event)
+    adapter.control.side_effect = None
     assert route("preempt", "control", chunk=event, should_preempt=True) == [
         ("preempt", {"controlled": True})
     ]
