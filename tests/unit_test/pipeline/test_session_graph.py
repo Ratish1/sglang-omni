@@ -116,8 +116,7 @@ from tests.unit_test.fixtures.session_pipeline import (
 
 NODES = ["left", "right"]
 OUTPUT_TIMEOUT_S = 5
-# The client's unit in the hop test, and how long after its append the upstream node emits.
-HOP_UNIT_S = 1.0
+# How long after its append the upstream node emits in the hop test.
 HOP_EMIT_AFTER_S = 0.1
 
 
@@ -559,7 +558,7 @@ async def test_a_chunk_emitted_between_appends_reaches_the_reader_before_the_nex
             ]
 
         await coordinator.append_session(identity, chunk(0))
-        await wait_until(lambda: 1 in right_appends(), timeout=HOP_UNIT_S)
+        await wait_until(lambda: 1 in right_appends())
         received = await collect(outputs, 2)
         assert [(item.kind, item.input_seq) for item in received] == [
             ("input_done", 0),

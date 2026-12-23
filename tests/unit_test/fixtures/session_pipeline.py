@@ -413,7 +413,9 @@ async def pipeline(
         replica_topology=topology,
         session_route=(lambda: names) if is_chained else None,
     )
-    events = ctx.Queue()
+    # note (ratish): A managed queue holds an event once put returns, where a plain one sends it from a thread; so an event is there before the coordinator hears that its stage is done, and two stages' events keep their order.
+    manager = ctx.Manager()
+    events = manager.Queue()
     processes = []
     await coordinator.start()
     loop = asyncio.create_task(coordinator.run_completion_loop())
@@ -452,7 +454,7 @@ async def pipeline(
                 process.kill()
                 process.join()
             assert process.exitcode == process.expected_exitcode
-        events.close()
+        manager.shutdown()
 
 
 def operation_metadata(
