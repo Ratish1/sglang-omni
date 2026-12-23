@@ -216,31 +216,6 @@ async def test_output_overflow_closes_session(linear_pair):
 
 
 @pytest.mark.asyncio(loop_scope="session")
-async def test_a_client_that_bounds_output_by_bytes_may_leave_more_than_max_output_chunks_unread(
-    linear_pair,
-):
-    """A connection whose client reads slowly holds what the Session made up to the connection's byte bound; turns red if the Session's own chunk bound closes it first."""
-    coordinator, _, _ = linear_pair
-    session_identity = await coordinator.open_session(
-        OmniRequest(None, {"cadence": 3}),
-        stages=["source", "sink"],
-        limits=SessionLimits(max_output_chunks=1),
-        client_output_bytes=1 << 20,
-    )
-    take = coordinator.session_output_taker(session_identity)
-    for seq in range(3):
-        await coordinator.append_session(session_identity, chunk(seq))
-    graph = coordinator.get_graph(session_identity)
-    await wait_until(lambda: not graph.pending_input_done)
-    taken = []
-    while (output := take()) is not None:
-        taken.append(output)
-    assert [item.input_seq for item in taken if item.kind == "input_done"] == [0, 1, 2]
-    assert session_identity.id in coordinator.sessions
-    await coordinator.close_session(session_identity)
-
-
-@pytest.mark.asyncio(loop_scope="session")
 async def test_a_route_open_takes_one_open_index(linear_pair):
     """Reply ids and sampling seeds carry the open index, so the next route's index is the next number; turns red if a route's conversation takes an index beside its node's."""
     coordinator, _, _ = linear_pair

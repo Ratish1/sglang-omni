@@ -34,7 +34,6 @@ from sglang_omni.proto.session import (
     SessionIdentity,
     SessionLimits,
     SessionNode,
-    SessionObserver,
     SessionOperation,
     SessionOperationKind,
     TentativeBargeInSources,
@@ -155,31 +154,6 @@ def output_chunk(output: OutputChunk) -> TimedChunk:
     )
 
 
-def end_input_waits(
-    waiters: dict[int, asyncio.Future[None]], error: BaseException | None
-) -> None:
-    """A closed session ends the waits for its inputs: with its error, or cancelled when it closed without one."""
-    for waiter in waiters.values():
-        if waiter.done():
-            pass
-        elif error is None:
-            waiter.cancel()
-        else:
-            waiter.set_exception(error)
-    waiters.clear()
-
-
-def finish_input_wait(
-    waiters: dict[int, asyncio.Future[None]], input_sequence: int
-) -> None:
-    """The input's input_done entered the output: resolve the wait its append gave for it."""
-    waiter = waiters.pop(input_sequence, None)
-    if waiter is not None and not waiter.done():
-        waiter.set_result(None)
-    else:
-        pass
-
-
 @dataclass(kw_only=True, slots=True)
 class InboxItem:
     """An input a session has not taken: its source, the client seq it carries, its request id, its wire bytes against max_pending_bytes, and its arrival number, which places it against the session's waiting controls."""
@@ -288,7 +262,6 @@ class SessionGraphRuntime:
     input_readers: dict[str | None, tuple[str, ...]] = field(default_factory=dict)
     edge_capacities: dict[tuple[str, str], int] = field(default_factory=dict)
     pending_input_done: dict[int, int] = field(default_factory=dict)
-    input_waiters: dict[int, asyncio.Future[None]] = field(default_factory=dict)
     output_end_ms: float = 0.0
     reply_start_ms: float = 0.0
     open_turns: set[int] = field(default_factory=set)
@@ -308,7 +281,6 @@ class SessionGraphRuntime:
     cleanup_error: BaseException | None = None
     is_closing: bool = False
     has_output_consumer: bool = False
-    observer: SessionObserver | None = None
     close_task: asyncio.Task[None] | None = None
 
     def __post_init__(self) -> None:
@@ -406,9 +378,6 @@ class CoordinatorSessions:
         session_id: str | None = None,
         tentative_barge_in: bool = False,
         notifies_output_control: bool = False,
-        client_output_bytes: int | None = None,
-        output_wake: asyncio.Event | None = None,
-        observer: SessionObserver | None = None,
     ) -> SessionIdentity:
         """Open an explicit route, or else the pipeline's declared Session, before accepting input.
 
@@ -437,9 +406,6 @@ class CoordinatorSessions:
                     session_id=session_id,
                     tentative_barge_in=tentative_barge_in,
                     notifies_output_control=notifies_output_control,
-                    client_output_bytes=client_output_bytes,
-                    output_wake=output_wake,
-                    observer=observer,
                 )
             except QueueFullError as rejection:
                 if not session_close_wake.is_set() and not self.has_closing_sessions():
@@ -562,22 +528,17 @@ class CoordinatorSessions:
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
-        done: asyncio.Future[None] | None = None,
     ) -> int:
         """Accept input in global seq order, independently of output consumption.
 
         Rejected input keeps its seq for retry; accepted input must not be
-        resubmitted. done, when given with an accepted input, is resolved
-        when the input's input_done enters the output, before any client
-        reads it; a session that closes first fails it with its error or
-        cancels it.
+        resubmitted.
         """
         return self.append_graph(
             self.get_graph(session_identity),
             chunk,
             ready_timestamp_ns=ready_timestamp_ns,
             ready_run_id=ready_run_id,
-            done=done,
         )
 
     def is_interrupted(
@@ -618,12 +579,6 @@ class CoordinatorSessions:
     ) -> AsyncIterator[OutputChunk]:
         """What the client of a conversation hears, for one consumer; a consumer that leaves closes the conversation."""
         return self.graph_outputs(self.get_graph(session_identity))
-
-    def session_output_taker(
-        self, session_identity: SessionIdentity
-    ) -> Callable[[], OutputChunk | None]:
-        """What the client of a conversation hears, for one reader that takes without waiting; see graph_output_taker."""
-        return self.graph_output_taker(self.get_graph(session_identity))
 
     async def take_node_outputs(self, session: Session) -> AsyncIterator[OutputChunk]:
         """A node's outputs for the one router of its conversation; a router that leaves closes the node."""

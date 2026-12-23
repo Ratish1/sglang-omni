@@ -96,8 +96,6 @@ TURN_INTERRUPTED = "turn.interrupted"  # the reply stopped before its end
 TURN_END_REASON = "reason"
 # A reply whose generation stopped at the talker's token budget: the talker flags its terminal stream item with this, and the audio owner repeats the flag on the reply's turn.done so the client can report an incomplete response.
 REPLY_TRUNCATED = "reply_truncated"
-# On turn.interrupted: the reply had audio its connection had not sent, which the Session dropped, so the response still ends its audio.
-AUDIO_DROPPED = "audio_dropped"
 # The error a synthesizer speaking a tool call's text flags on that speech's turn.done, so the model is told instead of the Session failing.
 SPEECH_ERROR = "speech_error"
 # Beside SPEECH_ERROR: the characters of the speech's text whose sentences the synthesizer had spoken before it failed.

@@ -8,9 +8,8 @@ import base64
 import hashlib
 import math
 import random
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from dataclasses import replace
-from functools import partial
 from multiprocessing.queues import Queue
 from pathlib import Path
 
@@ -366,27 +365,6 @@ def test_graph_outputs_count_against_max_output_bytes_until_the_client_takes_the
         SessionOutputBudgetError, match="node 'right' exceeds max_output_bytes"
     ):
         graph.playback.reserve_graph_output("right", size)
-
-
-@pytest.mark.asyncio
-async def test_a_client_at_its_connection_s_pace_brings_the_budget_of_its_queue(
-    tmp_path,
-):
-    graph = SessionGraph(
-        nodes={name: SessionNode(stages=(name,), inputs=("input",)) for name in NODES},
-        publish={name: ("text",) for name in NODES},
-    )
-    async with pipeline(tmp_path, names=NODES) as (coordinator, _, _):
-        coordinator.session_graph = graph
-        identity = await coordinator.open_session(
-            OmniRequest(None), client_output_bytes=1 << 25
-        )
-        runtime = coordinator.graphs[identity.id]
-        assert runtime.playback.limits == replace(
-            SessionLimits(), max_output_chunks=0, max_output_bytes=1 << 25
-        )
-        assert runtime.limits == SessionLimits()
-        await coordinator.close_session(identity)
 
 
 @pytest.mark.asyncio
@@ -1174,22 +1152,6 @@ def test_an_input_starts_where_the_last_one_ended_whatever_the_rounding() -> Non
     with pytest.raises(ValueError, match="overlaps"):
         sessions.append_graph(graph, TimedChunk("audio", overlap_ms, 80, 2, b"pcm"))
     assert graph.next_input == 2
-
-
-def test_a_graph_append_learns_its_input_is_done_once_every_reader_confirmed_it():
-    sessions = SessionGraphRunner()
-    graph = input_runtime(
-        {name: SessionNode((name,), ("input",)) for name in NODES}, SessionLimits()
-    )
-    loop = asyncio.new_event_loop()
-    done = loop.create_future()
-    sessions.append_graph(graph, chunk(0), done=done)
-    sessions.confirm_graph_input(graph, NODES[0], chunk(0))
-    assert not done.done()
-    sessions.confirm_graph_input(graph, NODES[1], chunk(0))
-    assert done.done() and not graph.input_waiters
-    assert graph.playback.unpaced[-1][0].kind == "input_done"
-    loop.close()
 
 
 def test_the_client_eos_enters_a_node_behind_the_feedback_its_inbox_holds():
@@ -3257,91 +3219,6 @@ async def test_an_interrupt_drops_the_turn_output_the_client_has_not_taken():
     ]
     assert graph.playback.output_bytes == 0
     await outputs.aclose()
-
-
-def slow_connection_runtime(
-    runner: SessionGraphRunner,
-) -> tuple[SessionGraphRuntime, Callable[[], OutputChunk | None]]:
-    """A paced speaker that publishes words with its audio, read by a connection that takes only when the test says so."""
-    graph = paced_speaker_runtime(runner)
-    graph.graph = replace(
-        graph.graph,
-        publish={
-            "speaker": ("pcm16", "text_delta", "session"),
-            "dialog": ("session",),
-        },
-    )
-    graph.playback.has_connection = True
-    graph.playback.publish = partial(runner.publish_to_connection, graph)
-    return graph, runner.graph_output_taker(graph)
-
-
-@pytest.mark.asyncio
-async def test_an_interrupt_leaves_a_slow_connection_the_words_it_was_given():
-    """The words of a stopped reply that waited for a slow client were lost; main drops only their audio, and the response still ends the audio it had."""
-    runner = NodeOutputsRunner([])
-    graph, take = slow_connection_runtime(runner)
-    runner.node_outputs = [
-        speaker_audio(1, 0),
-        reply_output("text_delta", {"text": "said"}, 1),
-        speaker_audio(1, 1000),
-    ]
-    await runner.route_graph_outputs(graph, "speaker")
-    await asyncio.sleep(0)
-    interrupt = TimedChunk("control", 0, 0, 0, {"type": "interrupt"}, "session", turn=1)
-    await runner.control_graph(graph, interrupt, None, False)
-    runner.node_outputs = [reply_output("session", {"type": "turn.interrupted"}, 1)]
-    await runner.route_graph_outputs(graph, "dialog")
-
-    assert [output.payload for output in iter(take, None)] == [
-        {"text": "said"},
-        {"type": "turn.interrupted", "audio_dropped": True},
-    ]
-    assert graph.playback.output_bytes == 0
-
-
-@pytest.mark.asyncio
-async def test_a_reply_ends_in_the_session_before_a_slow_connection_reads_it():
-    """The end of a reply waited for a slow client to read its audio, so its node and its readers heard of it late and an interrupt took it back."""
-    runner = NodeOutputsRunner([])
-    graph, take = slow_connection_runtime(runner)
-    runner.node_outputs = [
-        speaker_audio(1, 0),
-        reply_output("session", {"type": "turn.done"}, 1),
-    ]
-    await runner.route_graph_outputs(graph, "speaker")
-    await wait_until(lambda: runner.controls)
-    assert [control_type(event) for event in runner.controls] == [TURN_DONE]
-    assert [
-        control_type(item.chunk) for item in graph.nodes["listener"].inbox.queued
-    ] == [TURN_DONE]
-    interrupt = TimedChunk("control", 0, 0, 0, {"type": "interrupt"}, "session", turn=1)
-    await runner.control_graph(graph, interrupt, None, False)
-
-    assert [control_type(output) or output.format for output in iter(take, None)] == [
-        "pcm16",
-        TURN_DONE,
-    ]
-
-
-@pytest.mark.asyncio
-async def test_a_session_that_failed_still_gives_a_connection_what_it_released():
-    """A failure dropped the output a slow client had not read, so its closing text ended early; the take after it raises the reason."""
-    runner = NodeOutputsRunner([])
-    graph, take = slow_connection_runtime(runner)
-    runner.node_outputs = [
-        speaker_audio(1, 0),
-        reply_output("text_delta", {"text": "said"}, 1),
-        speaker_audio(1, 1000),
-    ]
-    await runner.route_graph_outputs(graph, "speaker")
-    await asyncio.sleep(0)
-    graph.error = RuntimeError("stage failed")
-    graph.playback.close()
-
-    assert [take().format for _ in range(2)] == ["pcm16", "text_delta"]
-    with pytest.raises(RuntimeError, match="stage failed"):
-        take()
 
 
 @pytest.mark.asyncio
