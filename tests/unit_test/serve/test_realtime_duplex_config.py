@@ -63,6 +63,12 @@ class DuplexPipelineConfig(PipelineConfig):
     )
 
 
+class CompletionPipelineConfig(DuplexPipelineConfig):
+    """A pipeline without a deployment of its own, which answers each turn with a completion request."""
+
+    realtime_deployment_factory: ClassVar[str | None] = None
+
+
 @pytest.fixture
 def config_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setitem(
@@ -70,6 +76,9 @@ def config_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     )
     monkeypatch.setitem(
         PIPELINE_CONFIG_REGISTRY.configs, "cascade-test", StreamingCascadePipelineConfig
+    )
+    monkeypatch.setitem(
+        PIPELINE_CONFIG_REGISTRY.configs, "completion-test", CompletionPipelineConfig
     )
     config_path = tmp_path / "duplex.yaml"
     config_path.write_text(
@@ -144,6 +153,12 @@ def invoke_serve(
             ["--realtime-idle-timeout-s", "30"],
             (60, 30),
         ),
+        (
+            CompletionPipelineConfig,
+            {},
+            ["--realtime-idle-timeout-s", "30"],
+            (60, 30),
+        ),
     ],
 )
 def test_timeout_configuration_reaches_served_capabilities(
@@ -154,7 +169,7 @@ def test_timeout_configuration_reaches_served_capabilities(
     cli_timeouts: list[str],
     expected_timeouts: tuple[float, float],
 ) -> None:
-    """The served limits must honor CLI, YAML and pipeline defaults in that order."""
+    """The served limits must honor CLI, YAML and pipeline defaults in that order; a pipeline without a deployment of its own refused the CLI's, though its sessions have both."""
     config_text = f"config_cls: {config_type.__name__}\nmodel_path: duplex-test\n"
     if config_type is StreamingCascadePipelineConfig:
         config_text += (
@@ -176,6 +191,11 @@ def test_timeout_configuration_reaches_served_capabilities(
         cleanup_timeout_s=17,
         max_output_bytes=4096,
     )
+    served_limits = (
+        RuntimeLimits()
+        if config_type is CompletionPipelineConfig
+        else deployment_limits
+    )
     deployment = RealtimeDeployment(
         capabilities=Capabilities(),
         adapter_factory=lambda: adapter,
@@ -196,8 +216,8 @@ def test_timeout_configuration_reaches_served_capabilities(
             limits["session_update_timeout_s"],
             limits["idle_timeout_s"],
         ) == expected_timeouts
-        assert limits["max_output_bytes"] == deployment_limits.max_output_bytes
-        assert limits["cleanup_timeout_s"] == deployment_limits.cleanup_timeout_s
+        assert limits["max_output_bytes"] == served_limits.max_output_bytes
+        assert limits["cleanup_timeout_s"] == served_limits.cleanup_timeout_s
 
     async def wait_for_pipeline_failure() -> None:
         await asyncio.Event().wait()
@@ -212,6 +232,7 @@ def test_timeout_configuration_reaches_served_capabilities(
 
     with (
         patch("sglang_omni.serve.launcher.find_available_port", return_value=8000),
+        patch("sglang_omni.serve.launcher.load_smart_turn_or_none", return_value=None),
         patch(
             "sglang_omni.serve.launcher.MultiProcessPipelineRunner", autospec=True
         ) as runner_factory,
@@ -386,12 +407,8 @@ def test_python_rejects_invalid_timeouts_before_pipeline_start(
     runner_factory.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("enable_realtime", "config_type"),
-    [(False, PipelineConfig), (True, PipelineConfig), (False, DuplexPipelineConfig)],
-)
-def test_unsupported_timeout_overrides_fail_before_pipeline_start(
-    enable_realtime: bool,
+@pytest.mark.parametrize("config_type", [PipelineConfig, DuplexPipelineConfig])
+def test_timeout_overrides_without_realtime_fail_before_pipeline_start(
     config_type: type[PipelineConfig],
 ) -> None:
     config = config_type(
@@ -401,13 +418,9 @@ def test_unsupported_timeout_overrides_fail_before_pipeline_start(
     with patch(
         "sglang_omni.serve.launcher.MultiProcessPipelineRunner"
     ) as runner_factory:
-        with pytest.raises(ValueError, match="shared duplex"):
+        with pytest.raises(ValueError, match="require --enable-realtime"):
             asyncio.run(
-                run_server(
-                    config,
-                    enable_realtime=enable_realtime,
-                    realtime_idle_timeout_s=300,
-                )
+                run_server(config, enable_realtime=False, realtime_idle_timeout_s=300)
             )
     runner_factory.assert_not_called()
 

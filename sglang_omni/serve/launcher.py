@@ -795,13 +795,8 @@ async def run_server(
     }
     # note (Haiyang Luo): Validate overrides before starting any pipeline process.
     RuntimeLimits(**realtime_timeout_overrides_seconds)
-    if realtime_timeout_overrides_seconds and (
-        not enable_realtime or deployment_factory is None
-    ):
-        raise ValueError(
-            "Realtime timeout overrides require --enable-realtime and a pipeline "
-            "with a shared duplex realtime deployment"
-        )
+    if realtime_timeout_overrides_seconds and not enable_realtime:
+        raise ValueError("Realtime timeout overrides require --enable-realtime")
     else:
         pass
     for stage in pipeline_config.stages:
