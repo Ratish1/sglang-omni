@@ -22,7 +22,6 @@
   "tests/unit_test/benchmarks/test_duplex_artifacts.py": 0.827,
   "tests/unit_test/benchmarks/test_duplex_client.py": 12.848,
   "tests/unit_test/benchmarks/test_duplex_custom_judge.py": 2.219,
-  "tests/unit_test/benchmarks/test_duplex_legacy.py": 18.325,
   "tests/unit_test/benchmarks/test_duplex_listening.py": 0.077,
   "tests/unit_test/benchmarks/test_duplex_oracle.py": 0.165,
   "tests/unit_test/benchmarks/test_duplex_pacing_probe.py": 0.867,
