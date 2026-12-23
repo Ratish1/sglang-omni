@@ -18,7 +18,6 @@ from sglang_omni.proto.streams import (
     control_type,
     is_interrupted_reply,
     is_presentation_chunk,
-    is_reply_report,
 )
 
 # Note (Junnan Li): Once a held chunk is cut at the horizon, the next cut waits until at least this much more may leave.
@@ -82,7 +81,7 @@ class DeliveryPacer:
         self.released_end_ms = 0.0
         self.paused_turn: int | None = None
         self.paused_at: float | None = None
-        # note (ratish): The outputs the last release held, at the front of items: presentation, or a paused turn's reports, so they stay held from the first one still held until a pause or resume changes the rule, and a release reads only those up to it and what arrived since.
+        # note (ratish): The outputs the last release held, at the front of items: all presentation, so they stay held from the first one still held, and a release reads only those up to it and what arrived since.
         self.held_count = 0
 
     def offer(self, output: OutputChunk, size: int) -> int:
@@ -135,7 +134,7 @@ class DeliveryPacer:
         return (
             self.paused_turn is not None
             and output.turn == self.paused_turn
-            and (is_presentation_chunk(output) or is_reply_report(output))
+            and is_presentation_chunk(output)
         )
 
     def pause(self, turn: int, now: float) -> None:
@@ -160,7 +159,6 @@ class DeliveryPacer:
             pass
         self.paused_turn = None
         self.paused_at = None
-        self.held_count = 0
         self.wake.set()
 
     def sent(self, output: OutputChunk) -> None:
@@ -263,7 +261,7 @@ class DeliveryPacer:
                     self.items.append(kept)
                 else:
                     pass
-            elif is_presentation_chunk(output) or self.is_held(output):
+            elif is_presentation_chunk(output):
                 self.items.append((output, size))
             else:
                 released.append((output, size))
