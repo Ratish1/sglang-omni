@@ -22,7 +22,7 @@ from benchmarks.duplex.oracle_models import (
     is_admission_rejection,
     turn_detection_type,
 )
-from benchmarks.duplex.profiles import DEFAULT_PROFILE, PROFILES, ProfileName
+from benchmarks.duplex.profiles import DEFAULT_PROFILE, ProfileName, recorded_profile
 
 __all__ = [
     "AdmissionEvent",
@@ -143,7 +143,7 @@ def evaluate_trace(
     max_admission_attempts is the shared retry limit from the recording manifest;
     the initial attempt is additional. None leaves the budget unchecked.
     """
-    profile_contract = PROFILES[profile]
+    profile_contract = recorded_profile(profile)
     turn_based = profile_contract.protocol == "turn_based"
     terminal_reasons = TERMINAL_REASONS.copy()
     ended_terminals = NATIVE_ENDED_TERMINALS.copy()

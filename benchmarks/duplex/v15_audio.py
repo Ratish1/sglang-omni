@@ -17,7 +17,12 @@ from pydantic import JsonValue
 from scipy.signal import resample_poly
 
 from benchmarks.duplex.client import PACKET_MS, SAMPLE_RATE
-from benchmarks.duplex.profiles import DEFAULT_PROFILE, PROFILES, ProfileName, Protocol
+from benchmarks.duplex.profiles import (
+    DEFAULT_PROFILE,
+    ProfileName,
+    Protocol,
+    recorded_profile,
+)
 
 PLAYOUT_CAVEATS = [
     "physical_acoustics",
@@ -117,7 +122,7 @@ def reconstruct_output(
     variant_dir: Path, *, profile: ProfileName = DEFAULT_PROFILE
 ) -> dict[str, JsonValue]:
     """Rebuild model audio and a SIMULATED zero-buffer client playout from a trace."""
-    profile_contract = PROFILES[profile]
+    profile_contract = recorded_profile(profile)
     output_sample_rate = profile_contract.output_sample_rate
     protocol = profile_contract.protocol
     errors: list[str] = []

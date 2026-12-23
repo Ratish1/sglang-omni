@@ -19,7 +19,7 @@ from pydantic import JsonValue
 from scipy.signal import resample_poly
 
 from benchmarks.duplex.artifacts import package_version, source_fingerprint
-from benchmarks.duplex.profiles import PROFILES
+from benchmarks.duplex.profiles import recorded_profile
 from benchmarks.duplex.run_artifacts import (
     TIMELINES,
     Timeline,
@@ -146,7 +146,7 @@ def transcribe_run(
 ) -> dict[str, JsonValue]:
     """Transcribe every qualified variant; per-variant failures are recorded, not fatal."""
     manifest, run, manifest_sha256 = load_run(run_dir)
-    output_sample_rate = PROFILES[manifest["profile"]].output_sample_rate
+    output_sample_rate = recorded_profile(manifest["profile"]).output_sample_rate
     create_output(output, run_dir)
     if asr == "parakeet":
         transcription_options = dict(PARAKEET_OPTIONS)

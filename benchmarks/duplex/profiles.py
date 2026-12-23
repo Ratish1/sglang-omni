@@ -25,6 +25,9 @@ class DuplexProfile:
     protocol: Protocol
 
 
+# The profile of recordings made over the beta conversation wire, which this version no longer speaks.
+BETA_WIRE_PROFILE = "qwen3-omni-half-duplex"
+
 PROFILES: dict[ProfileName, DuplexProfile] = {
     "nemotron-voicechat-pr2188": DuplexProfile(
         native_unit_ms=80,
@@ -48,3 +51,14 @@ PROFILES: dict[ProfileName, DuplexProfile] = {
         protocol="turn_based",
     ),
 }
+
+
+def recorded_profile(name: str) -> DuplexProfile:
+    """The contract of the profile a recording names; one of the beta wire is refused, since its audio would read as silence."""
+    if name == BETA_WIRE_PROFILE:
+        raise ValueError(
+            f"profile {name!r} recorded the beta conversation protocol; read the "
+            "recording with the code of the revision that made it"
+        )
+    else:
+        return PROFILES[name]

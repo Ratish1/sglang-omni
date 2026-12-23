@@ -1305,6 +1305,20 @@ def test_export_cuts_the_window_at_a_cancelled_response(
         assert audio[3300:6300].min() > 900
 
 
+def test_a_recording_of_the_beta_wire_is_refused_by_name(tmp_path: Path) -> None:
+    """No reader knows the beta wire's audio events, so the export took such a recording for a silent one and the other readers stopped at a bare KeyError."""
+    beta_run = make_turn_based_run(
+        tmp_path / "beta", samples(8000, 0), profile="qwen3-omni-half-duplex"
+    )
+    with pytest.raises(ValueError, match="recorded the beta conversation protocol"):
+        export_runs([beta_run], tmp_path / "export", "turn-based")
+    assert not (tmp_path / "export").exists()
+    with pytest.raises(ValueError, match="recorded the beta conversation protocol"):
+        evaluate_trace([], profile="qwen3-omni-half-duplex")
+    with pytest.raises(ValueError, match="recorded the beta conversation protocol"):
+        reconstruct_output(tmp_path, profile="qwen3-omni-half-duplex")
+
+
 def test_export_refuses_a_trace_format_that_contradicts_the_profile(
     tmp_path: Path,
 ) -> None:

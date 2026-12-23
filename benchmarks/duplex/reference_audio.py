@@ -15,7 +15,7 @@ from pydantic import JsonValue
 from scipy.signal import resample_poly
 
 from benchmarks.duplex.oracle_models import is_admission_rejection
-from benchmarks.duplex.profiles import PROFILES
+from benchmarks.duplex.profiles import BETA_WIRE_PROFILE, PROFILES, recorded_profile
 from benchmarks.duplex.reference_capture import (
     AUDIO_DELTA,
     FORMAT_PROTOCOL,
@@ -625,7 +625,11 @@ def load_runs(runs: list[Path], trace_format: TraceFormat) -> tuple[
         else:
             pass
         profile = manifest.get("profile")
-        protocol = PROFILES[profile].protocol if profile in PROFILES else None
+        # note (ratish): Another recorder may name a profile of its own, whose trace is plain PCM16.
+        if profile in (*PROFILES, BETA_WIRE_PROFILE):
+            protocol = recorded_profile(profile).protocol
+        else:
+            protocol = None
         if (
             trace_format is not TraceFormat.PCM16
             and protocol != FORMAT_PROTOCOL[trace_format]
