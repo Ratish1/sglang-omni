@@ -1940,6 +1940,25 @@ def test_async_prefill_rejects_partial_or_special_batches(unsupported_state):
     assert not scheduler.is_async_prefill_batch(batch)
 
 
+def test_a_session_prefill_never_launches_asynchronously():
+    """A cancel keeps the KV of the history before a unit whose prompt counts as prefilled, which holds only while no session prefill is in flight when the cancel arrives."""
+    scheduler = object.__new__(OmniScheduler)
+    scheduler.async_prefill = True
+    scheduler.session_bridge = None
+    scheduler.chunked_reqs = chunked_request_list()
+    batch = types.SimpleNamespace(
+        forward_mode=types.SimpleNamespace(is_extend=lambda: True),
+        chunked_req=None,
+        decoding_reqs=[],
+        is_prefill_only=False,
+        return_logprob=False,
+        reqs=[types.SimpleNamespace(beam_group=None)],
+    )
+    assert scheduler.is_async_prefill_batch(batch)
+    scheduler.session_bridge = object()
+    assert not scheduler.is_async_prefill_batch(batch)
+
+
 def test_async_prefill_runs_a_beam_leader_synchronously():
     """A beam leader's first selection spawns its member rows, which the next forward must already see."""
     scheduler = object.__new__(OmniScheduler)
