@@ -121,13 +121,19 @@ async def test_prompt_is_prefilled_before_session_updated(speak_first: bool) -> 
             else:
                 pass
             async with asyncio.timeout(5):
-                assert isinstance((await anext(outputs)).event, ResponseStarted)
-                assert isinstance((await anext(outputs)).event, AudioDelta)
-                transcript = (await anext(outputs)).event
+                first_frame = [await anext(outputs) for _ in range(3)]
+            started, audio, transcript = [envelope.event for envelope in first_frame]
+            assert isinstance(started, ResponseStarted)
+            assert isinstance(audio, AudioDelta)
             assert isinstance(transcript, TextDelta) and transcript.text == "hello"
+            answered_units = [
+                envelope.unit and envelope.unit.index for envelope in first_frame
+            ]
             if speak_first:
+                assert answered_units == [None] * 3
                 assert len(coordinator.appended) == 1
             else:
+                assert answered_units == [0] * 3
                 assert coordinator.appended[1].seq == 1
                 assert coordinator.appended[1].payload == FRAME_PCM
     finally:
@@ -135,8 +141,11 @@ async def test_prompt_is_prefilled_before_session_updated(speak_first: bool) -> 
 
 
 @pytest.mark.asyncio
-async def test_a_cancel_is_answered_without_waiting_for_another_frame() -> None:
-    """The cancelled response.done goes out at once, whether or not the model sends another frame."""
+@pytest.mark.parametrize("sent_event_count", [1, 3])
+async def test_a_cancel_is_answered_without_waiting_for_another_frame(
+    sent_event_count: int,
+) -> None:
+    """The cancelled response.done goes out at once, whether or not the model sends another frame; a cancel while frame zero was half sent ended nothing."""
     coordinator = HaruSessionClient()
     deployment = create_realtime_deployment(
         Client(coordinator), HaruPipelineConfig(model_path="Haru-4B")
@@ -155,8 +164,8 @@ async def test_a_cancel_is_answered_without_waiting_for_another_frame() -> None:
             assert isinstance((await anext(outputs)).event, Updated)
             first_response = (await anext(outputs)).event
             assert isinstance(first_response, ResponseStarted)
-            assert isinstance((await anext(outputs)).event, AudioDelta)
-            assert isinstance((await anext(outputs)).event, TextDelta)
+            for _ in range(sent_event_count - 1):
+                await anext(outputs)
             await runtime.cancel()
             while not isinstance(
                 finished := (await anext(outputs)).event, ResponseFinished

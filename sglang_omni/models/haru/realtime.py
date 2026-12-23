@@ -7,7 +7,6 @@ import io
 import secrets
 import sys
 import wave
-from collections import deque
 from functools import partial
 
 from sglang_omni.client.client import Client
@@ -19,7 +18,7 @@ from sglang_omni.models.haru.config import (
     HaruSampling,
 )
 from sglang_omni.proto.request import OmniRequest
-from sglang_omni.proto.session import SessionLimits
+from sglang_omni.proto.session import OutputChunk, SessionLimits
 from sglang_omni.proto.streams import PCM16, AudioPort, SessionPorts
 from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
@@ -99,8 +98,8 @@ class HaruRealtimeAdapter(SessionBridge):
         session_limits: SessionLimits | None = None,
     ) -> None:
         self.publish_first_frame = pipeline_config.sampling.speak_first
-        self.initial_events: deque[OutputEvent] = deque()
-        self.has_first_unit = False
+        # Frame zero while it waits for the first caller unit, whose output it is unless the model speaks first.
+        self.first_frame: list[OutputChunk] = []
         super().__init__(
             client,
             PORTS,
@@ -122,25 +121,21 @@ class HaruRealtimeAdapter(SessionBridge):
         await super().open(session_id, config, wake)
         # Note (wbn): Frame zero comes from prompt prefill, before any caller samples.
         await super().process(Unit(index=0, start_sample=0, pcm=b"", real_samples=0))
-        while True:
-            produced = super().take_output()
-            if produced is None:
-                wake.clear()
-                await wake.wait()
-            elif isinstance(produced[0], UnitRead):
-                break
-            else:
-                self.initial_events.append(produced[0])
+        # Its input is this adapter's own, so its output answers no unit of the caller.
+        self.units.clear()
+
+    def on_release(self, output: OutputChunk) -> list[OutputChunk]:
+        if output.input_seq != 0:
+            return super().on_release(output)
+        elif output.kind == "input_done":
+            return []
+        elif self.publish_first_frame:
+            return super().on_release(output)
+        else:
+            self.first_frame.append(output)
+            return []
 
     def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
-        """Frame zero first, at once when the model speaks first and otherwise with the first caller unit, then the session's output."""
-        if self.initial_events:
-            if self.publish_first_frame or self.has_first_unit:
-                return self.initial_events.popleft(), None
-            else:
-                return None
-        else:
-            pass
         produced = super().take_output()
         if (
             produced is not None
@@ -160,14 +155,22 @@ class HaruRealtimeAdapter(SessionBridge):
             return produced
 
     async def process(self, unit: Unit) -> int:
-        self.has_first_unit = True
-        assert self.wake is not None
-        self.wake.set()
+        if self.first_frame:
+            self.ready_outputs.extend(
+                (event, unit)
+                for output in self.first_frame
+                for event in self.project(output)
+            )
+            self.first_frame.clear()
+            assert self.wake is not None
+            self.wake.set()
+        else:
+            pass
         return await super().process(unit)
 
     async def cancel(self) -> None:
-        """The reply ends after the frames the model produced before the cancel, which stay in it; before frame zero is sent there is none to end."""
-        if self.initial_events:
+        """The reply ends after the frames the model produced before the cancel, which stay in it; while frame zero waits for the caller there is none to end."""
+        if self.first_frame:
             return
         else:
             pass
