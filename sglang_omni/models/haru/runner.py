@@ -84,10 +84,23 @@ class HaruSessionState:
     has_spoken: bool = False
     quiet_frames: int = 0
 
+    def voice_unit(
+        self, text: str, pcm: bytes, t_start_ms: float, duration_ms: float
+    ) -> TimedChunk:
+        return TimedChunk(
+            modality="audio",
+            t_start_ms=t_start_ms,
+            duration_ms=duration_ms,
+            seq=self.frame_index,
+            payload={"text": text, "pcm": pcm},
+            format=VOICE_UNIT,
+            turn=self.turn,
+        )
+
     def voice_frame(
         self, text: str, pcm: np.ndarray, frame_duration_ms: float
     ) -> tuple[TimedChunk, ...]:
-        """The chunks of the output frame at frame_index: the start of a reply when none is open, the frame, and the end of the reply once the audio has been quiet for 2 s after speech."""
+        """The chunks of the output frame at frame_index: the start of a reply when none is open, the frame's audio, then its words, and the end of the reply once the audio has been quiet for 2 s after speech."""
         t_start_ms = self.frame_index * frame_duration_ms
         frames: list[TimedChunk] = []
         if not self.is_turn_open:
@@ -98,18 +111,10 @@ class HaruSessionState:
             )
         else:
             pass
-        frames.append(
-            TimedChunk(
-                modality="audio",
-                t_start_ms=t_start_ms,
-                duration_ms=frame_duration_ms,
-                seq=self.frame_index,
-                payload={"text": text, "pcm": pcm.tobytes()},
-                format=VOICE_UNIT,
-                turn=self.turn,
-            )
-        )
+        frames.append(self.voice_unit("", pcm.tobytes(), t_start_ms, frame_duration_ms))
         if text:
+            # note (ratish): A client reads a voice unit's words before its audio, and Haru's words follow their frame's audio, so they are a unit of their own.
+            frames.append(self.voice_unit(text, b"", t_start_ms, 0))
             self.has_spoken = True
             self.quiet_frames = 0
         elif (

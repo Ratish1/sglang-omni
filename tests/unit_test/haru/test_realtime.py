@@ -2,8 +2,10 @@
 """Test Haru admission, first-frame output and audio input through realtime."""
 
 import asyncio
+from concurrent.futures import Future
 from contextlib import aclosing
 
+import numpy as np
 import pytest
 
 from sglang_omni.client.client import Client
@@ -12,8 +14,8 @@ from sglang_omni.models.haru.realtime import (
     build_session_request,
     create_realtime_deployment,
 )
-from sglang_omni.proto.session import SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import VOICE_UNIT
+from sglang_omni.models.haru.runner import HaruSessionState
+from sglang_omni.proto.session import OutputChunk, SessionIdentity, TimedChunk
 from sglang_omni.serve.realtime.control import Accepted, Drained, Updated
 from sglang_omni.serve.realtime.output import (
     AudioDelta,
@@ -29,6 +31,8 @@ FRAME_PCM = bytes(2 * INPUT_FRAME_SAMPLES)
 
 
 class HaruSessionClient(FakeSessionClient):
+    """A session whose output is what Haru's stage makes of each frame."""
+
     def __init__(
         self, delayed_sequence: int | None = None, first_frame_text: str = "hello"
     ) -> None:
@@ -36,6 +40,14 @@ class HaruSessionClient(FakeSessionClient):
         self.delayed_sequence = delayed_sequence
         self.first_frame_text = first_frame_text
         self.delayed_output = asyncio.Event()
+        self.state = HaruSessionState(
+            sampling=HaruPipelineConfig(model_path="Haru-4B").sampling,
+            prompt=Future(),
+            codec=None,
+            generator=None,
+            detokenizer=None,
+            dry_state=None,
+        )
 
     async def append_session(
         self,
@@ -56,17 +68,28 @@ class HaruSessionClient(FakeSessionClient):
 
     def answer(self, chunk: TimedChunk) -> None:
         if chunk.payload or not chunk.eos:
-            self.emit(
-                "audio",
-                VOICE_UNIT,
-                {
-                    "pcm": FRAME_PCM,
-                    "text": self.first_frame_text if chunk.seq == 0 else "",
-                },
-                input_seq=chunk.seq,
-            )
+            text = self.first_frame_text if chunk.seq == 0 else ""
+            pcm = np.frombuffer(FRAME_PCM, dtype="<i2")
+            self.send(chunk.seq, self.state.voice_frame(text, pcm, 80.0))
+            self.state.frame_index += 1
         else:
             pass
+
+    def send(self, input_seq: int, chunks: tuple[TimedChunk, ...]) -> None:
+        for chunk in chunks:
+            self.outputs.put_nowait(
+                OutputChunk(
+                    self.identity,
+                    0,
+                    input_seq,
+                    chunk.modality,
+                    chunk.t_start_ms,
+                    chunk.duration_ms,
+                    chunk.payload,
+                    chunk.format,
+                    turn=chunk.turn,
+                )
+            )
 
 
 @pytest.mark.asyncio
@@ -99,8 +122,8 @@ async def test_prompt_is_prefilled_before_session_updated(speak_first: bool) -> 
                 pass
             async with asyncio.timeout(5):
                 assert isinstance((await anext(outputs)).event, ResponseStarted)
-                transcript = (await anext(outputs)).event
                 assert isinstance((await anext(outputs)).event, AudioDelta)
+                transcript = (await anext(outputs)).event
             assert isinstance(transcript, TextDelta) and transcript.text == "hello"
             if speak_first:
                 assert len(coordinator.appended) == 1
@@ -132,8 +155,8 @@ async def test_a_cancel_is_answered_without_waiting_for_another_frame() -> None:
             assert isinstance((await anext(outputs)).event, Updated)
             first_response = (await anext(outputs)).event
             assert isinstance(first_response, ResponseStarted)
-            assert isinstance((await anext(outputs)).event, TextDelta)
             assert isinstance((await anext(outputs)).event, AudioDelta)
+            assert isinstance((await anext(outputs)).event, TextDelta)
             await runtime.cancel()
             while not isinstance(
                 finished := (await anext(outputs)).event, ResponseFinished
@@ -167,8 +190,8 @@ async def test_cancelling_an_in_flight_frame_only_ends_the_current_reply() -> No
             assert isinstance((await anext(outputs)).event, Updated)
             first_response = (await anext(outputs)).event
             assert isinstance(first_response, ResponseStarted)
-            assert isinstance((await anext(outputs)).event, TextDelta)
             assert isinstance((await anext(outputs)).event, AudioDelta)
+            assert isinstance((await anext(outputs)).event, TextDelta)
 
             await runtime.append(FRAME_PCM, 0, None, "first_input")
             await coordinator.delayed_output.wait()
@@ -228,8 +251,8 @@ async def test_a_response_past_the_default_text_limit_keeps_the_session_open() -
             )
             assert isinstance((await anext(outputs)).event, Updated)
             assert isinstance((await anext(outputs)).event, ResponseStarted)
-            transcript = (await anext(outputs)).event
             assert isinstance((await anext(outputs)).event, AudioDelta)
+            transcript = (await anext(outputs)).event
             assert isinstance(transcript, TextDelta) and transcript.text == text
 
             await runtime.append(FRAME_PCM, 0, None, "next_input")

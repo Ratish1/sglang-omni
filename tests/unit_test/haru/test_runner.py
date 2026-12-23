@@ -270,7 +270,7 @@ def test_a_reply_ends_once_haru_has_been_quiet_for_2_s_after_speaking() -> None:
     assert frame(quiet_pcm) == [TURN_STARTED, VOICE_UNIT]
     for _ in range(2 * TURN_END_QUIET_FRAMES):
         assert frame(quiet_pcm) == [VOICE_UNIT]
-    assert frame(speech_pcm, "Hi, how are you?") == [VOICE_UNIT]
+    assert frame(speech_pcm, "Hi, how are you?") == [VOICE_UNIT, VOICE_UNIT]
     # Speech that outlasts its text, and a pause under 2 s, stay in the turn.
     for _ in range(2 * TURN_END_QUIET_FRAMES):
         assert frame(speech_pcm) == [VOICE_UNIT]
