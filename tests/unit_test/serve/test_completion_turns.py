@@ -30,12 +30,11 @@ from sglang_omni.serve.realtime.output import (
     SpeechStopped,
     TextDelta,
     TextFinished,
-    UnitRead,
 )
 from sglang_omni.serve.realtime.runtime import SessionRuntime
 from sglang_omni.serve.realtime.types import ProtocolError, RuntimeLimits, Unit
 from tests.unit_test.fixtures.completion_turns_golden import GOLDEN
-from tests.unit_test.fixtures.realtime_fakes import FakeClock, ReadQueue
+from tests.unit_test.fixtures.realtime_fakes import FakeClock, read_at_once
 from tests.unit_test.serve.test_realtime_duplex_runtime import (
     running_runtime,
     sending_session,
@@ -113,7 +112,7 @@ def chunk(
 
 def adapter_trace(adapter: CompletionTurnAdapter) -> list[tuple[Any, ...]]:
     trace: list[tuple[Any, ...]] = []
-    for event, _ in adapter.queue.outputs:
+    for event, _ in adapter.output_sink.outputs:
         if isinstance(event, SpeechStarted):
             trace.append(("speech_started", event.audio_start_ms))
         elif isinstance(event, SpeechStopped):
@@ -141,7 +140,7 @@ def adapter_trace(adapter: CompletionTurnAdapter) -> list[tuple[Any, ...]]:
         elif isinstance(event, InputTranscription):
             trace.append(("transcript", event.text, event.is_final))
         else:
-            assert isinstance(event, UnitRead)
+            raise AssertionError(event)
     return trace
 
 
@@ -191,8 +190,9 @@ async def run_adapter(
         model_name="qwen3-omni",
         smart_turn_model=None,
     )
-    adapter.queue = ReadQueue()
-    await adapter.open("sess", {"output_modalities": list(modalities)}, asyncio.Event())
+    await adapter.open(
+        "sess", {"output_modalities": list(modalities)}, read_at_once(adapter)
+    )
     sample = 0
 
     async def append(pcm: bytes) -> None:
@@ -411,7 +411,7 @@ async def test_unknown_truncate_item_is_refused() -> None:
         model_name="qwen3-omni",
         smart_turn_model=None,
     )
-    await adapter.open("sess", {}, asyncio.Event())
+    await adapter.open("sess", {}, read_at_once(adapter))
     with pytest.raises(ProtocolError) as error:
         await adapter.truncate("item_missing", 0.0)
     assert error.value.code == "item_not_found"
@@ -426,32 +426,12 @@ async def open_adapter(
         model_name="qwen3-omni",
         smart_turn_model=None,
     )
-    adapter.queue = ReadQueue()
-    await adapter.open("sess", {"output_modalities": ["text"]}, asyncio.Event())
+    await adapter.open("sess", {"output_modalities": ["text"]}, read_at_once(adapter))
     return adapter
 
 
-def read_position(adapter: CompletionTurnAdapter, unit: Unit) -> int | None:
-    return next(
-        (
-            index
-            for index, (event, owner) in enumerate(adapter.queue.outputs)
-            if isinstance(event, UnitRead) and owner is unit
-        ),
-        None,
-    )
-
-
-def finished_position(adapter: CompletionTurnAdapter) -> int:
-    return next(
-        index
-        for index, (event, _) in enumerate(adapter.queue.outputs)
-        if isinstance(event, ResponseFinished)
-    )
-
-
 @pytest.mark.asyncio
-async def test_the_last_unit_is_read_after_the_reply_in_flight(
+async def test_the_last_unit_is_done_after_the_reply_in_flight(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ScriptedVAD.script = [
@@ -475,13 +455,14 @@ async def test_the_last_unit_is_read_after_the_reply_in_flight(
     await adapter.process(Unit(1, 1024, PCM, 1024))
     await asyncio.wait_for(streaming.wait(), 5)
     last = Unit(2, 2048, b"", 0, eos=True)
-    await adapter.process(last)
-    await asyncio.sleep(0)
-    assert read_position(adapter, last) is None
+    ending = asyncio.create_task(adapter.process(last))
+    await asyncio.sleep(0.01)
+    assert not ending.done()
     hold.set()
-    await asyncio.wait_for(adapter.input_end_task, 5)
-    last_read = read_position(adapter, last)
-    assert last_read is not None and finished_position(adapter) < last_read
+    await asyncio.wait_for(ending, 5)
+    assert ("response_finished", "completed", "stop", "Answer", False) in adapter_trace(
+        adapter
+    )
     await adapter.close()
 
 
@@ -501,7 +482,6 @@ async def test_an_utterance_open_at_the_input_end_is_answered(
     await adapter.process(Unit(0, 0, PCM, 1024))
     last = Unit(1, 1024, b"", 0, eos=True)
     await adapter.process(last)
-    await asyncio.wait_for(adapter.input_end_task, 5)
     assert adapter_trace(adapter)[:6] == [
         ("speech_started", 0),
         ("speech_stopped", 64),
@@ -510,7 +490,6 @@ async def test_an_utterance_open_at_the_input_end_is_answered(
         ("text_finished", "Answer"),
         ("response_finished", "completed", "stop", "Answer", False),
     ]
-    assert read_position(adapter, last) == len(adapter.queue.outputs) - 1
     await adapter.close()
 
 
@@ -604,9 +583,35 @@ async def test_a_detector_change_tells_the_client_its_open_utterance_is_gone(
 
 
 @pytest.mark.asyncio
+async def test_a_reply_past_the_text_limit_closes_the_session_under_its_own_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The error of a reply the connection could not take was lost with the turn, so the client waited for an end that never came."""
+    ScriptedVAD.script = [
+        [Emit(VADEvent.SPEECH_STARTED, 0), Emit(VADEvent.SPEECH_STOPPED, 1024)]
+    ]
+    monkeypatch.setattr(completion_turns, "StreamingVAD", ScriptedVAD)
+
+    async def reply() -> AsyncIterator[CompletionStreamChunk]:
+        yield chunk(text="x" * (RuntimeLimits().max_history_chars + 1))
+        yield chunk(finish_reason="stop")
+
+    runtime = completion_runtime([reply], supports_audio_output=False)
+    async with running_runtime(runtime):
+        await runtime.update({}, "open")
+        async with sending_session(runtime, set()) as (transport, _):
+            await runtime.append(PCM, 0, None, "append")
+            done = await transport.wait_for_event("response.done")
+            closed = await transport.wait_for_event("session.closed")
+    assert done["response"]["status"] == "failed"
+    assert closed["reason"] == "context_limit"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_input_ended", [False, True])
 @pytest.mark.parametrize("is_client_reading", [True, False])
 async def test_the_idle_limit_waits_for_the_model_and_not_for_the_client(
-    monkeypatch: pytest.MonkeyPatch, is_client_reading: bool
+    monkeypatch: pytest.MonkeyPatch, is_client_reading: bool, has_input_ended: bool
 ) -> None:
     """A model that thought for longer than the idle limit lost its session; a client that stops reading a reply still does."""
     ScriptedVAD.script = [
@@ -638,6 +643,10 @@ async def test_the_idle_limit_waits_for_the_model_and_not_for_the_client(
                 await asyncio.wait_for(is_thinking.wait(), 5)
             else:
                 await asyncio.wait_for(transport.send_started.get(), 5)
+            if has_input_ended:
+                await runtime.end("end")
+            else:
+                pass
             for _ in range(3):
                 await clock.advance(runtime.limits.idle_timeout_s)
             assert (runtime.state == "OPEN") == is_client_reading

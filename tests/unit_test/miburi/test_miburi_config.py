@@ -36,14 +36,12 @@ from sglang_omni.proto.session import (
     OutputChunk,
     SessionIdentity,
     SessionLimits,
-    SessionObserver,
     TimedChunk,
 )
 from sglang_omni.proto.streams import VOICE_UNIT
 from sglang_omni.serve.openai_api import create_app
 from sglang_omni.utils.hf import try_resolve_arch_from_miburi_layout
 from sglang_omni.utils.imports import import_string
-from tests.unit_test.fixtures.session_client import WakingQueue, queue_taker
 
 SPEECH_STAGES = ("preprocessing", "mimi_encode", "lm", "code2wav")
 CALL = SessionIdentity("call")
@@ -233,7 +231,7 @@ def test_the_realtime_voices_are_the_speech_checkpoints(tmp_path, voices):
 
 class ScriptedPipeline:
     def __init__(self) -> None:
-        self.outputs: asyncio.Queue[OutputChunk | None] = WakingQueue()
+        self.outputs: asyncio.Queue[OutputChunk | None] = asyncio.Queue()
 
     def health(self) -> dict[str, bool]:
         return {"running": True}
@@ -246,11 +244,7 @@ class ScriptedPipeline:
         session_id: str | None,
         tentative_barge_in: bool = False,
         notifies_output_control: bool = False,
-        client_output_bytes: int | None = None,
-        output_wake: asyncio.Event | None = None,
-        observer: SessionObserver | None = None,
     ) -> SessionIdentity:
-        self.outputs.wake = output_wake
         return SessionIdentity(session_id or "call")
 
     def put(
@@ -285,7 +279,6 @@ class ScriptedPipeline:
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
-        done: asyncio.Future[None] | None = None,
     ) -> int:
         if chunk.payload:
             reply = {"text": f"w{chunk.seq} ", "pcm": b"\1\0" * SAMPLES_PER_FRAME}
@@ -295,14 +288,7 @@ class ScriptedPipeline:
             reply = {"text": "", "pcm": b""}
             self.put(chunk, "audio", reply, VOICE_UNIT, eos=chunk.eos)
         self.put(chunk, "audio", None, VOICE_UNIT, kind="input_done")
-        if done is not None:
-            asyncio.get_running_loop().call_soon(done.set_result, None)
-        else:
-            pass
         return chunk.seq
-
-    def session_output_taker(self, session_identity: SessionIdentity):
-        return queue_taker(self.outputs)
 
     async def session_outputs(
         self, session_identity: SessionIdentity

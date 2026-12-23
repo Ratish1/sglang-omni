@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
@@ -244,6 +245,30 @@ async def test_a_stopped_unit_keeps_its_words_and_frees_the_budget_of_its_audio(
     ((words, size, _),) = playback.unpaced
     assert words.payload == {"text": "said", "pcm": b"", "is_partial": False}
     assert playback.output_bytes == size == wire_size(words.to_dict())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turn", [1, None])
+async def test_an_interrupt_of_a_route_keeps_what_is_due_and_drops_what_waits(
+    pacer, turn
+):
+    """Words and an end that were due but not yet read went with the reply's held audio, and nothing else ended the reply."""
+    playback = playback_of(pacer)
+    offer_reply(pacer, 20)
+    due = len(pacer.release(asyncio.get_running_loop().time()))
+    pacer.clear()
+    pacer.reply_started_at = -math.inf
+    pacer.clock_turn = None
+    offer_reply(pacer, 20)
+    playback.output_bytes = 20 * 3300 + 20
+    playback.drop_held("node", turn)
+    kept = labels(list(pacer.unsent))
+    assert len(kept) == due and kept[0] == "turn.started"
+    if turn is None:
+        assert pacer.items
+    else:
+        assert not pacer.items
+        assert playback.output_bytes == sum(size for _, size in pacer.unsent)
 
 
 def test_a_pause_before_first_audio_starts_the_clock_after_resume(pacer):

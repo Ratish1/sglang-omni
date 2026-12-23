@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
@@ -25,7 +24,6 @@ from sglang_omni.proto.session import (
 )
 from sglang_omni.proto.streams import (
     AUDIO,
-    AUDIO_DROPPED,
     COMMIT,
     CONFIGURE,
     CONFIGURED,
@@ -61,11 +59,9 @@ from sglang_omni.proto.streams import (
     YIELD_OUTPUT,
     ImagePort,
     SessionPorts,
-    control_type,
 )
 from sglang_omni.serve.realtime.constants import CLOSE_REASON_INTERNAL
 from sglang_omni.serve.realtime.output import (
-    AudioDelta,
     InputTranscription,
     OutputEvent,
     PlaybackControl,
@@ -81,14 +77,14 @@ from sglang_omni.serve.realtime.output import (
     SpeechStarted,
     SpeechStopped,
     TurnFailure,
-    UnitRead,
 )
 from sglang_omni.serve.realtime.schema import SessionConfiguration
+from sglang_omni.serve.realtime.task_cleanup import cancel_local_tasks
 from sglang_omni.serve.realtime.types import (
     DEFAULT_SAMPLE_RATE_HZ,
     Capabilities,
     InteractionAdapter,
-    OutputEnded,
+    OutputSink,
     ProtocolError,
     RuntimeLimits,
     Unit,
@@ -233,7 +229,6 @@ class SessionBridge(InteractionAdapter):
         self.reply_format = reply_format
         self.limits = limits or SessionLimits()
         self.cleanup_timeout_s = self.limits.operation_timeout_s
-        self.client_output_bytes: int | None = None
         self.encode_input = INPUT_ENCODERS[ports.audio_input.format]
         self.projections: dict[
             tuple[str, str | None], Callable[[OutputChunk], list[OutputEvent]]
@@ -279,12 +274,10 @@ class SessionBridge(InteractionAdapter):
         self.next_input_sequence = 0
         self.input_end_ms = 0.0
         self.input_done: asyncio.Future[None] | None = None
-        # note (ratish): The units whose input_done the reader has not reached, by the seq of their audio; an image or a control has a seq of its own.
+        # note (ratish): The units the Session has not finished, by the seq of their audio; an image or a control has a seq of its own.
         self.units: dict[int, Unit] = {}
-        # The session's next output as the Client hands it over, the events projected from it that the sender has not taken, and the wake the sender waits on.
-        self.take_session_output: Callable[[], OutputChunk | None] | None = None
-        self.ready_outputs: deque[tuple[OutputEvent, Unit | None]] = deque()
-        self.wake: asyncio.Event | None = None
+        self.output_sink: OutputSink | None = None
+        self.output_reader_task: asyncio.Task[None] | None = None
         self.reader_error: Exception | None = None
         self.is_closing = False
         self.user_count = 0
@@ -300,16 +293,13 @@ class SessionBridge(InteractionAdapter):
         # Note (Junnan Li): Each turn's response id, and the turns whose reply was cancelled, for plugin media that trails its reply's audio past the reply's end.
         self.turn_responses: dict[int | None, str] = {}
         self.cancelled_turns: set[int | None] = set()
-        # note (ratish): The turns whose reply the Session stopped for the client; their progress and screen reports are not sent.
-        self.stopped_turns: set[int | None] = set()
 
     def set_limits(self, runtime_limits: RuntimeLimits) -> None:
         self.cleanup_timeout_s = runtime_limits.cleanup_timeout_s
         self.limits = pipeline_limits_with_idle_backup(self.limits, runtime_limits)
-        self.client_output_bytes = runtime_limits.max_output_bytes
 
     async def open(
-        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+        self, session_id: str, config: SessionConfiguration, emit: OutputSink
     ) -> None:
         negotiated_rate = config["audio"]["input"]["format"]["rate"]
         if negotiated_rate != self.ports.audio_input.sample_rate_hz:
@@ -335,17 +325,12 @@ class SessionBridge(InteractionAdapter):
             notifies_output_control=config.get("sglang", {}).get(
                 "priority_output_control", False
             ),
-            client_output_bytes=self.client_output_bytes,
-            output_wake=wake,
-            observer=self,
         )
-        self.wake = wake
-        self.take_session_output = self.client.session_output_taker(
-            self.session_identity
-        )
+        self.output_sink = emit
+        self.output_reader_task = asyncio.create_task(self.read_session_outputs())
 
     async def append_chunk(self, chunk: TimedChunk, unit: Unit | None = None) -> None:
-        """Append the next input; a unit's audio carries the unit's readiness for the profiler and the future the unit's process waits on."""
+        """Append the next input; a unit's audio carries the unit's readiness for the profiler."""
         assert self.session_identity is not None
         ready = unit.ready_observation if unit is not None else None
         await self.client.append_session(
@@ -353,7 +338,6 @@ class SessionBridge(InteractionAdapter):
             chunk,
             ready_timestamp_ns=ready.timestamp_ns if ready is not None else None,
             ready_run_id=ready.run_id if ready is not None else None,
-            done=self.input_done if unit is not None else None,
         )
         self.next_input_sequence += 1
 
@@ -424,11 +408,6 @@ class SessionBridge(InteractionAdapter):
 
     async def cancel(self) -> None:
         assert self.session_identity is not None
-        if self.response.response_id is not None:
-            # note (ratish): The open reply's plugin chunks the Session still holds are dropped from here on, as main dropped them from its queue for the socket.
-            self.cancelled_turns.add(self.response_turn)
-        else:
-            pass
         await self.client.control_session(
             self.session_identity,
             TimedChunk(
@@ -472,73 +451,53 @@ class SessionBridge(InteractionAdapter):
         self.params = params
         return False
 
-    def on_release(self, output: OutputChunk) -> list[OutputChunk]:
-        """An output of the session, as it is released and before it waits for the client; returns what goes out in its place. The end of a stopped reply also drops the reply's audio the sender has taken and not sent, as the Session drops what it still holds."""
-        if (
-            control_type(output) == TURN_INTERRUPTED
-            and output.turn == self.response_turn
-        ):
-            self.ready_outputs = deque(
-                ready
-                for ready in self.ready_outputs
-                if not isinstance(ready[0], AudioDelta)
+    async def read_session_outputs(self) -> None:
+        """Give the connection every output as the Session releases it; what waits for a slow client waits in the connection."""
+        assert self.session_identity is not None
+        try:
+            async for output in self.client.session_outputs(self.session_identity):
+                await self.emit_output(output)
+            if not self.is_closing:
+                raise RuntimeError("session output stream closed")
+            else:
+                pass
+        except Exception as exc:
+            if ContextExhaustedError.matches(exc):
+                code = ContextExhaustedError.CODE
+            elif SessionCapacityExhaustedError.matches(exc):
+                code = SessionCapacityExhaustedError.CODE
+            else:
+                code = failure_code(exc)
+            if code == CLOSE_REASON_INTERNAL:
+                logger.exception("Session bridge output reader failed")
+            else:
+                pass
+            self.reader_error = exc
+            if self.input_done is not None and not self.input_done.done():
+                self.input_done.set_exception(exc)
+            elif not self.is_closing:
+                await self.output_sink(TurnFailure("server_error", code, str(exc)))
+            else:
+                pass
+
+    async def emit_output(self, output: OutputChunk) -> None:
+        """Give the connection what one output of the Session says; an input_done ends the process of its unit."""
+        assert self.output_sink is not None
+        if output.kind != "input_done":
+            unit = (
+                self.units.get(output.input_seq) if self.ports.answers_units else None
             )
+            for event in self.project(output):
+                # note (ratish): A plugin chunk keeps its node's own input-timeline stamps, so it goes out without a unit's fields.
+                await self.output_sink(
+                    event, None if isinstance(event, PluginChunk) else unit
+                )
+        elif self.units.pop(output.input_seq, None) is None:
+            pass
+        elif self.input_done is not None and not self.input_done.done():
+            self.input_done.set_result(None)
         else:
             pass
-        return [output]
-
-    def on_end(self) -> None:
-        self.has_ended = True
-
-    def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
-        """The session's next output as the event the client reads, with the unit it answers; the connection's sender takes the next only after it sent the last, so the Session's queue is the one in front of the client."""
-        while not self.ready_outputs:
-            assert self.take_session_output is not None
-            if self.reader_error is None:
-                pass
-            elif self.is_closing:
-                raise OutputEnded
-            else:
-                return None
-            try:
-                output = self.take_session_output()
-                if output is None:
-                    return None
-                elif output.kind != "input_done":
-                    unit = (
-                        self.units.get(output.input_seq)
-                        if self.ports.answers_units
-                        else None
-                    )
-                    # note (ratish): A plugin chunk keeps its node's own input-timeline stamps, so it goes out without a unit's fields.
-                    self.ready_outputs.extend(
-                        (event, None if isinstance(event, PluginChunk) else unit)
-                        for event in self.project(output)
-                    )
-                elif (unit := self.units.pop(output.input_seq, None)) is not None:
-                    self.ready_outputs.append((UnitRead(), unit))
-                else:
-                    pass
-            except Exception as exc:
-                if self.is_closing:
-                    raise OutputEnded from exc
-                elif ContextExhaustedError.matches(exc):
-                    code = ContextExhaustedError.CODE
-                elif SessionCapacityExhaustedError.matches(exc):
-                    code = SessionCapacityExhaustedError.CODE
-                else:
-                    code = failure_code(exc)
-                if code == CLOSE_REASON_INTERNAL:
-                    logger.exception("Session bridge output failed")
-                else:
-                    pass
-                self.reader_error = exc
-                if self.input_done is not None and not self.input_done.done():
-                    self.input_done.set_exception(exc)
-                    return None
-                else:
-                    return TurnFailure("server_error", code, str(exc)), None
-        return self.ready_outputs.popleft()
 
     def project(self, output: OutputChunk) -> list[OutputEvent]:
         projection = self.projections.get((output.modality, output.format))
@@ -556,11 +515,8 @@ class SessionBridge(InteractionAdapter):
         response_id = self.turn_responses.get(output.turn)
         if response_id is None:
             return []
-        elif command == "interrupt":
-            self.stopped_turns.add(output.turn)
         else:
-            pass
-        return [PlaybackControl(response_id, command)]
+            return [PlaybackControl(response_id, command)]
 
     def on_plugin_chunk(self, output: OutputChunk) -> list[OutputEvent]:
         """A chunk of a format the protocol does not interpret goes out as it is, with the response id of its turn's reply, or none; a cancelled reply's chunks are dropped."""
@@ -656,7 +612,7 @@ class SessionBridge(InteractionAdapter):
     def report_target(
         self, turn: int | None, *, allow_completed: bool
     ) -> tuple[str, str] | None:
-        if turn != self.response_turn or turn in self.stopped_turns:
+        if turn != self.response_turn:
             return None
         elif self.response.response_id is not None:
             return self.response.response_id, self.response.item_id
@@ -736,10 +692,6 @@ class SessionBridge(InteractionAdapter):
         else:
             pass
         events = self.start_response(output)
-        if output.payload.get(AUDIO_DROPPED) is True:
-            self.response.has_audio = True
-        else:
-            pass
         ids = (self.response.response_id, self.response.item_id)
         events.extend(self.response.finish(status, reason))
         self.ended_response = (self.response_turn, *ids, status)
@@ -789,14 +741,14 @@ class SessionBridge(InteractionAdapter):
 
     async def close(self) -> None:
         self.is_closing = True
+        if self.input_done is not None:
+            self.input_done.cancel()
+        else:
+            pass
         try:
             if self.session_identity is not None:
                 await self.client.close_session(self.session_identity)
             else:
                 pass
         finally:
-            if self.wake is not None:
-                # A reader waiting for output learns of the close.
-                self.wake.set()
-            else:
-                pass
+            await cancel_local_tasks([self.output_reader_task], self.cleanup_timeout_s)

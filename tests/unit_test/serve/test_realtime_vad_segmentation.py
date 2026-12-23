@@ -11,7 +11,7 @@ from sglang_omni.serve.realtime import completion_turns
 from sglang_omni.serve.realtime.completion_turns import CompletionTurnAdapter
 from sglang_omni.serve.realtime.output import SpeechStarted, SpeechStopped
 from sglang_omni.serve.realtime.types import Unit
-from tests.unit_test.fixtures.realtime_fakes import ReadQueue
+from tests.unit_test.fixtures.realtime_fakes import read_at_once
 
 
 class StopStartVAD:
@@ -39,7 +39,7 @@ async def test_stop_then_start_in_one_append_retains_the_next_utterance(
         model_name="qwen3-omni",
         smart_turn_model=None,
     )
-    adapter.queue = ReadQueue()
+    read_at_once(adapter)
     adapter.output_modalities = ("text", "audio")
     adapter.utterance_start_byte = 0
     adapter.utterance_item_id = "first-item"
@@ -58,7 +58,7 @@ async def test_stop_then_start_in_one_append_retains_the_next_utterance(
     assert vad.reset_calls == 0
     assert adapter.utterance_start_byte == 1024
     assert not adapter.speech_idle.is_set()
-    events = [event for event, _ in adapter.queue.outputs]
+    events = [event for event, _ in adapter.output_sink.outputs]
     stopped = next(event for event in events if isinstance(event, SpeechStopped))
     started = next(event for event in events if isinstance(event, SpeechStarted))
     assert stopped.audio_end_ms == 32

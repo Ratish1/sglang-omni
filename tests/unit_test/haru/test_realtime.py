@@ -49,6 +49,9 @@ class HaruSessionClient(FakeSessionClient):
         self.delayed_sequence = delayed_sequence
         self.first_frame_text = first_frame_text
         self.delayed_output = asyncio.Event()
+        # A control waits for the frame in flight, as the Session orders it.
+        self.frame_done = asyncio.Event()
+        self.frame_done.set()
         self.stage = object.__new__(HaruSessionAdapter)
         self.stage.model = SimpleNamespace(
             config=SimpleNamespace(
@@ -74,15 +77,19 @@ class HaruSessionClient(FakeSessionClient):
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
-        done: asyncio.Future[None] | None = None,
     ) -> int:
         assert chunk.seq == len(self.appended)
-        sequence = await super().append_session(session_identity, chunk, done)
+        sequence = await super().append_session(session_identity, chunk)
         if sequence == self.delayed_sequence:
+            self.frame_done.clear()
             self.delayed_output.set()
         else:
             self.done(sequence)
         return sequence
+
+    def done(self, input_seq: int) -> None:
+        super().done(input_seq)
+        self.frame_done.set()
 
     def answer(self, chunk: TimedChunk) -> None:
         if chunk.payload or not chunk.eos:
@@ -108,10 +115,7 @@ class HaruSessionClient(FakeSessionClient):
         is_ordered: bool = True,
     ) -> None:
         assert not should_preempt
-        if self.waiters:
-            await asyncio.wait(self.waiters.values())
-        else:
-            pass
+        await self.frame_done.wait()
         self.stage.control(self.identity, event)
 
     def send(self, chunk: TimedChunk) -> None:
@@ -262,12 +266,10 @@ async def test_cancelling_an_in_flight_frame_only_ends_the_current_reply() -> No
                 seen.append(event)
             (cancelled,) = [e for e in seen if isinstance(e, ResponseFinished)]
             (second_response,) = [e for e in seen if isinstance(e, ResponseStarted)]
-            (in_flight_audio,) = [e for e in seen if isinstance(e, AudioDelta)]
+            assert not any(isinstance(e, AudioDelta) for e in seen)
             assert cancelled.response_id == first_response.response_id
             assert (cancelled.status, cancelled.reason) == ("cancelled", "cancelled")
             assert seen.index(cancelled) < seen.index(second_response)
-            assert in_flight_audio.response_id == first_response.response_id
-            assert seen.index(in_flight_audio) < seen.index(cancelled)
             assert second_response.response_id != first_response.response_id
 
             await runtime.end("input_end")

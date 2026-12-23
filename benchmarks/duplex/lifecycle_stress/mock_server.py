@@ -37,7 +37,6 @@ from sglang_omni.client.client import Client
 from sglang_omni.serve.openai_api import create_app
 from sglang_omni.serve.realtime.manager import RealtimeDeployment
 from sglang_omni.serve.realtime.output import (
-    OutputEvent,
     ResponseFinished,
     ResponseStarted,
     ResponseStatus,
@@ -49,7 +48,7 @@ from sglang_omni.serve.realtime.types import (
     AdapterFactory,
     Capabilities,
     InteractionAdapter,
-    OutputQueue,
+    OutputSink,
     RuntimeLimits,
     Unit,
 )
@@ -121,19 +120,16 @@ class EchoAdapter(InteractionAdapter):
     reply_holds: ReplyHolds
     close_gate: asyncio.Event | None
     slots: ModelSlots | None
-    output_sink: OutputQueue = field(default_factory=OutputQueue)
+    output_sink: OutputSink | None = None
     unit_count: int = 0
     is_holding_slot: bool = False
     is_replying: bool = False
     cancel_requested: asyncio.Event = field(default_factory=asyncio.Event)
 
-    def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
-        return self.output_sink.take()
-
     async def open(
-        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+        self, session_id: str, config: SessionConfiguration, emit: OutputSink
     ) -> None:
-        self.output_sink.wake = wake
+        self.output_sink = emit
         # note (Yi Zhao): a model server whose queue is full rejects session.update this way and keeps the socket open.
         if self.slots is not None and self.slots.in_use >= self.slots.limit:
             raise QueueFullError()
@@ -144,6 +140,7 @@ class EchoAdapter(InteractionAdapter):
             pass
 
     async def process(self, unit: Unit) -> int:
+        assert self.output_sink is not None, "process before open"
         self.unit_count += 1
         response_id = f"response_{unit.index}"
         item_id = f"item_{unit.index}"
@@ -179,7 +176,6 @@ class EchoAdapter(InteractionAdapter):
             ResponseFinished(response_id, item_id, reply_text, False, status, reason),
             unit,
         )
-        self.output_sink.finish_unit(unit)
         return unit.real_samples
 
     async def cancel(self) -> None:
@@ -215,7 +211,7 @@ class SpeechTurnAdapter(InteractionAdapter):
     reply_text: str
     reply_chunks: int
     supports_cancel: bool
-    output_sink: OutputQueue = field(default_factory=OutputQueue)
+    output_sink: OutputSink | None = None
     reply_index: int = 0
     has_heard_speech: bool = False
     is_cancel_requested: bool = False
@@ -223,15 +219,12 @@ class SpeechTurnAdapter(InteractionAdapter):
     deltas_sent: int | None = None
 
     async def open(
-        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+        self, session_id: str, config: SessionConfiguration, emit: OutputSink
     ) -> None:
-        self.output_sink.wake = wake
-
-    def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
-        return self.output_sink.take()
+        self.output_sink = emit
 
     async def end_reply(self, unit: Unit, status: ResponseStatus, reason: str) -> None:
-        assert self.deltas_sent is not None
+        assert self.output_sink is not None and self.deltas_sent is not None
         response_id = f"response_{self.reply_index}"
         item_id = f"item_{self.reply_index}"
         reply_text = self.reply_text * self.deltas_sent
@@ -247,6 +240,7 @@ class SpeechTurnAdapter(InteractionAdapter):
         self.deltas_sent = None
 
     async def process(self, unit: Unit) -> int:
+        assert self.output_sink is not None, "process before open"
         if self.is_cancel_requested and self.deltas_sent is not None:
             await self.end_reply(unit, "cancelled", "client_cancelled")
         else:
@@ -281,7 +275,6 @@ class SpeechTurnAdapter(InteractionAdapter):
                 await self.end_reply(unit, "completed", "stop")
             else:
                 pass
-        self.output_sink.finish_unit(unit)
         return unit.real_samples
 
     async def cancel(self) -> None:

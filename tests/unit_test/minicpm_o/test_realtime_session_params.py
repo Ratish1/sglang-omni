@@ -59,7 +59,6 @@ from sglang_omni.serve.realtime.output import (
     ResponseFinished,
     ResponseStarted,
     TextFinished,
-    UnitRead,
 )
 from sglang_omni.serve.realtime.runtime import SessionRuntime
 from sglang_omni.serve.realtime.schema import JsonObject, SessionConfiguration
@@ -69,7 +68,7 @@ from sglang_omni.serve.realtime.types import (
     ProtocolError,
     Unit,
 )
-from tests.unit_test.fixtures.session_client import FakeSessionClient, start_sender
+from tests.unit_test.fixtures.session_client import FakeSessionClient
 from tests.unit_test.fixtures.session_pipeline import wait_until
 from tests.unit_test.serve.test_realtime_duplex_runtime import (
     GatedWebSocketTransport,
@@ -218,11 +217,8 @@ class VoiceCoordinator(StageCoordinator):
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
-        done: asyncio.Future[None] | None = None,
     ) -> int:
-        appended_unit_index = await super().append_session(
-            session_identity, chunk, done
-        )
+        appended_unit_index = await super().append_session(session_identity, chunk)
         self.append_started.set()
         return appended_unit_index
 
@@ -241,9 +237,8 @@ class TailCoordinator(StageCoordinator):
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
-        done: asyncio.Future[None] | None = None,
     ) -> int:
-        return await super().append_session(session_identity, chunk, done)
+        return await super().append_session(session_identity, chunk)
 
     def answer(self, chunk: TimedChunk) -> None:
         end_of_turn = chunk.seq == self.end_on_unit or chunk.eos
@@ -310,18 +305,13 @@ async def open_adapter(
     events: list[OutputEvent] = []
 
     async def record(event: OutputEvent, unit: Unit | None = None) -> None:
-        if isinstance(event, UnitRead):
-            return
-        else:
-            events.append(event)
+        events.append(event)
         if output_received is not None and isinstance(event, AudioDelta):
             output_received.set()
         else:
             pass
 
-    wake = asyncio.Event()
-    await adapter.open("session", SESSION_CONFIG, wake)
-    coordinator.sender = start_sender(adapter, record, wake)
+    await adapter.open("session", SESSION_CONFIG, record)
     return adapter, events
 
 

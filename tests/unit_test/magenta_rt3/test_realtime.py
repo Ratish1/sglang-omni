@@ -24,11 +24,10 @@ from sglang_omni.serve.realtime.output import (
     AudioFinished,
     ResponseFinished,
     ResponseStarted,
-    UnitRead,
 )
 from sglang_omni.serve.realtime.schema import AudioReference
 from sglang_omni.serve.realtime.types import ProtocolError, Unit
-from tests.unit_test.fixtures.session_client import FakeSessionClient, start_sender
+from tests.unit_test.fixtures.session_client import FakeSessionClient
 from tests.unit_test.magenta_rt3.conftest import FakeMusicCoCa, create_engine
 from tests.unit_test.magenta_rt3.test_session_hooks import FRAME_SAMPLES, Session
 
@@ -266,20 +265,16 @@ async def test_the_accompaniment_is_one_response_that_ends_with_the_input():
     async def sink(event, unit=None):
         events.append(event)
 
-    wake = asyncio.Event()
-    await adapter.open("rt", {"audio": MONO_AUDIO}, wake)
-    sender = start_sender(adapter, sink, wake)
+    await adapter.open("rt", {"audio": MONO_AUDIO}, sink)
     await adapter.process(Unit(0, 0, bytes(FRAME_SAMPLES * 2), FRAME_SAMPLES))
     await adapter.process(Unit(1, FRAME_SAMPLES, b"", 0, eos=True))
     await asyncio.sleep(0.01)
     response, item = "session-o3", "session-o3-message"
-    started, first_read, delta, audio_finished, finished, last_read = events
+    started, delta, audio_finished, finished = events
     assert started == ResponseStarted(response)
     assert isinstance(delta, AudioDelta) and len(delta.pcm) == FRAME_SAMPLES * 2
     assert audio_finished == AudioFinished(response, item)
     assert finished == ResponseFinished(
         response, item, "", True, "completed", "input_audio_ended"
     )
-    assert first_read == last_read == UnitRead()
     await adapter.close()
-    await sender

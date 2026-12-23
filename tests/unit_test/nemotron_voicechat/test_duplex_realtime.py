@@ -19,7 +19,6 @@ from sglang_omni.proto.session import (
     OutputChunk,
     SessionIdentity,
     SessionLimits,
-    SessionObserver,
     TimedChunk,
 )
 from sglang_omni.proto.streams import (
@@ -33,14 +32,13 @@ from sglang_omni.proto.streams import (
 from sglang_omni.serve.openai_api import create_app
 from sglang_omni.serve.realtime.manager import RealtimeDeployment
 from sglang_omni.serve.realtime.schema import JsonObject, JsonValue
-from tests.unit_test.fixtures.session_client import WakingQueue, queue_taker
 
 
 class RecordingSessionClient:
     def __init__(self) -> None:
         self.chunks: list[TimedChunk] = []
         self.closed_sessions = 0
-        self.output_queue: asyncio.Queue[OutputChunk | None] = WakingQueue()
+        self.output_queue: asyncio.Queue[OutputChunk | None] = asyncio.Queue()
         self.identity: SessionIdentity | None = None
 
     def health(self) -> dict[str, bool]:
@@ -55,18 +53,11 @@ class RecordingSessionClient:
         limits: SessionLimits,
         session_id: str,
         notifies_output_control: bool = False,
-        client_output_bytes: int | None = None,
-        output_wake: asyncio.Event | None = None,
-        observer: SessionObserver | None = None,
     ) -> SessionIdentity:
         assert stages is None and graph is None
         self.identity = SessionIdentity(session_id)
-        self.output_queue = WakingQueue()
-        self.output_queue.wake = output_wake
+        self.output_queue = asyncio.Queue()
         return self.identity
-
-    def session_output_taker(self, identity: SessionIdentity):
-        return queue_taker(self.output_queue)
 
     async def append_session(
         self,
@@ -75,7 +66,6 @@ class RecordingSessionClient:
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
-        done: asyncio.Future[None] | None = None,
     ) -> None:
         assert identity == self.identity
         self.chunks.append(chunk)
@@ -108,10 +98,6 @@ class RecordingSessionClient:
         else:
             pass
         await self.output_queue.put(replace(output, payload=None, kind="input_done"))
-        if done is not None:
-            asyncio.get_running_loop().call_soon(done.set_result, None)
-        else:
-            pass
 
     async def session_outputs(
         self, identity: SessionIdentity

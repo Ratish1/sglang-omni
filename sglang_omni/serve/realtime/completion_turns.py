@@ -37,17 +37,20 @@ from sglang_omni.serve.realtime.output import (
     SpeechStopped,
     TextDelta,
     TextFinished,
+    TurnFailure,
 )
 from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.turn_detector import TurnDetector, build_turn_detector
 from sglang_omni.serve.realtime.types import (
     Capabilities,
+    ContextLimitError,
     InteractionAdapter,
-    OutputEnded,
-    OutputQueue,
+    OutputBudgetError,
+    OutputSink,
     ProtocolError,
     RuntimeLimits,
     Unit,
+    failure_code,
 )
 
 DEFAULT_INSTRUCTIONS = (
@@ -171,7 +174,8 @@ class CompletionTurnAdapter(InteractionAdapter):
         self.client = client
         self.model_name = model_name
         self.smart_turn_model = smart_turn_model
-        self.queue = OutputQueue()
+        self.output_sink: OutputSink | None = None
+        self.all_sent = asyncio.Event()
         self.session_id = ""
         self.instructions = DEFAULT_INSTRUCTIONS
         self.output_modalities: tuple[str, ...] = ("text",)
@@ -212,13 +216,15 @@ class CompletionTurnAdapter(InteractionAdapter):
         # The detector may end a turn while the pipeline still answers an earlier one, so turns wait here in order.
         self.response_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
         self.queue_drainer: asyncio.Task[None] | None = None
-        self.input_end_task: asyncio.Task[None] | None = None
+
+    def set_all_sent(self, all_sent: asyncio.Event) -> None:
+        self.all_sent = all_sent
 
     async def open(
-        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+        self, session_id: str, config: SessionConfiguration, emit: OutputSink
     ) -> None:
         self.session_id = session_id
-        self.queue.wake = wake
+        self.output_sink = emit
         await self.update(config)
 
     async def update(self, config: SessionConfiguration) -> bool:
@@ -297,13 +303,13 @@ class CompletionTurnAdapter(InteractionAdapter):
         else:
             pass
         if unit.eos:
-            await self.end_input(unit)
+            await self.end_input()
         else:
-            self.queue.finish_unit(unit)
+            pass
         return unit.real_samples
 
-    async def end_input(self, unit: Unit) -> None:
-        """An utterance still open at the input's end is a turn, as if the detector heard its end; the last unit is read once every turn is answered, so the drain follows the answers."""
+    async def end_input(self) -> None:
+        """An utterance still open at the input's end is a turn, as if the detector heard its end; the last unit is done once every turn is answered, so the drain follows the answers."""
         if self.utterance_start_byte is not None:
             end_offset = (
                 self.buffer_origin_samples
@@ -313,11 +319,7 @@ class CompletionTurnAdapter(InteractionAdapter):
             await self.handle_vad_emit(Emit(VADEvent.SPEECH_STOPPED, end_offset))
         else:
             pass
-        self.input_end_task = asyncio.create_task(self.read_input_end(unit))
-
-    async def read_input_end(self, unit: Unit) -> None:
         await self.response_queue.join()
-        self.queue.finish_unit(unit)
 
     def trim_idle_audio(self) -> None:
         """While no utterance is open, keep only the audio a later one can start in: the detector's prefix padding and two frames it may not have read yet."""
@@ -338,25 +340,14 @@ class CompletionTurnAdapter(InteractionAdapter):
         else:
             pass
 
-    def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
-        produced = self.queue.take()
-        if produced is None and self.closed:
-            raise OutputEnded
-        else:
-            return produced
-
-    def put(self, events: list[OutputEvent]) -> None:
+    async def put(self, events: list[OutputEvent]) -> None:
         for event in events:
-            self.queue.put(event, None)
+            await self.output_sink(event)
 
     async def send(self, event: OutputEvent) -> None:
         """Put an event of a turn and wait until it is sent, so a turn is made no faster than its client reads it and a cancel finds the reply open."""
-        self.queue.put(event, None)
-        self.is_answering = False
-        try:
-            await self.queue.all_sent.wait()
-        finally:
-            self.is_answering = True
+        await self.output_sink(event)
+        await self.all_sent.wait()
 
     def absolute_sample(self, sample_offset: int) -> int:
         return self.vad_origin_samples + sample_offset
@@ -374,7 +365,7 @@ class CompletionTurnAdapter(InteractionAdapter):
             vad_byte = self.sample_offset_to_buffer_byte(emit.sample_offset)
             self.utterance_start_byte = min(vad_byte, self.audio_buffer.num_bytes)
             self.utterance_item_id = new_id("item")
-            self.put([SpeechStarted(self.utterance_item_id, timestamp_ms)])
+            await self.put([SpeechStarted(self.utterance_item_id, timestamp_ms)])
             interrupt_response = (
                 self.turn_detection is None
                 or self.turn_detection.interrupt_response is not False
@@ -387,7 +378,7 @@ class CompletionTurnAdapter(InteractionAdapter):
             else:
                 pass
         elif emit.event_type == VADEvent.SPEECH_STOPPED:
-            self.put(
+            await self.put(
                 [SpeechStopped(self.utterance_item_id or new_id("item"), timestamp_ms)]
             )
             try:
@@ -538,7 +529,18 @@ class CompletionTurnAdapter(InteractionAdapter):
                     self.active_task = asyncio.create_task(
                         self.run_turn(item_id, payload)
                     )
-                    await asyncio.gather(self.active_task, return_exceptions=True)
+                    (outcome,) = await asyncio.gather(
+                        self.active_task, return_exceptions=True
+                    )
+                    if isinstance(outcome, (ContextLimitError, OutputBudgetError)):
+                        # note (ratish): The connection could not take the reply, so nothing can end it but the session's end.
+                        await self.output_sink(
+                            TurnFailure(
+                                "server_error", failure_code(outcome), str(outcome)
+                            )
+                        )
+                    else:
+                        pass
                 finally:
                     self.active_task = None
                     self.is_answering = False
@@ -673,7 +675,7 @@ class CompletionTurnAdapter(InteractionAdapter):
                     pass
             if reason is not None:
                 await self.claim_terminal(request_id)
-                self.put(
+                await self.put(
                     self.finish_response(
                         response, include_audio=False, status="cancelled", reason=reason
                     )
@@ -747,7 +749,7 @@ class CompletionTurnAdapter(InteractionAdapter):
                     pass
             response_text = "".join(response.text_parts)
             if await self.claim_terminal(request_id):
-                self.put(
+                await self.put(
                     self.finish_response(
                         response,
                         include_audio=wants_audio and response.saw_audio,
@@ -757,7 +759,7 @@ class CompletionTurnAdapter(InteractionAdapter):
                 )
                 return ResponseOutput(item_id=response.item_id, text="")
             elif wants_audio and not response.saw_audio:
-                self.put(
+                await self.put(
                     self.finish_response(
                         response,
                         include_audio=False,
@@ -768,7 +770,7 @@ class CompletionTurnAdapter(InteractionAdapter):
                 return ResponseOutput(item_id=response.item_id, text="")
             else:
                 is_truncated = finish_reason == LENGTH_FINISH_REASON
-                self.put(
+                await self.put(
                     self.finish_response(
                         response,
                         include_audio=wants_audio,
@@ -782,7 +784,7 @@ class CompletionTurnAdapter(InteractionAdapter):
             # note (ratish): A reply open at close is ended by the connection's buffer, from what the client was sent.
             if not response.is_done and not self.closed:
                 await self.claim_terminal(request_id)
-                self.put(
+                await self.put(
                     self.finish_response(
                         response,
                         include_audio=wants_audio and response.saw_audio,
@@ -801,7 +803,7 @@ class CompletionTurnAdapter(InteractionAdapter):
                 )
             else:
                 pass
-            self.put(
+            await self.put(
                 self.finish_response(
                     response,
                     include_audio=wants_audio and response.saw_audio,
@@ -949,11 +951,6 @@ class CompletionTurnAdapter(InteractionAdapter):
         else:
             pass
         await self.cancel_and_abort(self.queue_drainer, None)
-        await self.cancel_and_abort(self.input_end_task, None)
-        if self.queue.wake is not None:
-            self.queue.wake.set()
-        else:
-            pass
 
 
 def completion_turn_capabilities(

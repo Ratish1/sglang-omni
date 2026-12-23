@@ -26,7 +26,7 @@ from sglang_omni.serve.realtime.types import (
     Unit,
 )
 from tests.unit_test.fixtures.realtime_fakes import ScriptedAdapter
-from tests.unit_test.fixtures.session_client import FakeSessionClient, start_sender
+from tests.unit_test.fixtures.session_client import FakeSessionClient
 
 SAMPLE_RATE = 16000
 NATIVE_UNIT_MS = 20
@@ -47,9 +47,8 @@ class RecordingCoordinator(FakeSessionClient):
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
-        done: asyncio.Future[None] | None = None,
     ) -> int:
-        return await super().append_session(session_identity, chunk, done)
+        return await super().append_session(session_identity, chunk)
 
 
 def negotiation(capabilities: Capabilities) -> SessionNegotiation:
@@ -220,16 +219,13 @@ async def test_the_bridge_names_the_negotiated_layout(channels: int, chunk_forma
     async def discard(event, unit=None) -> None:
         pass
 
-    wake = asyncio.Event()
-    await adapter.open("s", {"audio": {"input": {"format": input_format}}}, wake)
-    sender = start_sender(adapter, discard, wake)
+    await adapter.open("s", {"audio": {"input": {"format": input_format}}}, discard)
     try:
         pcm = bytes(UNIT_SAMPLES * 2 * channels)
         await asyncio.wait_for(
             adapter.process(Unit(0, 0, pcm, UNIT_SAMPLES)), TEST_WAIT_TIMEOUT_SECONDS
         )
     finally:
-        sender.cancel()
         await adapter.close()
     (chunk,) = coordinator.appended
     assert chunk.format == chunk_format

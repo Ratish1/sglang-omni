@@ -27,7 +27,6 @@ from sglang_omni.proto.session import (
     OutputChunk,
     SessionIdentity,
     SessionLimits,
-    SessionObserver,
     TimedChunk,
 )
 from sglang_omni.proto.streams import (
@@ -41,7 +40,6 @@ from sglang_omni.proto.streams import (
 from sglang_omni.serve.openai_api import create_app
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.utils.imports import import_string
-from tests.unit_test.fixtures.session_client import WakingQueue, queue_taker
 
 CALL = SessionIdentity("call")
 UNIT_BYTES = SAMPLES_PER_FRAME * 2
@@ -121,7 +119,7 @@ class ScriptedPipeline:
     def __init__(self) -> None:
         self.opened: list[OmniRequest] = []
         self.appended: list[TimedChunk] = []
-        self.outputs: asyncio.Queue[OutputChunk | None] = WakingQueue()
+        self.outputs: asyncio.Queue[OutputChunk | None] = asyncio.Queue()
         self.is_turn_open = False
 
     def health(self) -> dict[str, bool]:
@@ -135,11 +133,7 @@ class ScriptedPipeline:
         session_id: str | None,
         tentative_barge_in: bool = False,
         notifies_output_control: bool = False,
-        client_output_bytes: int | None = None,
-        output_wake: asyncio.Event | None = None,
-        observer: SessionObserver | None = None,
     ) -> SessionIdentity:
-        self.outputs.wake = output_wake
         self.opened.append(request)
         return SessionIdentity(session_id or "call")
 
@@ -176,7 +170,6 @@ class ScriptedPipeline:
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
-        done: asyncio.Future[None] | None = None,
     ) -> int:
         self.appended.append(chunk)
         if chunk.payload:
@@ -196,14 +189,7 @@ class ScriptedPipeline:
         else:
             pass
         self.put(chunk, "audio", None, kind="input_done")
-        if done is not None:
-            asyncio.get_running_loop().call_soon(done.set_result, None)
-        else:
-            pass
         return chunk.seq
-
-    def session_output_taker(self, session_identity: SessionIdentity):
-        return queue_taker(self.outputs)
 
     async def session_outputs(
         self, session_identity: SessionIdentity

@@ -17,7 +17,7 @@ from sglang_omni.serve.realtime.output import (
     ResponseFinished,
     TextFinished,
 )
-from tests.unit_test.fixtures.realtime_fakes import ReadQueue
+from tests.unit_test.fixtures.realtime_fakes import read_at_once
 
 
 class FakeVAD:
@@ -35,7 +35,7 @@ class Recorder:
     @property
     def events(self) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
-        for event, _ in self.adapter.queue.outputs:
+        for event, _ in self.adapter.output_sink.outputs:
             if isinstance(event, TextFinished):
                 events.append({"type": "response.output_text.done"})
             elif isinstance(event, AudioFinished):
@@ -102,7 +102,7 @@ def make_adapter(
         model_name="qwen3-omni",
         smart_turn_model=None,
     )
-    adapter.queue = ReadQueue()
+    read_at_once(adapter)
     adapter.output_modalities = ("text", "audio")
     return adapter, Recorder(adapter), client
 

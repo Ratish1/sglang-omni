@@ -7,9 +7,10 @@ import asyncio
 from asyncio import sleep as real_sleep
 from dataclasses import dataclass, field
 
+from sglang_omni.serve.realtime.completion_turns import CompletionTurnAdapter
 from sglang_omni.serve.realtime.output import OutputEvent
 from sglang_omni.serve.realtime.schema import SessionConfiguration
-from sglang_omni.serve.realtime.types import InteractionAdapter, OutputQueue, Unit
+from sglang_omni.serve.realtime.types import InteractionAdapter, OutputSink, Unit
 
 MODEL_NAME = "duplex-test"
 SETTLE_ITERATIONS = 20
@@ -60,18 +61,21 @@ class HealthCoordinator:
         return {"running": self.is_running}
 
 
-class ReadQueue(OutputQueue):
-    """An adapter's outputs with a client that reads each at once; outputs keeps them all."""
+class ReadSink:
+    """The sink of a connection whose client reads each output at once; outputs keeps them all."""
 
     def __init__(self) -> None:
-        super().__init__()
-        self.wake = asyncio.Event()
         self.outputs: list[tuple[OutputEvent, Unit | None]] = []
 
-    def put(self, event: OutputEvent, unit: Unit | None) -> None:
-        super().put(event, unit)
-        self.outputs.append(self.items.popleft())
-        self.all_sent.set()
+    async def __call__(self, event: OutputEvent, unit: Unit | None = None) -> None:
+        self.outputs.append((event, unit))
+
+
+def read_at_once(adapter: CompletionTurnAdapter) -> ReadSink:
+    """Give the adapter a client that reads each output at once."""
+    adapter.output_sink = ReadSink()
+    adapter.all_sent.set()
+    return adapter.output_sink
 
 
 @dataclass(kw_only=True)
@@ -87,13 +91,13 @@ class ScriptedAdapter(InteractionAdapter):
     should_stall_close: bool = False
     units: list[Unit] = field(default_factory=list)
     held_samples: int = 0
-    output_sink: OutputQueue = field(default_factory=OutputQueue)
+    output_sink: OutputSink | None = None
     is_closed: bool = False
 
     async def open(
-        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+        self, session_id: str, config: SessionConfiguration, emit: OutputSink
     ) -> None:
-        self.output_sink.wake = wake
+        self.output_sink = emit
         if self.open_error is not None:
             raise self.open_error
         elif self.is_holding_open:
@@ -101,14 +105,10 @@ class ScriptedAdapter(InteractionAdapter):
         else:
             self.is_closed = False
 
-    def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
-        return self.output_sink.take()
-
     async def process(self, unit: Unit) -> int | tuple[int, int]:
         self.units.append(unit)
         for event in self.reply:
             await self.output_sink(event, unit)
-        self.output_sink.finish_unit(unit)
         if self.is_holding_input:
             self.held_samples += unit.real_samples
             return 0, 0

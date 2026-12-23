@@ -18,22 +18,22 @@ from sglang_omni.models.haru.config import (
     HaruSampling,
 )
 from sglang_omni.proto.request import OmniRequest
-from sglang_omni.proto.session import OutputChunk, SessionLimits
+from sglang_omni.proto.session import SessionLimits
 from sglang_omni.proto.streams import PCM16, AudioPort, SessionPorts
 from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
-from sglang_omni.serve.realtime.output import ReplyFormat, TurnFailure
+from sglang_omni.serve.realtime.output import OutputEvent, ReplyFormat, TurnFailure
 from sglang_omni.serve.realtime.schema import AudioReference, SessionConfiguration
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import (
     MAX_BUFFERED_INPUT_S,
     PCM16_BYTES_PER_SAMPLE,
     Capabilities,
+    OutputSink,
     RuntimeLimits,
     Unit,
-    read_outputs,
 )
 
 # Note (Junnan Li): The widest seed HaruSampling accepts.
@@ -93,8 +93,8 @@ class HaruRealtimeAdapter(SessionBridge):
         session_limits: SessionLimits | None = None,
     ) -> None:
         self.publish_first_frame = pipeline_config.sampling.speak_first
-        # Frame zero while it waits for the first caller unit, whose output it is unless the model speaks first.
-        self.first_frame: list[OutputChunk] = []
+        # Frame zero, until the session is open or, when the model does not speak first, until the first caller unit, whose output it then is.
+        self.initial_events: list[OutputEvent] = []
         super().__init__(
             client,
             PORTS,
@@ -106,47 +106,41 @@ class HaruRealtimeAdapter(SessionBridge):
         )
 
     async def open(
-        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+        self, session_id: str, config: SessionConfiguration, emit: OutputSink
     ) -> None:
+        async def collect_initial_output(
+            event: OutputEvent, unit: Unit | None = None
+        ) -> None:
+            self.initial_events.append(event)
+
         self.publish_first_frame = (
             config.get("sglang", {})
             .get("sampling", {})
             .get("speak_first", self.publish_first_frame)
         )
-        await super().open(session_id, config, wake)
+        await super().open(session_id, config, collect_initial_output)
         # Note (wbn): Frame zero comes from prompt prefill, before any caller samples.
         await super().process(Unit(index=0, start_sample=0, pcm=b"", real_samples=0))
-        # Its input is this adapter's own, so its output answers no unit of the caller.
-        self.units.clear()
+        self.output_sink = emit
 
-    def on_release(self, output: OutputChunk) -> list[OutputChunk]:
-        if output.input_seq != 0:
-            return super().on_release(output)
-        elif output.kind == "input_done":
-            return []
-        elif self.publish_first_frame:
-            return super().on_release(output)
+    def startup_output(self) -> tuple[OutputEvent, ...]:
+        if self.publish_first_frame:
+            events = tuple(self.initial_events)
+            self.initial_events.clear()
+            return events
         else:
-            self.first_frame.append(output)
-            return []
+            return ()
 
     async def process(self, unit: Unit) -> int:
-        if self.first_frame:
-            self.ready_outputs.extend(
-                (event, unit)
-                for output in self.first_frame
-                for event in self.project(output)
-            )
-            self.first_frame.clear()
-            assert self.wake is not None
-            self.wake.set()
-        else:
-            pass
+        assert self.output_sink is not None
+        for event in self.initial_events:
+            await self.output_sink(event, unit)
+        self.initial_events.clear()
         return await super().process(unit)
 
     async def cancel(self) -> None:
         """While frame zero waits for the caller, the client has no reply to end."""
-        if self.first_frame:
+        if self.initial_events:
             pass
         else:
             await super().cancel()
@@ -158,12 +152,11 @@ async def warm_up(
     """Step every frame batch size up to max_sessions, and prompts beside the frames of open conversations, before admission."""
     max_sessions = pipeline_config.max_sessions
 
-    async def read_output(adapter: HaruRealtimeAdapter, wake: asyncio.Event) -> None:
-        async for event, _ in read_outputs(adapter, wake):
-            if isinstance(event, TurnFailure):
-                raise RuntimeError(event.message)
-            else:
-                pass
+    async def discard_output(event: OutputEvent, unit: Unit | None = None) -> None:
+        if isinstance(event, TurnFailure):
+            raise RuntimeError(event.message)
+        else:
+            pass
 
     # Note (Junnan Li): One second of a full-band tone. Silence is trimmed off a voice reference, which would leave the prompt no reference to encode.
     reference = io.BytesIO()
@@ -192,7 +185,6 @@ async def warm_up(
     ]
     frame_counts = [0] * max_sessions
     joined: list[asyncio.Task[None]] = []
-    readers: list[asyncio.Task[None]] = []
 
     async def step_frame(index: int) -> None:
         frame_index = frame_counts[index]
@@ -212,9 +204,7 @@ async def warm_up(
 
     try:
         for index, adapter in enumerate(adapters):
-            wake = asyncio.Event()
-            await adapter.open(f"haru-warmup-{index}", session, wake)
-            readers.append(asyncio.create_task(read_output(adapter, wake)))
+            await adapter.open(f"haru-warmup-{index}", session, discard_output)
             joined.append(asyncio.create_task(step_until_all_joined(index)))
         await asyncio.gather(*joined)
         for batch_size in range(1, max_sessions + 1):
@@ -225,7 +215,6 @@ async def warm_up(
         await asyncio.gather(*joined, return_exceptions=True)
         for adapter in adapters:
             await adapter.close()
-        await asyncio.gather(*readers)
 
 
 def create_realtime_deployment(

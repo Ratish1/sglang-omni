@@ -27,7 +27,7 @@ from sglang_omni.serve.realtime.audio_buffer import RealtimeAudioBuffer
 from sglang_omni.serve.realtime.completion_turns import CompletionTurnAdapter
 from sglang_omni.serve.realtime.output import SpeechStarted, SpeechStopped
 from sglang_omni.serve.realtime.types import Unit
-from tests.unit_test.fixtures.realtime_fakes import ReadQueue
+from tests.unit_test.fixtures.realtime_fakes import read_at_once
 
 BOUNDARY = ["speech_started", "speech_stopped", "speech_started"]
 
@@ -103,7 +103,7 @@ def make_adapter(
                 client, model_name="m", smart_turn_model=None
             )
     adapter.session_id = "s"
-    adapter.queue = ReadQueue()
+    read_at_once(adapter)
     put_nowait = adapter.response_queue.put_nowait
 
     def record(item: tuple[str, str]) -> None:
@@ -123,7 +123,7 @@ def speech_events(
 ) -> list[SpeechStarted | SpeechStopped]:
     return [
         event
-        for event, _ in adapter.queue.outputs
+        for event, _ in adapter.output_sink.outputs
         if isinstance(event, (SpeechStarted, SpeechStopped))
     ]
 

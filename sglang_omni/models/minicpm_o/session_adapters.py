@@ -778,18 +778,20 @@ class RealtimeAdapter(SessionBridge):
         )
         self.projections[(TOOL, TOOL_CALL)] = self.on_tool_call
 
-    def on_release(self, output: OutputChunk) -> list[OutputChunk]:
-        """Keep the reply's record as its output arrives, however slowly the client reads. A committed unit waits here for its input_done, so a unit that fails first leaves nothing."""
+    async def emit_output(self, output: OutputChunk) -> None:
+        """Keep the reply's record as its output arrives. A committed unit waits here for its input_done, so a unit that fails first leaves nothing."""
         if not self.commits_units:
-            return self.record(output)
+            recorded = self.record(output)
         elif output.kind != "input_done":
             self.hold_uncommitted(output)
-            return []
+            recorded = []
         else:
             committed = self.uncommitted_outputs
             self.uncommitted_outputs, self.uncommitted_bytes = [], 0
-            released = [item for held in committed for item in self.record(held)]
-            return [*released, output]
+            recorded = [item for held in committed for item in self.record(held)]
+            recorded.append(output)
+        for item in recorded:
+            await super().emit_output(item)
 
     def hold_uncommitted(self, output: OutputChunk) -> None:
         size_bytes = len(repr(output.payload).encode())
@@ -816,9 +818,7 @@ class RealtimeAdapter(SessionBridge):
             reply.is_open = False
             reply.completed_input_unit_index = output.input_seq
             if reply.is_cancelled:
-                return super().on_release(
-                    replace(output, payload={"type": TURN_INTERRUPTED})
-                )
+                return [replace(output, payload={"type": TURN_INTERRUPTED})]
             elif self.tail_cap_reached:
                 payload = {"type": TURN_DONE, REPLY_TRUNCATED: True}
                 return [replace(output, payload=payload)]

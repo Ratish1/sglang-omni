@@ -373,14 +373,10 @@ class SessionGraphRunner(CoordinatorSessions):
         else:
             pass
         if graph.graph.is_route:
-            # note (ratish): A route's client control reaches the stages of its node, all of them or the named ones, in its place among the node's inputs, and an interrupt drops what the playback still holds of its turn, not an end that is due for a connection: no reply owner would send another.
+            # note (ratish): A route's client control reaches the stages of its node, all of them or the named ones, in its place among the node's inputs, and an interrupt drops what the playback holds of its turn for later, not what is due: no reply owner would send another end.
             ((name, node),) = graph.nodes.items()
             if control_type(event) == INTERRUPT:
-                if graph.playback.has_connection:
-                    graph.playback.release_to_connection()
-                else:
-                    pass
-                graph.playback.clear_turn(name, event)
+                graph.playback.drop_held(name, event.turn)
             else:
                 pass
             await self.control_node(

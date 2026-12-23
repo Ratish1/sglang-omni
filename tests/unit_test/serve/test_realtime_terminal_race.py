@@ -11,7 +11,7 @@ from sglang_omni.client.types import CompletionStreamChunk
 from sglang_omni.serve.realtime import completion_turns
 from sglang_omni.serve.realtime.completion_turns import CompletionTurnAdapter
 from sglang_omni.serve.realtime.output import ResponseFinished
-from tests.unit_test.fixtures.realtime_fakes import ReadQueue
+from tests.unit_test.fixtures.realtime_fakes import read_at_once
 
 
 class FakeVAD:
@@ -55,7 +55,7 @@ async def test_completion_wins_if_cancel_arrives_after_the_stream_ends(
         model_name="qwen3-omni",
         smart_turn_model=None,
     )
-    adapter.queue = ReadQueue()
+    read_at_once(adapter)
     adapter.output_modalities = ("text", "audio")
     response = asyncio.create_task(adapter.run_response("audio"))
     await client.streaming.wait()
@@ -73,7 +73,7 @@ async def test_completion_wins_if_cancel_arrives_after_the_stream_ends(
     assert client.aborted == []
     finished = [
         event
-        for event, _ in adapter.queue.outputs
+        for event, _ in adapter.output_sink.outputs
         if isinstance(event, ResponseFinished)
     ]
     assert [event.status for event in finished] == ["completed"]

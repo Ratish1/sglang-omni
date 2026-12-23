@@ -42,7 +42,7 @@ from sglang_omni.serve.realtime.types import (
 )
 from tests.unit_test.fixtures.realtime_fakes import (
     SETTLE_ITERATIONS,
-    OutputQueue,
+    OutputSink,
     ScriptedAdapter,
 )
 from tests.unit_test.fixtures.session_client import PORTS
@@ -259,16 +259,11 @@ def test_reply_heard_projects_to_a_response_event():
 
 class PlainAdapter(InteractionAdapter):
     async def open(
-        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+        self, session_id: str, config: SessionConfiguration, emit: OutputSink
     ) -> None:
-        self.output_sink = OutputQueue()
-        self.output_sink.wake = wake
-
-    def take_output(self):
-        return self.output_sink.take()
+        self.output_sink = emit
 
     async def process(self, unit: Unit) -> int:
-        self.output_sink.finish_unit(unit)
         return unit.real_samples
 
     async def close(self) -> None:
@@ -375,9 +370,9 @@ class VADAdapter(PlainAdapter):
         )
 
     async def open(
-        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+        self, session_id: str, config: SessionConfiguration, emit: OutputSink
     ) -> None:
-        await super().open(session_id, config, wake)
+        await super().open(session_id, config, emit)
         self.hooks.open(self.identity, OmniRequest(None))
 
     async def process(self, unit: Unit) -> int:

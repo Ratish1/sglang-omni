@@ -68,7 +68,6 @@ from sglang_omni.serve.realtime.output import (
     TextDelta,
     TextFinished,
     TurnFailure,
-    UnitRead,
 )
 from sglang_omni.serve.realtime.runtime import SessionRuntime
 from sglang_omni.serve.realtime.session_bridge import (
@@ -78,11 +77,7 @@ from sglang_omni.serve.realtime.session_bridge import (
 )
 from sglang_omni.serve.realtime.session_deployment import build_realtime_deployment
 from sglang_omni.serve.realtime.types import ProtocolError, RuntimeLimits, Unit
-from tests.unit_test.fixtures.session_client import (
-    PORTS,
-    FakeSessionClient,
-    start_sender,
-)
+from tests.unit_test.fixtures.session_client import PORTS, FakeSessionClient
 
 BRIDGE_LOGGER_NAME = "sglang_omni.serve.realtime.session_bridge"
 NATIVE_PORTS = SessionPorts(
@@ -107,12 +102,10 @@ class Harness:
 
     @property
     def published(self):
-        return [event for event, _ in self.events if not isinstance(event, UnitRead)]
+        return [event for event, _ in self.events]
 
     async def open(self, config=CONFIG):
-        wake = asyncio.Event()
-        await self.bridge.open("rt", config, wake)
-        self.sender = start_sender(self.bridge, self.sink, wake)
+        await self.bridge.open("rt", config, self.sink)
 
 
 def unit(index, *, eos=False, samples=UNIT_SAMPLES):
@@ -246,7 +239,6 @@ async def test_a_native_reply_is_one_response_that_ends_with_the_input():
     assert h.events == [
         (ResponseStarted("resp_0"), first),
         (AudioDelta("resp_0", "item_0", b"\x01\x00"), first),
-        (UnitRead(), first),
         (TextDelta("resp_0", "item_0", "hi"), last),
         (TextFinished("resp_0", "item_0", "hi"), last),
         (AudioFinished("resp_0", "item_0"), last),
@@ -254,7 +246,6 @@ async def test_a_native_reply_is_one_response_that_ends_with_the_input():
             ResponseFinished("resp_0", "item_0", "hi", True, "completed", "stop"),
             last,
         ),
-        (UnitRead(), last),
     ]
     await h.bridge.close()
 
@@ -266,12 +257,12 @@ async def test_a_native_session_that_said_nothing_opens_no_response():
     only = unit(0, eos=True)
     await h.bridge.process(only)
     await settle()
-    assert h.events == [(UnitRead(), only)]
+    assert h.events == []
     await h.bridge.close()
 
 
 @pytest.mark.asyncio
-async def test_playback_notices_name_their_reply_and_a_stop_ends_its_reports():
+async def test_playback_notices_name_their_reply():
     h = Harness()
     await h.open({**CONFIG, "sglang": {"priority_output_control": True}})
     assert h.client.notifies_output_control
@@ -291,6 +282,8 @@ async def test_playback_notices_name_their_reply_and_a_stop_ends_its_reports():
         PlaybackControl("resp_0", "resume_output"),
         ResponseProgress("resp_0", "item_0", 1, 20.0),
         PlaybackControl("resp_0", "interrupt"),
+        ResponseProgress("resp_0", "item_0", 2, 40.0),
+        ResponseScreen("resp_0", "item_0", "late"),
         TextFinished("resp_0", "item_0", ""),
         ResponseFinished("resp_0", "item_0", "", False, "cancelled", "interrupted"),
     ]
@@ -303,26 +296,6 @@ async def test_a_session_that_did_not_ask_opens_without_playback_notices():
     await h.open()
     assert not h.client.notifies_output_control
     await h.bridge.close()
-
-
-@pytest.mark.asyncio
-async def test_the_bridge_opens_its_session_with_the_connection_s_output_budget() -> (
-    None
-):
-    client = FakeSessionClient()
-    bridge = SessionBridge(client, PORTS)
-    runtime = SessionRuntime(
-        "budget-test",
-        capabilities_of(PORTS),
-        lambda: bridge,
-        RuntimeLimits(max_output_bytes=123456),
-    )
-    runtime.start()
-    try:
-        await runtime.update({}, "open")
-        assert client.client_output_bytes == 123456
-    finally:
-        await runtime.close("client_closed")
 
 
 @pytest.mark.asyncio
@@ -688,22 +661,6 @@ async def test_runtime_updates_cancel_and_truncate_reach_the_session_client():
 
 
 @pytest.mark.asyncio
-async def test_a_stopped_reply_sends_no_audio_the_sender_had_only_taken():
-    """The audio that opened a response waited behind response.created, and a stop then let it out."""
-    h = Harness()
-    await h.bridge.open("rt", CONFIG, asyncio.Event())
-    h.client.emit(AUDIO, PCM_F32, np.zeros(2, dtype="<f4").tobytes(), turn=1)
-    assert h.bridge.take_output() == (ResponseStarted("resp_0"), None)
-    h.client.control(TURN_INTERRUPTED, turn=1)
-    assert [event for event, _ in iter(h.bridge.take_output, None)] == [
-        TextFinished("resp_0", "item_0", ""),
-        AudioFinished("resp_0", "item_0"),
-        ResponseFinished("resp_0", "item_0", "", True, "cancelled", "interrupted"),
-    ]
-    await h.bridge.close()
-
-
-@pytest.mark.asyncio
 async def test_a_cancel_or_truncate_the_session_does_not_grant_is_refused_and_reaches_no_stage():
     """A session whose model declares neither command answers both with not_supported and stays open, with nothing sent to its stages."""
     h = Harness(NATIVE_PORTS)
@@ -855,8 +812,6 @@ async def test_a_plugin_port_of_the_input_s_own_format_leaves_the_unit_s_input_d
             h.client.identity, 0, 0, AUDIO, 0, 0, None, PCM16, kind="input_done"
         )
     )
-    waiter = h.client.waiters.pop(0)
-    waiter.set_result(None)
     assert await asyncio.wait_for(processing, 5) == UNIT_SAMPLES
     await settle()
     assert not any(isinstance(event, PluginChunk) for event in h.published)

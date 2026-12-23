@@ -29,10 +29,12 @@ from sglang_omni.proto.streams import (
     AUDIO,
     INTERRUPT,
     PCM_F32,
+    REPLY_PROGRESS,
     RESUME_OUTPUT,
     TEXT,
     TEXT_DELTA,
     TURN_DONE,
+    TURN_INTERRUPTED,
     TURN_STARTED,
     YIELD_OUTPUT,
 )
@@ -50,10 +52,14 @@ from sglang_omni.serve.realtime.manager import (
 from sglang_omni.serve.realtime.output import (
     AudioDelta,
     AudioFinished,
+    InputTranscription,
     OutputEvent,
+    PlaybackControl,
     ResponseFinished,
     ResponseProgress,
     ResponseStarted,
+    SpeechStarted,
+    SpeechStopped,
     TextDelta,
     TextFinished,
 )
@@ -81,7 +87,7 @@ from sglang_omni.serve.realtime.types import (
 from tests.unit_test.fixtures.realtime_fakes import (
     FakeClock,
     HealthCoordinator,
-    OutputQueue,
+    OutputSink,
 )
 from tests.unit_test.fixtures.session_client import PORTS, FakeSessionClient
 
@@ -118,18 +124,15 @@ class GatedAdapter(InteractionAdapter):
     def __init__(self, reply: list[OutputEvent]) -> None:
         self.reply = reply
         self.units: list[Unit] = []
-        self.output_sink = OutputQueue()
+        self.output_sink: OutputSink | None = None
         self.has_started = asyncio.Event()
         self.release = asyncio.Event()
         self.close_call_count = 0
 
     async def open(
-        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+        self, session_id: str, config: SessionConfiguration, emit: OutputSink
     ) -> None:
-        self.output_sink.wake = wake
-
-    def take_output(self):
-        return self.output_sink.take()
+        self.output_sink = emit
 
     async def process(self, unit: Unit) -> int:
         self.units.append(unit)
@@ -137,7 +140,6 @@ class GatedAdapter(InteractionAdapter):
             await self.output_sink(event, unit)
         self.has_started.set()
         await self.release.wait()
-        self.output_sink.finish_unit(unit)
         return unit.real_samples
 
     async def close(self) -> None:
@@ -148,11 +150,11 @@ class GatedAdmissionAdapter(GatedAdapter):
     """Reports when admission starts and holds it until released."""
 
     async def open(
-        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+        self, session_id: str, config: SessionConfiguration, emit: OutputSink
     ) -> None:
         self.has_started.set()
         await self.release.wait()
-        await super().open(session_id, config, wake)
+        await super().open(session_id, config, emit)
 
 
 class GatedClearAdapter(GatedAdapter):
@@ -217,9 +219,9 @@ class RejectedOpenAdapter(GatedAdmissionAdapter):
         self.cleanup_release: asyncio.Event = asyncio.Event()
 
     async def open(
-        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+        self, session_id: str, config: SessionConfiguration, emit: OutputSink
     ) -> None:
-        await super().open(session_id, config, wake)
+        await super().open(session_id, config, emit)
         raise self.open_error
 
     async def close(self) -> None:
@@ -354,6 +356,145 @@ async def open_runtime(
         yield runtime
 
 
+def test_priority_controls_hold_and_resume_the_unchanged_fifo_after_response_created() -> (
+    None
+):
+    buffer = OutputBuffer(RuntimeLimits())
+    response_id = "resp_priority"
+    item_id = "item_priority"
+    audio_a = AudioDelta(response_id, item_id, b"\1\2")
+    text_delta = TextDelta(response_id, item_id, "text can continue")
+    progress = ResponseProgress(response_id, item_id, 1, 20.0)
+    audio_b = AudioDelta(response_id, item_id, b"\3\4")
+    speech_started = SpeechStarted(item_id, 20.0)
+    speech_stopped = SpeechStopped(item_id, 40.0)
+    transcription = InputTranscription(item_id, "spoken while held", True)
+    completion = ResponseFinished(
+        response_id, item_id, "retained", True, "completed", "stop"
+    )
+    for event in (
+        ResponseStarted(response_id),
+        text_delta,
+        audio_a,
+        progress,
+        speech_started,
+        audio_b,
+        speech_stopped,
+        transcription,
+    ):
+        buffer.emit(event, None, ("text", "audio"))
+
+    assert buffer.enqueue_playback_control(PlaybackControl(response_id, "yield_output"))
+    buffer.emit(completion, None, ("text", "audio"))
+    created = buffer.dequeue()
+    assert created is not None and created.event == ResponseStarted(response_id)
+    buffer.before_send(created)
+    pause = buffer.dequeue()
+    assert pause is not None
+    assert pause.event == PlaybackControl(response_id, "yield_output")
+    assert pause.unit is None and pause.chunk_index == 0
+    assert buffer.held_response_id == response_id
+    assert buffer.dequeue().event == text_delta
+    held_bytes = buffer.queued_bytes
+    bypassed = [buffer.dequeue(), buffer.dequeue(), buffer.dequeue()]
+    assert [envelope.event for envelope in bypassed] == [
+        speech_started,
+        speech_stopped,
+        transcription,
+    ]
+    assert [envelope.chunk_index for envelope in bypassed] == [4, 6, 7]
+    held_bytes -= sum(envelope_size_bytes(envelope) for envelope in bypassed)
+    assert buffer.queued_bytes == held_bytes
+    assert buffer.dequeue() is None
+    assert buffer.queued_bytes == held_bytes
+
+    assert buffer.enqueue_playback_control(
+        PlaybackControl(response_id, "resume_output")
+    )
+    resume = buffer.dequeue()
+    assert resume is not None
+    assert resume.event == PlaybackControl(response_id, "resume_output")
+    assert buffer.held_response_id is None
+    assert [buffer.dequeue().event for _ in range(4)] == [
+        audio_a,
+        progress,
+        audio_b,
+        completion,
+    ]
+    assert buffer.next_chunk_index == 9
+
+
+def pcm_f32(sample_count: int) -> bytes:
+    return bytes(4 * sample_count)
+
+
+@asynccontextmanager
+async def slow_client(
+    held_event_type: str, *, notices: bool = False
+) -> AsyncIterator[tuple[FakeSessionClient, SessionRuntime, GatedWebSocketTransport]]:
+    """A bridged session whose client stops reading at the first event of held_event_type until the test lets it go on."""
+    client = FakeSessionClient()
+    runtime = SessionRuntime(
+        MODEL_NAME,
+        capabilities_of(PORTS, supports_priority_output_control=True),
+        lambda: SessionBridge(client, PORTS),
+        RuntimeLimits(),
+    )
+    async with running_runtime(runtime):
+        await runtime.update({"sglang": {"priority_output_control": notices}}, "open")
+        async with sending_session(runtime, {held_event_type}) as (transport, _):
+            yield client, runtime, transport
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_reply_keeps_its_words_and_drops_the_audio_not_sent() -> None:
+    """What a slow client had not read of a stopped reply was lost, words included, or was played to the end."""
+    async with slow_client("response.created") as (client, _, transport):
+        client.control(TURN_STARTED, turn=1)
+        await asyncio.wait_for(transport.send_started.get(), TEST_WAIT_TIMEOUT_SECONDS)
+        client.emit(AUDIO, PCM_F32, pcm_f32(8), turn=1)
+        client.emit(TEXT, TEXT_DELTA, {"text": "said"}, turn=1)
+        client.control(TURN_INTERRUPTED, turn=1)
+        await asyncio.sleep(0.01)
+        transport.send_releases.put_nowait(None)
+        await transport.wait_for_event("response.done")
+    kinds = [event["type"] for event in transport.response_events()]
+    assert not any(kind.endswith("audio.delta") for kind in kinds)
+    assert "response.output_audio.done" in kinds
+    assert any(event.get("delta") == "said" for event in transport.sent_events)
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_keeps_its_place_behind_the_reply_made_before_it() -> None:
+    """The receipt of new audio overtook the reply events a slow client had yet to read."""
+    async with slow_client("response.created") as (client, runtime, transport):
+        client.control(TURN_STARTED, turn=1)
+        await asyncio.wait_for(transport.send_started.get(), TEST_WAIT_TIMEOUT_SECONDS)
+        client.emit(TEXT, TEXT_DELTA, {"text": "said"}, turn=1)
+        client.control(TURN_DONE, turn=1)
+        await asyncio.sleep(0.01)
+        await runtime.append(bytes(640), 0, None, "append")
+        transport.send_releases.put_nowait(None)
+        await transport.wait_for_event("sglang.input_audio.accepted")
+    kinds = [event["type"] for event in transport.sent_events]
+    assert kinds.index("response.done") < kinds.index("sglang.input_audio.accepted")
+
+
+@pytest.mark.asyncio
+async def test_the_seventeenth_waiting_notice_fails_the_connection() -> None:
+    """Notices a client does not read are bounded where they wait."""
+    async with slow_client("response.created", notices=True) as (client, runtime, _):
+        client.control(TURN_STARTED, turn=1)
+        await asyncio.sleep(0.01)
+        for index in range(16):
+            client.control(("yield_output", "resume_output")[index % 2], turn=1)
+        await asyncio.sleep(0.01)
+        assert runtime.state == "OPEN"
+        client.control("yield_output", turn=1)
+        await asyncio.wait_for(runtime.closed_event.wait(), TEST_WAIT_TIMEOUT_SECONDS)
+        assert runtime.close_reason == "output_budget_exhausted"
+
+
 @pytest.mark.asyncio
 async def test_playback_notices_reach_the_wire_in_the_session_s_order() -> None:
     client = FakeSessionClient()
@@ -375,7 +516,9 @@ async def test_playback_notices_reach_the_wire_in_the_session_s_order() -> None:
             client.notify_output_control(YIELD_OUTPUT, turn=3)
             client.notify_output_control(RESUME_OUTPUT, turn=3)
             client.emit(AUDIO, PCM_F32, struct.pack("<f", 0.25), turn=3)
+            client.control(REPLY_PROGRESS, turn=3, text_end=0, audio_ms=1.0)
             client.control(TURN_DONE, turn=3)
+            await transport.wait_for_event("response.done")
             client.notify_output_control(INTERRUPT, turn=3)
             stop = await transport.wait_for_event("sglang.output.stop")
             assert stop["response_id"] == "resp_0"
@@ -428,33 +571,6 @@ async def test_a_unit_s_receipt_follows_the_output_the_connection_has_not_sent()
             assert sent.index("response.output_audio.delta") < sent.index(
                 "sglang.unit.done"
             )
-
-
-@pytest.mark.asyncio
-async def test_a_bridge_reads_its_next_output_only_after_the_connection_sent_the_last() -> (
-    None
-):
-    client = FakeSessionClient()
-    bridge = SessionBridge(client, PORTS)
-    runtime = SessionRuntime(
-        MODEL_NAME, capabilities_of(PORTS), lambda: bridge, RuntimeLimits()
-    )
-    async with running_runtime(runtime):
-        await runtime.update({"output_modalities": ["audio"]}, "open")
-        client.control(TURN_STARTED, turn=1)
-        for sample in (0.25, 0.5, 0.75):
-            client.emit(AUDIO, PCM_F32, struct.pack("<f", sample), turn=1)
-        async with sending_session(runtime, {"response.output_audio.delta"}) as (
-            transport,
-            _sender,
-        ):
-            for unread in (2, 1, 0):
-                await asyncio.wait_for(
-                    transport.send_started.get(), TEST_WAIT_TIMEOUT_SECONDS
-                )
-                await asyncio.sleep(0.01)
-                assert client.outputs.qsize() == unread
-                transport.send_releases.put_nowait(None)
 
 
 async def receive_until(
@@ -832,14 +948,14 @@ async def test_a_close_sends_the_closing_events_the_client_is_missing(
 async def test_the_closing_text_holds_every_word_made_before_the_close(
     closes_by_itself: bool, status: str
 ) -> None:
-    """The closing text of a client that read slowly ended where its reading had stopped; what the session holds may be more than the buffer takes."""
+    """The closing text of a client that read slowly ended where its reading had stopped."""
     client = FakeSessionClient()
     bridge = SessionBridge(client, PORTS)
     runtime = SessionRuntime(
         MODEL_NAME,
         capabilities_of(PORTS),
         lambda: bridge,
-        RuntimeLimits(max_output_bytes=2 * ENVELOPE_BYTES),
+        RuntimeLimits(),
     )
     held_event_type = "response.output_audio_transcript.delta"
     async with running_runtime(runtime):
@@ -900,7 +1016,7 @@ async def test_a_session_s_failure_closes_a_connection_whose_client_is_not_readi
 
 
 @pytest.mark.asyncio
-async def test_nothing_is_read_after_an_output_that_could_not_be_sent() -> None:
+async def test_an_output_the_connection_cannot_take_ends_the_session() -> None:
     client = FakeSessionClient()
     bridge = SessionBridge(client, PORTS)
     runtime = SessionRuntime(
@@ -913,7 +1029,9 @@ async def test_nothing_is_read_after_an_output_that_could_not_be_sent() -> None:
         await runtime.update({"output_modalities": ["audio"]}, "open")
         async with sending_session(runtime, set()) as (transport, sender):
             client.control(TURN_STARTED, turn=1)
-            for text in ("Hell", " there", "o"):
+            client.emit(TEXT, TEXT_DELTA, {"text": "Hell"}, turn=1)
+            await transport.wait_for_event("response.output_audio_transcript.delta")
+            for text in (" there", "o"):
                 client.emit(TEXT, TEXT_DELTA, {"text": text}, turn=1)
             await asyncio.wait_for(sender, TEST_WAIT_TIMEOUT_SECONDS)
             text_done = await transport.wait_for_event(
@@ -1261,7 +1379,6 @@ async def test_process_cancellation_releases_session_resources(
                 return await consumed_samples
             else:
                 await self.release.wait()
-                self.output_sink.finish_unit(unit)
                 return unit.real_samples
 
     adapter = CancellableAdapter([])
@@ -1332,7 +1449,7 @@ async def test_cancelled_admission_closes_resources_and_rejects_queued_update(
             self.is_resource_open: bool = False
 
         async def open(
-            self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+            self, session_id: str, config: SessionConfiguration, emit: OutputSink
         ) -> None:
             self.is_resource_open = True
             self.has_started.set()
@@ -1435,7 +1552,7 @@ async def test_failed_admission_cleanup_rejects_queued_update_and_releases_resou
             self.is_resource_open: bool = False
 
         async def open(
-            self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+            self, session_id: str, config: SessionConfiguration, emit: OutputSink
         ) -> None:
             self.is_resource_open = True
             raise RuntimeError("pipeline unavailable")
@@ -1619,7 +1736,7 @@ async def test_repeated_failed_admissions_keep_original_deadline(
 
     class RejectedAdapter(GatedAdapter):
         async def open(
-            self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+            self, session_id: str, config: SessionConfiguration, emit: OutputSink
         ) -> None:
             raise QueueFullError()
 
@@ -2149,8 +2266,8 @@ async def test_timeout_releases_connection_with_blocked_websocket_send(
             expected_reason = "idle_timeout"
             await session.runtime.update({}, "client_update")
             if blocked_event_type == "response.output_audio.delta":
-                session.runtime.emit(ResponseStarted("response_0"))
-                session.runtime.emit(AudioDelta("response_0", "item_0", b"\1\2"))
+                await session.runtime.emit(ResponseStarted("response_0"))
+                await session.runtime.emit(AudioDelta("response_0", "item_0", b"\1\2"))
             else:
                 pass
         if blocked_event_type != "websocket.close":

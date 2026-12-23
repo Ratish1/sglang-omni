@@ -24,7 +24,6 @@ from sglang_omni.models.magenta_rt3.session_hooks import (
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import OutputChunk, SessionLimits, TimedChunk
 from sglang_omni.proto.streams import (
-    AUDIO_FORMATS,
     CONFIGURE,
     CONTROL,
     PCM16,
@@ -36,7 +35,7 @@ from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
-from sglang_omni.serve.realtime.output import ReplyFormat, TurnFailure
+from sglang_omni.serve.realtime.output import OutputEvent, ReplyFormat, TurnFailure
 from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import (
@@ -47,7 +46,6 @@ from sglang_omni.serve.realtime.types import (
     ProtocolError,
     RuntimeLimits,
     Unit,
-    read_outputs,
 )
 
 SAMPLING_PARAMETERS = ("temperature", "top_k", "seed", "magenta_rt3")
@@ -114,16 +112,9 @@ class MagentaRT3RealtimeAdapter(SessionBridge):
             ),
         )
 
-    def on_release(self, output: OutputChunk) -> list[OutputChunk]:
+    def on_audio(self, output: OutputChunk) -> list[OutputEvent]:
         """A frame with no samples sends no delta."""
-        if (
-            output.kind == "data"
-            and output.format in AUDIO_FORMATS
-            and not output.payload
-        ):
-            return []
-        else:
-            return [output]
+        return super().on_audio(output) if output.payload else []
 
     def build_session_request(self, session: SessionConfiguration) -> OmniRequest:
         """The session's controls and output channel count, plus its reference audio as an audio style prompt."""
@@ -187,14 +178,11 @@ async def warm_up(
     """Open max_sessions sessions and step every batch size up to it before admission."""
     max_sessions = pipeline_config.max_sessions
 
-    async def read_output(
-        adapter: MagentaRT3RealtimeAdapter, wake: asyncio.Event
-    ) -> None:
-        async for event, _ in read_outputs(adapter, wake):
-            if isinstance(event, TurnFailure):
-                raise RuntimeError(event.message)
-            else:
-                pass
+    async def discard_output(event: OutputEvent, unit: Unit | None = None) -> None:
+        if isinstance(event, TurnFailure):
+            raise RuntimeError(event.message)
+        else:
+            pass
 
     session: SessionConfiguration = {
         "audio": {
@@ -210,7 +198,6 @@ async def warm_up(
         for _ in range(max_sessions)
     ]
     unit_counts = [0] * max_sessions
-    readers: list[asyncio.Task[None]] = []
 
     async def step_unit(index: int) -> None:
         unit_index = unit_counts[index]
@@ -226,16 +213,13 @@ async def warm_up(
 
     try:
         for index, adapter in enumerate(adapters):
-            wake = asyncio.Event()
-            await adapter.open(f"magenta-rt3-warmup-{index}", session, wake)
-            readers.append(asyncio.create_task(read_output(adapter, wake)))
+            await adapter.open(f"magenta-rt3-warmup-{index}", session, discard_output)
         for batch_size in range(1, max_sessions + 1):
             for _ in range(WARMUP_UNITS_PER_STREAM):
                 await asyncio.gather(*(step_unit(index) for index in range(batch_size)))
     finally:
         for adapter in adapters:
             await adapter.close()
-        await asyncio.gather(*readers)
 
 
 def create_realtime_deployment(

@@ -146,6 +146,15 @@ class Playback:
         self.output_bytes -= self.pacers[target].purge(event.turn)
         self.note_changed(target)
 
+    def drop_held(self, target: str, turn: int | None) -> None:
+        """Drop what the target's pacer holds of the turn for later; what is due stays, read or not."""
+        pacer = self.pacers[target]
+        due = [*pacer.unsent, *pacer.release(asyncio.get_running_loop().time())]
+        pacer.unsent.clear()
+        self.output_bytes -= pacer.purge(turn)
+        pacer.unsent.extend(due)
+        self.changed_pacers.add(target)
+
     def drop_unsent_audio(self, turn: int | None) -> None:
         """The reply of turn was stopped: its audio the connection has not sent goes, its words and its controls stay; audio_dropped_turns keeps the turn until its turn.interrupted leaves."""
         kept: list[tuple[OutputChunk, int, str]] = []

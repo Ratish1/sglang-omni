@@ -8,7 +8,6 @@ import logging
 import math
 import time
 import uuid
-from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import replace
 
@@ -45,9 +44,9 @@ from sglang_omni.serve.realtime.control import (
 from sglang_omni.serve.realtime.negotiation import SessionNegotiation
 from sglang_omni.serve.realtime.output import (
     OutputEvent,
+    PlaybackControl,
     ResponseStatus,
     TurnFailure,
-    UnitRead,
 )
 from sglang_omni.serve.realtime.output_buffer import OutputBuffer
 from sglang_omni.serve.realtime.schema import (
@@ -75,23 +74,6 @@ logger = logging.getLogger(__name__)
 MAX_FRAME_LOOKAHEAD_UNITS = 2
 MAX_FAILURE_MESSAGE_CHARS = 512
 MEDIA_TIME_TOLERANCE_MS = 1e-7
-
-
-class SessionWake(asyncio.Event):
-    """The wake an adapter's Session sets when it has output for the client or has ended. It wakes the connection's sender and restarts the idle timeout: output made for a client that is not reading is activity all the same. An end closes the connection at once, also under a sender that waits for the client. What waits inside the Session clears this wake, never the sender's."""
-
-    def __init__(self, runtime: SessionRuntime) -> None:
-        super().__init__()
-        self.runtime = runtime
-
-    def set(self) -> None:
-        super().set()
-        self.runtime.mark_activity()
-        self.runtime.output_buffer.output_ready.set()
-        if self.runtime.is_reading_output and self.runtime.adapter.has_ended:
-            self.runtime.read_ready_output()
-        else:
-            pass
 
 
 class SessionRuntime:
@@ -134,9 +116,6 @@ class SessionRuntime:
         self.open_unit_padding_samples = 0
         self.open_unit_start_sample = 0
         self.cleared_unit_receipt: Unit | None = None
-        # note (ratish): For an adapter that reads at the pace of the send: the receipts of the units the adapter has processed and its reader has not reached, and the units its reader reached first.
-        self.unread_unit_receipts: deque[list[Envelope]] = deque()
-        self.read_unit_count = 0
         self.is_input_ended = False
         self.end_event_id: str | None = None
         self.command_lock = asyncio.Lock()
@@ -145,10 +124,7 @@ class SessionRuntime:
         self.admission_deadline_seconds: float | None = None
         self.is_admitting: bool = False
         self.is_unit_in_flight: bool = False
-        # note (ratish): The sender takes the adapter's output from the opening until a close has read what was ready, or until an output could not be sent.
-        self.is_reading_output: bool = False
         self.output_buffer = OutputBuffer(limits)
-        self.session_wake = SessionWake(self)
         self.pump_task: asyncio.Task[None] | None = None
         self.watchdog_task: asyncio.Task[None] | None = None
         self.close_task: asyncio.Task[None] | None = None
@@ -216,50 +192,28 @@ class SessionRuntime:
             return False
 
     async def outputs(self) -> AsyncIterator[Envelope]:
-        """What the connection sends, in order: what is queued (replies, receipts, closing events), then the adapter's next output, taken only once the queue is sent, so the adapter's Session holds what waits for the client. One wake covers both: the queue sets it and so does the adapter's Session, through session_wake."""
         while True:
             while (envelope := self.output_buffer.dequeue()) is not None:
                 yield envelope
             if self.state == "CLOSED":
                 return
-            elif self.is_reading_output and self.take_output():
-                continue
+            else:
+                self.output_buffer.output_ready.clear()
+                self.output_buffer.all_sent.set()
+                await self.output_buffer.output_ready.wait()
+
+    async def emit(self, event: OutputEvent, unit: Unit | None = None) -> None:
+        if self.state != "OPEN":
+            pass
+        elif isinstance(event, TurnFailure):
+            self.fail(event.message, event.code)
+        elif isinstance(event, PlaybackControl):
+            if self.close_task is None and self.output_buffer.enqueue_playback_control(
+                event
+            ):
+                self.mark_activity()
             else:
                 pass
-            self.output_buffer.output_ready.clear()
-            await self.output_buffer.output_ready.wait()
-
-    def take_output(self) -> bool:
-        """Move the adapter's next output into the buffer; False when the adapter has none ready."""
-        assert self.adapter is not None
-        try:
-            produced = self.adapter.take_output()
-            if produced is None:
-                return False
-            else:
-                self.emit(*produced)
-        except Exception as exc:
-            self.is_reading_output = False
-            self.fail_for(exc, "output")
-        return True
-
-    def read_ready_output(self) -> None:
-        """Take all the output made before a close, which a slow client leaves in the adapter: the closing text holds every word of it."""
-        self.output_buffer.is_limited = False
-        while self.is_reading_output and self.take_output():
-            pass
-        self.is_reading_output = False
-        self.output_buffer.is_limited = True
-
-    def emit(self, event: OutputEvent, unit: Unit | None = None) -> None:
-        if isinstance(event, TurnFailure):
-            self.fail(event.message, event.code)
-        elif isinstance(event, UnitRead):
-            if self.unread_unit_receipts:
-                for receipt in self.unread_unit_receipts.popleft():
-                    self.output_buffer.enqueue(receipt)
-            else:
-                self.read_unit_count += 1
         else:
             modalities = (
                 unit.output_modalities if unit is not None else None
@@ -300,6 +254,7 @@ class SessionRuntime:
                 self.unit_bytes = self.capabilities.native_unit_bytes * input_channels
                 adapter = self.adapter_factory()
                 adapter.set_limits(self.limits)
+                adapter.set_all_sent(self.output_buffer.all_sent)
                 self.is_admitting = True
                 try:
                     is_open = await self.open_adapter(adapter, candidate, event_id)
@@ -321,7 +276,6 @@ class SessionRuntime:
                 else:
                     pass
                 self.state = "OPEN"
-                self.is_reading_output = True
                 self.mark_activity()
                 self.pump_task = asyncio.create_task(self.pump())
             else:
@@ -362,6 +316,11 @@ class SessionRuntime:
                     copy.deepcopy(public_config),
                 )
             )
+            if is_opening:
+                for event in self.adapter.startup_output():
+                    await self.emit(event)
+            else:
+                pass
 
     async def open_adapter(
         self,
@@ -372,7 +331,7 @@ class SessionRuntime:
         """Open the adapter and clean up if admission fails."""
         try:
             await asyncio.wait_for(
-                adapter.open(self.session_id, candidate, self.session_wake),
+                adapter.open(self.session_id, candidate, self.emit),
                 self.limits.cleanup_timeout_s,
             )
             return True
@@ -848,59 +807,29 @@ class SessionRuntime:
                     pass
                 self.consumed_samples += consumed_samples
                 self.discarded_samples += discarded_samples
-                unit_receipt = receipt or self.cleared_unit_receipt
-                receipts = (
-                    []
-                    if unit_receipt is None
-                    else [
-                        Envelope(
-                            event=UnitCompleted(unit_receipt.unit_id),
-                            unit=unit_receipt,
-                        )
-                    ]
-                )
-                self.cleared_unit_receipt = None
-                if is_input_terminal:
-                    assert self.end_event_id is not None
-                    receipts.append(
-                        Envelope(
-                            event=Drained(
-                                self.capabilities.input_duration_ms(
-                                    self.accepted_samples
-                                ),
-                                self.capabilities.input_duration_ms(
-                                    self.consumed_samples
-                                ),
-                                self.capabilities.input_duration_ms(
-                                    self.discarded_samples
-                                ),
-                                self.capabilities.input_duration_ms(
-                                    self.padding_samples
-                                ),
-                                self.end_event_id,
-                            ),
-                            is_control=True,
-                        )
+                receipt = receipt or self.cleared_unit_receipt
+                if self.close_task is None and receipt is not None:
+                    self.output_buffer.enqueue(
+                        Envelope(event=UnitCompleted(receipt.unit_id), unit=receipt)
                     )
                 else:
                     pass
-                if self.close_task is not None:
-                    pass
-                elif is_processed and not self.read_unit_count:
-                    # note (ratish): The unit's receipt follows the output its reader has not reached yet.
-                    self.unread_unit_receipts.append(receipts)
-                elif self.unread_unit_receipts:
-                    # note (ratish): A unit the adapter was not given has no output to follow, so its receipt goes behind the last one waiting.
-                    self.unread_unit_receipts[-1].extend(receipts)
-                else:
-                    self.read_unit_count -= int(is_processed)
-                    for unit_receipt_envelope in receipts:
-                        self.output_buffer.enqueue(unit_receipt_envelope)
+                self.cleared_unit_receipt = None
                 if not is_input_terminal:
                     self.input_ready.set()
                 elif self.close_task is not None:
                     return
                 else:
+                    assert self.end_event_id is not None
+                    self.notify(
+                        Drained(
+                            self.capabilities.input_duration_ms(self.accepted_samples),
+                            self.capabilities.input_duration_ms(self.consumed_samples),
+                            self.capabilities.input_duration_ms(self.discarded_samples),
+                            self.capabilities.input_duration_ms(self.padding_samples),
+                            self.end_event_id,
+                        )
+                    )
                     if is_natural_finish:
                         self.is_unit_in_flight = True
                         try:
@@ -939,7 +868,12 @@ class SessionRuntime:
             else:
                 timeout_seconds = self.limits.idle_timeout_s
                 assert self.adapter is not None
-                is_busy = (
+                # note (ratish): A turn made in the background is busy with its model until the client is behind it.
+                waits_for_client = (
+                    self.adapter.is_answering
+                    and not self.output_buffer.all_sent.is_set()
+                )
+                is_busy = not waits_for_client and (
                     self.is_unit_in_flight
                     or self.command_lock.locked()
                     or self.adapter.is_answering
@@ -985,7 +919,6 @@ class SessionRuntime:
         code: str = CLOSE_REASON_INTERNAL,
         event_id: str | None = None,
     ) -> None:
-        self.read_ready_output()
         if self.close_task is None:
             self.output_buffer.enqueue_terminal(
                 Failure(code, message[:MAX_FAILURE_MESSAGE_CHARS], True, event_id)
@@ -995,7 +928,6 @@ class SessionRuntime:
             pass
 
     async def close(self, reason: str, event_id: str | None = None) -> None:
-        self.read_ready_output()
         if self.close_task is None:
             self.close_task = asyncio.create_task(self.run_close(reason, event_id))
         else:

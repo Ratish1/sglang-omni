@@ -14,7 +14,7 @@ from sglang_omni.serve.realtime.completion_turns import (
 from sglang_omni.serve.realtime.events import TurnDetection
 from sglang_omni.serve.realtime.turn_detector import TurnDetectorBuild
 from sglang_omni.serve.realtime.types import ProtocolError
-from tests.unit_test.fixtures.realtime_fakes import ReadQueue
+from tests.unit_test.fixtures.realtime_fakes import read_at_once
 
 
 class FakeDetector:
@@ -44,7 +44,7 @@ def make_adapter(
         adapter = CompletionTurnAdapter(
             MagicMock(), model_name="model", smart_turn_model=smart_turn_model
         )
-    adapter.queue = ReadQueue()
+    read_at_once(adapter)
     return adapter
 
 

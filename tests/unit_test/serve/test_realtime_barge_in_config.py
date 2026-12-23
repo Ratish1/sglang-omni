@@ -11,7 +11,7 @@ from sglang_omni.serve.realtime.completion_turns import CompletionTurnAdapter
 from sglang_omni.serve.realtime.events import TurnDetection
 from sglang_omni.serve.realtime.negotiation import merge_config
 from sglang_omni.serve.realtime.turn_detector import TurnDetectorBuild
-from tests.unit_test.fixtures.realtime_fakes import ReadQueue
+from tests.unit_test.fixtures.realtime_fakes import read_at_once
 
 
 class FakeVAD:
@@ -27,7 +27,7 @@ def make_adapter(monkeypatch: pytest.MonkeyPatch) -> CompletionTurnAdapter:
         model_name="qwen3-omni",
         smart_turn_model=None,
     )
-    adapter.queue = ReadQueue()
+    read_at_once(adapter)
     return adapter
 
 

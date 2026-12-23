@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import Awaitable
 from dataclasses import asdict, dataclass
 from typing import Protocol, get_args
 
@@ -25,7 +24,7 @@ from sglang_omni.serve.realtime.constants import (
     CLOSE_REASON_SESSION_OPEN_TIMEOUT,
 )
 from sglang_omni.serve.realtime.control import ControlEvent
-from sglang_omni.serve.realtime.output import OutputEvent, UnitRead
+from sglang_omni.serve.realtime.output import OutputEvent
 from sglang_omni.serve.realtime.schema import (
     GrantedCapabilities,
     Interaction,
@@ -312,73 +311,34 @@ class Envelope:
     output_modalities: tuple[str, ...] | None = None
 
 
-class OutputEnded(Exception):
-    """An adapter was asked for output after it closed."""
+class OutputSink(Protocol):
+    """Queues an adapter's output for the client; an output it cannot take raises."""
 
-
-class OutputQueue:
-    """The outputs an adapter makes, in order, for its take_output to hand on: called with an event and its unit, and told when a unit's output is complete. wake is the wake its adapter was opened with."""
-
-    def __init__(self) -> None:
-        self.items: deque[tuple[OutputEvent, Unit | None]] = deque()
-        self.wake: asyncio.Event | None = None
-        # The reader takes the next output only after it sent the last, so a take that finds none says that all are sent.
-        self.all_sent = asyncio.Event()
-
-    async def __call__(self, event: OutputEvent, unit: Unit | None = None) -> None:
-        self.put(event, unit)
-
-    def put(self, event: OutputEvent, unit: Unit | None) -> None:
-        assert self.wake is not None
-        self.all_sent.clear()
-        self.items.append((event, unit))
-        self.wake.set()
-
-    def finish_unit(self, unit: Unit) -> None:
-        self.put(UnitRead(), unit)
-
-    def take(self) -> tuple[OutputEvent, Unit | None] | None:
-        if self.items:
-            return self.items.popleft()
-        else:
-            self.all_sent.set()
-            return None
-
-
-async def read_outputs(
-    adapter: InteractionAdapter, wake: asyncio.Event
-) -> AsyncIterator[tuple[OutputEvent, Unit | None]]:
-    """An open adapter's outputs for a reader with no connection, read as the connection's sender reads them, until the adapter closes."""
-    try:
-        while True:
-            while (produced := adapter.take_output()) is not None:
-                yield produced
-            wake.clear()
-            await wake.wait()
-    except OutputEnded:
-        return
+    def __call__(
+        self, event: OutputEvent, unit: Unit | None = None, /
+    ) -> Awaitable[None]: ...
 
 
 class InteractionAdapter:
     """Adapters override what they support; the runtime never probes for methods."""
 
-    # Set, before the wake, by an adapter whose session has ended: what is left to take ends with the reason.
-    has_ended: bool = False
     # Set by an adapter while its model works on a turn outside process, however long it says nothing; not while a turn waits for the client.
     is_answering: bool = False
 
     def set_limits(self, limits: RuntimeLimits) -> None:
         pass
 
-    def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
-        """The adapter's next output with the unit that produced it, if one is ready; the connection's sender takes one at a time and never waits here."""
-        raise NotImplementedError
+    def set_all_sent(self, all_sent: asyncio.Event) -> None:
+        """Take the connection's event that is set while the client was sent all that was queued, for an adapter that waits for its client."""
 
     async def open(
-        self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
+        self, session_id: str, config: SessionConfiguration, emit: OutputSink
     ) -> None:
-        """Open the session; the adapter sets wake whenever take_output may have something."""
         raise NotImplementedError
+
+    def startup_output(self) -> tuple[OutputEvent, ...]:
+        """Output made before the session is open, sent once the client knows that it is."""
+        return ()
 
     async def process(self, unit: Unit) -> int | tuple[int, int]:
         raise NotImplementedError

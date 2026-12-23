@@ -48,7 +48,6 @@ from sglang_omni.proto.session import (
     OutputChunk,
     SessionIdentity,
     SessionLimits,
-    SessionObserver,
     TimedChunk,
 )
 from sglang_omni.proto.streams import RESUME_OUTPUT, YIELD_OUTPUT, control_type
@@ -139,20 +138,14 @@ class Client:
         session_id: str | None = None,
         tentative_barge_in: bool = False,
         notifies_output_control: bool = False,
-        client_output_bytes: int | None = None,
-        output_wake: asyncio.Event | None = None,
-        observer: SessionObserver | None = None,
     ) -> SessionIdentity:
-        """Open the Session the pipeline declares; output_wake is set whenever an output may leave, for a reader that takes with session_output_taker, and observer hears of each output before it waits for that reader, and of the end."""
+        """Open the Session the pipeline declares."""
         return await self.coordinator.open_session(
             request,
             limits=limits,
             session_id=session_id,
             tentative_barge_in=tentative_barge_in,
             notifies_output_control=notifies_output_control,
-            client_output_bytes=client_output_bytes,
-            output_wake=output_wake,
-            observer=observer,
         )
 
     async def append_session(
@@ -162,25 +155,18 @@ class Client:
         *,
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
-        done: asyncio.Future[None] | None = None,
     ) -> int:
         return await self.coordinator.append_session(
             session_identity,
             chunk,
             ready_timestamp_ns=ready_timestamp_ns,
             ready_run_id=ready_run_id,
-            done=done,
         )
 
     def session_outputs(
         self, session_identity: SessionIdentity
     ) -> AsyncIterator[OutputChunk]:
         return self.coordinator.session_outputs(session_identity)
-
-    def session_output_taker(
-        self, session_identity: SessionIdentity
-    ) -> Callable[[], OutputChunk | None]:
-        return self.coordinator.session_output_taker(session_identity)
 
     async def control_session(
         self,
