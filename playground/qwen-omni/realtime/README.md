@@ -83,7 +83,7 @@ node --test playground/qwen-omni/realtime/playback.test.js
   deployment serves: it opens the session with `session.update` (`type`
   `realtime`, `output_modalities`, PCM audio formats and turn detection under
   `audio`), gives every client event an `event_id`, and numbers its audio
-  appends in `sglang.seq`.
+  appends in `sglang.seq`; the number of a refused append goes to the next one.
 - Turn detection is always server-side; there's no manual commit. The page
   reads `turn_control` from `GET /v1/realtime/capabilities` before requesting
   semantic VAD. Servers without a usable Smart Turn model offer only

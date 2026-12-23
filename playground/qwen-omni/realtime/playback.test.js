@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const {
+  AppendSequence,
   RealtimePlaybackController,
   RealtimeTurnTracker,
 } = require("./playback.js");
@@ -229,4 +230,30 @@ test("interrupting finished responses does not grow stale state", () => {
 
   assert.equal(turns.staleResponseIds.size, 0);
   assert.ok(turns.responseItems.size <= 64);
+});
+
+test("a reply cut at the token limit plays the audio it still holds", () => {
+  const { playback, contexts } = controller();
+  playback.beginResponse("response-a");
+  playback.queueAudioDelta("ignored", "response-a", "item-a");
+
+  playback.finishResponse("response-a", "incomplete");
+  assert.equal(contexts[0].sources[0].stopped, false);
+
+  playback.beginResponse("response-b");
+  playback.queueAudioDelta("ignored", "response-b", "item-b");
+  playback.finishResponse("response-b", "failed");
+  assert.equal(contexts[0].sources[1].stopped, true);
+});
+
+test("a refused append gives its number to the next one", () => {
+  const appends = new AppendSequence();
+  assert.deepEqual(["a", "b", "c"].map((id) => appends.take(id)), [0, 1, 2]);
+
+  appends.refuse("b");
+  assert.equal(appends.take("d"), 1);
+  appends.refuse("c");
+  assert.equal(appends.take("e"), 2);
+  appends.refuse("update-1");
+  assert.equal(appends.take("f"), 3);
 });

@@ -46,7 +46,7 @@
     finishResponse(responseId, status) {
       const metadata = this.responseMetadata.get(responseId);
       if (metadata) metadata.finished = true;
-      if (status !== "completed") {
+      if (status === "cancelled" || status === "failed") {
         this.rejectResponse(responseId);
       }
       if (responseId && responseId === this.activeResponseId) {
@@ -288,9 +288,40 @@
     }
   }
 
+  // The number of each audio append. The server takes only the next number, so
+  // after a refusal the refused number is used again, and the refusals of the
+  // appends that were already on their way change nothing.
+  class AppendSequence {
+    constructor() {
+      this.next = 0;
+      this.sent = new Map();
+    }
+
+    take(eventId) {
+      const sequence = this.next;
+      this.next += 1;
+      this.sent.set(eventId, sequence);
+      if (this.sent.size > 1024) {
+        this.sent.delete(this.sent.keys().next().value);
+      }
+      return sequence;
+    }
+
+    refuse(eventId) {
+      if (!this.sent.has(eventId)) return;
+      this.next = this.sent.get(eventId);
+      this.sent.clear();
+    }
+  }
+
   global.RealtimePlaybackController = RealtimePlaybackController;
   global.RealtimeTurnTracker = RealtimeTurnTracker;
+  global.AppendSequence = AppendSequence;
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { RealtimePlaybackController, RealtimeTurnTracker };
+    module.exports = {
+      AppendSequence,
+      RealtimePlaybackController,
+      RealtimeTurnTracker,
+    };
   }
 })(typeof window !== "undefined" ? window : globalThis);

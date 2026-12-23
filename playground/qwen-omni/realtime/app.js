@@ -53,7 +53,7 @@
   let sessionReady = false;
   let semanticVadSupported = false;
   let eventSequence = 0;
-  let audioSequence = 0;
+  let appends = new AppendSequence();
   let turnCounter = 0;
   // Each turn card is keyed by the audio item_id minted at speech_started,
   // which speech_stopped repeats when the turn is taken.
@@ -168,7 +168,7 @@
     const url = wsUrlEl.value.trim();
     activeModalities = selectedModalities();
     sessionReady = false;
-    audioSequence = 0;
+    appends = new AppendSequence();
     stopPlayback();
     if (connectionWantsAudio()) {
       playback.ensureContext();
@@ -331,13 +331,14 @@
       pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
     }
     const b64 = bytesToBase64(new Uint8Array(pcm16.buffer));
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const eventId = nextEventId("audio");
     wsSend({
       type: "input_audio_buffer.append",
-      event_id: nextEventId("audio"),
+      event_id: eventId,
       audio: b64,
-      sglang: { seq: audioSequence },
+      sglang: { seq: appends.take(eventId) },
     });
-    audioSequence += 1;
   }
 
   function bytesToBase64(bytes) {
@@ -430,7 +431,9 @@
     switch (evt.type) {
       case "session.created": {
         setStatus("Negotiating session…");
+        const negotiatedSocket = ws;
         fetchSemanticVadSupport(wsUrlEl.value.trim()).then((supported) => {
+          if (ws !== negotiatedSocket) return;
           semanticVadSupported = supported;
           if (turnDetectionEl.value === "semantic_vad" && !semanticVadSupported) {
             turnDetectionEl.value = "server_vad";
@@ -448,8 +451,7 @@
           JSON.stringify(evt.session.output_modalities) !==
             JSON.stringify(activeModalities)
         ) {
-          setStatus("Output mode negotiation failed", "error");
-          if (ws) ws.close();
+          setStatus("The server does not offer this output mode", "error");
           return;
         }
         const grantedTurnDetection =
@@ -623,6 +625,7 @@
       }
 
       case "error":
+        if (evt.error) appends.refuse(evt.error.event_id);
         setStatus("error: " + (evt.error && evt.error.code), "error");
         return;
 
