@@ -457,7 +457,7 @@ class SessionBridge(InteractionAdapter):
     async def commit(self) -> None:
         await self.append_control({"type": COMMIT})
 
-    async def update(self, config: SessionConfiguration) -> None:
+    async def update(self, config: SessionConfiguration) -> bool:
         params = session_params(config)
         changed = {
             name: params.get(name)
@@ -470,6 +470,7 @@ class SessionBridge(InteractionAdapter):
         else:
             pass
         self.params = params
+        return False
 
     def on_release(self, output: OutputChunk) -> list[OutputChunk]:
         """An output of the session, as it is released and before it waits for the client; returns what goes out in its place. The end of a stopped reply also drops the reply's audio the sender has taken and not sent, as the Session drops what it still holds."""

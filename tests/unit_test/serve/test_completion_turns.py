@@ -576,6 +576,34 @@ async def test_a_cancel_stops_a_reply_the_client_is_still_receiving(
 
 
 @pytest.mark.asyncio
+async def test_a_detector_change_tells_the_client_its_open_utterance_is_gone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client that had heard its speech start waited for an end that never came."""
+    ScriptedVAD.script = [[Emit(VADEvent.SPEECH_STARTED, 0)]]
+    monkeypatch.setattr(completion_turns, "StreamingVAD", ScriptedVAD)
+    runtime = completion_runtime([], supports_audio_output=False)
+
+    def threshold(value: float) -> dict[str, Any]:
+        turn_detection = {"type": "server_vad", "threshold": value}
+        return {"audio": {"input": {"turn_detection": turn_detection}}}
+
+    async with running_runtime(runtime):
+        await runtime.update(threshold(0.5), "open")
+        async with sending_session(runtime, set()) as (transport, _):
+            await runtime.append(PCM, 0, None, "append")
+            await transport.wait_for_event("input_audio_buffer.speech_started")
+            await runtime.update(threshold(0.7), "louder")
+            await runtime.update(threshold(0.8), "louder still")
+            await transport.wait_for_event("session.updated", 3)
+    kinds = [event["type"] for event in transport.sent_events]
+    assert kinds.count("input_audio_buffer.cleared") == 1
+    cleared = kinds.index("input_audio_buffer.cleared")
+    assert kinds[cleared + 1 :].count("session.updated") == 2
+    assert transport.sent_events[cleared]["client_event_id"] == "louder"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("is_client_reading", [True, False])
 async def test_the_idle_limit_waits_for_the_model_and_not_for_the_client(
     monkeypatch: pytest.MonkeyPatch, is_client_reading: bool

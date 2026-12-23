@@ -326,7 +326,14 @@ class SessionRuntime:
                 self.pump_task = asyncio.create_task(self.pump())
             else:
                 assert self.adapter is not None
-                await self.adapter.update_at_input(candidate, self.accepted_samples)
+                has_dropped_audio = await self.adapter.update_at_input(
+                    candidate, self.accepted_samples
+                )
+                if has_dropped_audio:
+                    # note (ratish): The audio counted as consumed when the adapter took it, so none is discarded here.
+                    self.notify(Cleared(0.0, event_id))
+                else:
+                    pass
                 self.mark_activity()
             self.config, self.granted = candidate, granted
             public_config = {

@@ -400,14 +400,15 @@ class InteractionAdapter:
             "not_supported", "this session does not take client commits"
         )
 
-    async def update(self, config: SessionConfiguration) -> None:
-        """A hot update of an OPEN session; admission fields never change here."""
+    async def update(self, config: SessionConfiguration) -> bool:
+        """A hot update of an OPEN session; admission fields never change here. Returns whether it dropped audio that waited for its turn's end."""
+        return False
 
     async def update_at_input(
         self, config: SessionConfiguration, accepted_samples: int
-    ) -> None:
+    ) -> bool:
         """A hot update arriving after accepted_samples of input; an adapter that applies updates at an input position overrides this."""
-        await self.update(config)
+        return await self.update(config)
 
     async def finish_tail(self, last_unit: Unit, max_tail_units: int) -> None:
         """Finish a native reply after the client's final input unit."""

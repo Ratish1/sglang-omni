@@ -219,8 +219,8 @@ class CompletionTurnAdapter(InteractionAdapter):
         self.queue.wake = wake
         await self.update(config)
 
-    async def update(self, config: SessionConfiguration) -> None:
-        """Apply the negotiated settings; a turn detector that cannot be built rejects the update before any setting changes."""
+    async def update(self, config: SessionConfiguration) -> bool:
+        """Apply the negotiated settings; a turn detector that cannot be built rejects the update before any setting changes, and one that replaces another starts without the audio no turn took."""
         turn_detection_config = (
             config.get("audio", {}).get("input", {}).get("turn_detection")
         )
@@ -267,6 +267,9 @@ class CompletionTurnAdapter(InteractionAdapter):
         self.output_modalities = tuple(config.get("output_modalities") or ("text",))
         self.temperature = sampling.get("temperature", DEFAULT_TEMPERATURE)
         self.max_new_tokens = sampling.get("max_new_tokens")
+        has_dropped_audio = replacement_vad is not None and (
+            not self.audio_buffer.is_empty() or self.utterance_item_id is not None
+        )
         if replacement_vad is not None:
             self.drop_buffer_and_reset_vad()
             self.speech_idle.set()
@@ -274,6 +277,7 @@ class CompletionTurnAdapter(InteractionAdapter):
         else:
             pass
         self.turn_detection = candidate
+        return has_dropped_audio
 
     async def process(self, unit: Unit) -> int:
         if unit.real_samples:

@@ -145,7 +145,7 @@ class MagentaRT3RealtimeAdapter(SessionBridge):
 
     async def update_at_input(
         self, config: SessionConfiguration, accepted_samples: int
-    ) -> None:
+    ) -> bool:
         """Sends a changed configuration to ingest, applied from the first unit with input received after it.
 
         Audio the runtime accepted before the update may still wait in its
@@ -176,6 +176,7 @@ class MagentaRT3RealtimeAdapter(SessionBridge):
             self.style_params = params
         else:
             pass
+        return False
 
 
 async def warm_up(
