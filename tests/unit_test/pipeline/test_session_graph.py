@@ -837,6 +837,16 @@ async def test_a_route_that_closes_gives_its_client_no_more_output():
 
 
 @pytest.mark.asyncio
+async def test_a_route_refuses_an_input_larger_than_all_it_may_hold():
+    runner = RouteRunner()
+    limits = SessionLimits(max_chunk_bytes=4096, max_pending_bytes=1024)
+    graph, _ = await open_test_route(runner, limits)
+    with pytest.raises(QueueFullError):
+        runner.append_graph(graph, TimedChunk(AUDIO, 0, 20, 0, bytes(2048)))
+    assert runner.append_graph(graph, TimedChunk(AUDIO, 0, 20, 0, bytes(512))) == 0
+
+
+@pytest.mark.asyncio
 async def test_a_route_gives_its_client_every_control_its_stage_sends():
     """The client of a graph hears no control between nodes; a route has one node, and its client lost them too."""
     runner = RouteRunner()

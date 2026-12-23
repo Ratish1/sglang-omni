@@ -916,7 +916,9 @@ class SessionGraphRunner(CoordinatorSessions):
         """Whether the edge from source into target holds its bound of chunks that target's session has not admitted. A route has no edge in front of its session, which takes a chunk of encoded_bytes or refuses it."""
         inbox = graph.nodes[target].inbox
         if graph.graph.is_route:
-            return not inbox.has_room(encoded_bytes)
+            return encoded_bytes > graph.limits.max_pending_bytes or not inbox.has_room(
+                encoded_bytes
+            )
         else:
             return inbox.waiting[source] >= self.edge_capacity(graph, target, source)
 
