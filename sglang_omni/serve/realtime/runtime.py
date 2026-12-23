@@ -241,9 +241,11 @@ class SessionRuntime:
 
     def read_ready_output(self) -> None:
         """Take all the output made before a close, which a slow client leaves in the adapter: the closing text holds every word of it."""
+        self.output_buffer.is_limited = False
         while self.is_reading_output and self.take_output():
             pass
         self.is_reading_output = False
+        self.output_buffer.is_limited = True
 
     def emit(self, event: OutputEvent, unit: Unit | None = None) -> None:
         if isinstance(event, TurnFailure):

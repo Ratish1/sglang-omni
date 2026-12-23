@@ -831,11 +831,14 @@ async def test_a_close_sends_the_closing_events_the_client_is_missing(
 async def test_the_closing_text_holds_every_word_made_before_the_close(
     closes_by_itself: bool, status: str
 ) -> None:
-    """The closing text of a client that read slowly ended where its reading had stopped."""
+    """The closing text of a client that read slowly ended where its reading had stopped; what the session holds may be more than the buffer takes."""
     client = FakeSessionClient()
     bridge = SessionBridge(client, PORTS)
     runtime = SessionRuntime(
-        MODEL_NAME, capabilities_of(PORTS), lambda: bridge, RuntimeLimits()
+        MODEL_NAME,
+        capabilities_of(PORTS),
+        lambda: bridge,
+        RuntimeLimits(max_output_bytes=2 * ENVELOPE_BYTES),
     )
     held_event_type = "response.output_audio_transcript.delta"
     async with running_runtime(runtime):

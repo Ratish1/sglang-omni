@@ -77,6 +77,8 @@ class OutputBuffer:
         self.limits = limits
         self.queued_envelopes: deque[tuple[Envelope, int]] = deque()
         self.queued_bytes = 0
+        # note (ratish): Off while a close reads what the session holds, since the session has counted those bytes against the same limit.
+        self.is_limited = True
         self.output_ready = asyncio.Event()
         self.next_chunk_index = 0
         self.responses: dict[str, ResponseState] = {}
@@ -100,7 +102,10 @@ class OutputBuffer:
 
     def enqueue(self, envelope: Envelope) -> None:
         size_bytes = envelope_size_bytes(envelope)
-        if self.queued_bytes + size_bytes > self.limits.max_output_bytes:
+        if (
+            self.is_limited
+            and self.queued_bytes + size_bytes > self.limits.max_output_bytes
+        ):
             raise OutputBudgetError()
         else:
             pass
