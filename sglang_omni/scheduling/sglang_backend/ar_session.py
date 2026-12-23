@@ -72,6 +72,7 @@ logger = logging.getLogger(__name__)
 
 class SessionKV(RetainedKV, Protocol):
     holds_kv: bool
+    holds_mamba: bool
 
     def get_evicted_seqlen(self, sub_pool: str) -> int:
         pass
@@ -88,6 +89,9 @@ class SessionTreeCache(SessionRows, Protocol):
         pass
 
     def window_sub_pools(self) -> tuple[tuple[str, int], ...]:
+        pass
+
+    def release_session(self, session_id: str) -> None:
         pass
 
 
@@ -546,7 +550,7 @@ class ARSessionBridge:
                 native_session.committed_fill_len, kept_token_count
             )
         # note (bianyutong): A failed forward's release drops the session's KV record; the next input still rewinds the retained tokens.
-        record = self.bridge_scheduler.tree_cache.session_records().get(session_id)
+        record = self.record_to_cut(session_id)
         if record is not None:
             record.truncate_committed(kept_token_count)
         else:
@@ -747,13 +751,7 @@ class ARSessionBridge:
                         )
                     else:
                         pass
-                    if (
-                        unit.session_identity.id
-                        in self.bridge_scheduler.tree_cache.session_records()
-                    ):
-                        self.trim_unit_kv(unit)
-                    else:
-                        pass
+                    self.trim_unit_kv(unit)
                 else:
                     pass
                 streaming_session.abort_req()
@@ -850,7 +848,7 @@ class ARSessionBridge:
     def keeps_history_kv(self, unit: SessionUnit, session_request: Req) -> bool:
         """Whether a cancel can end the running unit as a turn SGLang commits, then rewind the session to the unit's start, so the next unit reuses the history's KV instead of prefilling it again.
 
-        The unit follows a history and runs on its session's record with its whole prompt prefilled, since a unit between prefill chunks is in no batch a step finishes; the session's KV keeps no window, whose evicted rows the rewound history would need again.
+        The unit follows a history and runs on its session's record with its whole prompt prefilled, since a unit between prefill chunks is in no batch a step finishes, and the record can be cut back to the history.
         """
         record = self.bridge_scheduler.tree_cache.session_records().get(
             unit.session_identity.id
@@ -860,8 +858,25 @@ class ARSessionBridge:
             and record is not None
             and session_request.kv is record
             and record.kv_committed_len >= len(session_request.origin_input_ids)
+            and self.can_cut_back(record)
+        )
+
+    def can_cut_back(self, record: SessionKV) -> bool:
+        """Whether a session's KV can end at an earlier token: a window has evicted rows the shorter history needs again, and a recurrent state cannot give back a token."""
+        return (
+            not record.holds_mamba
             and not self.bridge_scheduler.tree_cache.window_sub_pools()
         )
+
+    def record_to_cut(self, session_id: str) -> SessionKV | None:
+        """The session's KV record, for a cut to an earlier token; one that cannot be cut back is released, so the next unit prefills the history that is kept."""
+        tree_cache = self.bridge_scheduler.tree_cache
+        record = tree_cache.session_records().get(session_id)
+        if record is None or self.can_cut_back(record):
+            return record
+        else:
+            tree_cache.release_session(session_id)
+            return None
 
     def rewind_cancelled_unit(self, unit: SessionUnit, keeps_history_kv: bool) -> None:
         """Take a cancelled unit SGLang committed back out of its native session: a cancel that keeps the history's KV finishes the running unit as a turn, and SGLang's retraction commits a running unit before it requeues it. The native history, its KV and the retained spans return to the unit's start, or start again for a session's first unit."""
@@ -882,17 +897,19 @@ class ARSessionBridge:
             self.reset_streaming_session(session_id)
         else:
             self.rewind_streaming_session(session_id, unit.native_offset)
-            if session_id in self.bridge_scheduler.tree_cache.session_records():
-                self.trim_unit_kv(unit)
-            else:
-                pass
+            self.trim_unit_kv(unit)
 
     def trim_unit_kv(self, unit: SessionUnit) -> None:
         """Release only the KV after the history the unit was appended to."""
-        tree_cache = self.bridge_scheduler.tree_cache
-        record = tree_cache.session_records()[unit.session_identity.id]
-        kept_token_count = min(unit.native_offset, record.kv_allocated_len)
-        truncate_kv_row(tree_cache, record, kept_token_count)
+        record = self.record_to_cut(unit.session_identity.id)
+        if record is not None:
+            truncate_kv_row(
+                self.bridge_scheduler.tree_cache,
+                record,
+                min(unit.native_offset, record.kv_allocated_len),
+            )
+        else:
+            pass
 
     def result(
         self, unit: SessionUnit, request_data: SGLangARRequestData

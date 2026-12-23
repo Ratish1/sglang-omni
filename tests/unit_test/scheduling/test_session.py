@@ -1319,6 +1319,7 @@ def rewinding_bridge(
     scheduler = Mock()
     scheduler.session_controller.get.return_value = session
     scheduler.tree_cache.session_records.return_value = {identity.id: record}
+    scheduler.tree_cache.window_sub_pools.return_value = ()
     bridge = ARSessionBridge(scheduler, adapter)
     bridge.sessions[identity.id] = BridgeSession(
         session_identity=identity, embedding_spans=list(embedding_spans)
@@ -1372,6 +1373,7 @@ def running_draft_bridge(
         unlock=Mock(),
         req_to_token_pool=SimpleNamespace(free=Mock()),
         token_to_kv_pool_allocator=SimpleNamespace(storage=None, state_slots=None),
+        window_sub_pools=lambda: (),
     )
     streaming = StreamingSession(cache)
     streaming.slots[NATIVE_SESSION_ID] = SessionSlot(kv=record)
@@ -1438,7 +1440,10 @@ def running_draft_bridge(
 
 
 def running_unit_bridge(
-    kv_windows: tuple[tuple[str, int], ...], is_prefilled: bool
+    *,
+    kv_windows: tuple[tuple[str, int], ...] = (),
+    is_prefilled: bool = True,
+    has_recurrent_state: bool = False,
 ) -> tuple[ARSessionBridge, SessionUnit, StreamingSession, list[tuple[int, int]], int]:
     """Run a third unit on a real native session and its borrowed KV record, its prompt prefilled and three tokens generated or its prefill stopped between chunks; returns the bridge, the unit, the streaming session, the freed KV ranges and the history's length."""
     session, prompt_length = spoken_native_session()
@@ -1447,6 +1452,7 @@ def running_unit_bridge(
         req_pool_idx=0,
         kv_committed_len=history_token_count - 1,
         kv_allocated_len=history_token_count - 1,
+        mamba_pool_idx=torch.tensor([0]) if has_recurrent_state else None,
     )
     freed: list[tuple[int, int]] = []
     cache = SimpleNamespace(
@@ -1520,16 +1526,26 @@ def running_unit_bridge(
 
 
 @pytest.mark.parametrize(
-    ("kv_windows", "is_prefilled", "keeps_history"),
-    [((), True, True), ((("window", 4),), True, False), ((), False, False)],
-    ids=["full-attention", "window-kv", "between-prefill-chunks"],
+    ("kv_windows", "has_recurrent_state", "is_prefilled", "keeps_history"),
+    [
+        ((), False, True, True),
+        ((("window", 4),), False, True, False),
+        ((), True, True, False),
+        ((), False, False, False),
+    ],
+    ids=["full-attention", "window-kv", "recurrent-state", "between-prefill-chunks"],
 )
 def test_cancelling_a_running_unit_keeps_the_history_kv_for_the_next_unit(
-    kv_windows: tuple[tuple[str, int], ...], is_prefilled: bool, keeps_history: bool
+    kv_windows: tuple[tuple[str, int], ...],
+    has_recurrent_state: bool,
+    is_prefilled: bool,
+    keeps_history: bool,
 ) -> None:
-    """A unit cancelled while it runs with its prompt prefilled, on KV that keeps no window, leaves its session the history's KV: the next unit's prefix match reuses all of it and only the cancelled unit's rows go free. Between prefill chunks or on window KV the cancel drops the session's KV and the next unit prefills the history again. Either way the next unit's prompt is the history and its own ids, and the cancelled unit's span is not retained."""
+    """A unit cancelled while it runs with its prompt prefilled, on KV that can be cut back, leaves its session the history's KV: the next unit's prefix match reuses all of it and only the cancelled unit's rows go free. Between prefill chunks, on window KV or with a recurrent state the cancel drops the session's KV and the next unit prefills the history again. Either way the next unit's prompt is the history and its own ids, and the cancelled unit's span is not retained."""
     bridge, unit, streaming, freed, history_token_count = running_unit_bridge(
-        kv_windows, is_prefilled
+        kv_windows=kv_windows,
+        is_prefilled=is_prefilled,
+        has_recurrent_state=has_recurrent_state,
     )
 
     bridge.cancel(unit.request_id)
@@ -1555,9 +1571,20 @@ def test_cancelling_a_running_unit_keeps_the_history_kv_for_the_next_unit(
     ]
 
 
-def test_cancelling_a_retracted_unit_takes_it_out_of_the_native_history() -> None:
-    """SGLang's retraction commits a running unit to native history before it requeues it; a cancel of the requeued unit rewinds it back out, so the next unit's prompt is the history and its own ids, and its prefix match reuses the history."""
-    bridge, unit, streaming, freed, history_token_count = running_unit_bridge((), True)
+@pytest.mark.parametrize(
+    ("kv_windows", "has_recurrent_state", "keeps_history"),
+    [((), False, True), ((("window", 4),), False, False), ((), True, False)],
+    ids=["full-attention", "window-kv", "recurrent-state"],
+)
+def test_cancelling_a_retracted_unit_takes_it_out_of_the_native_history(
+    kv_windows: tuple[tuple[str, int], ...],
+    has_recurrent_state: bool,
+    keeps_history: bool,
+) -> None:
+    """SGLang's retraction commits a running unit to native history before it requeues it; a cancel of the requeued unit rewinds it back out, so the next unit's prompt is the history and its own ids. Its prefix match reuses the history's KV when that KV can be cut back, and finds none when it cannot."""
+    bridge, unit, streaming, freed, history_token_count = running_unit_bridge(
+        kv_windows=kv_windows, has_recurrent_state=has_recurrent_state
+    )
     request = unit.session_request
     assert request is not None
     assert streaming.try_cache_finished_req(request)
@@ -1574,8 +1601,12 @@ def test_cancelling_a_retracted_unit_takes_it_out_of_the_native_history() -> Non
         *SECOND_UNIT_OUTPUT_IDS,
         *THIRD_UNIT_IDS,
     ]
-    assert match is not None
-    assert match.device_prefix_len == history_token_count
+    if keeps_history:
+        assert match is not None
+        assert match.device_prefix_len == history_token_count
+    else:
+        assert match is None
+        assert freed == [(0, history_token_count + 4)]
 
 
 def test_cancelling_a_retracted_first_unit_starts_the_native_session_again() -> None:
