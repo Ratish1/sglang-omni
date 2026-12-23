@@ -826,6 +826,68 @@ async def test_a_close_sends_the_closing_events_the_client_is_missing(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("closes_by_itself", "status"), [(False, "cancelled"), (True, "failed")]
+)
+async def test_the_closing_text_holds_every_word_made_before_the_close(
+    closes_by_itself: bool, status: str
+) -> None:
+    """The closing text of a client that read slowly ended where its reading had stopped."""
+    client = FakeSessionClient()
+    bridge = SessionBridge(client, PORTS)
+    runtime = SessionRuntime(
+        MODEL_NAME, capabilities_of(PORTS), lambda: bridge, RuntimeLimits()
+    )
+    held_event_type = "response.output_audio_transcript.delta"
+    async with running_runtime(runtime):
+        await runtime.update({"output_modalities": ["audio"]}, "open")
+        async with sending_session(runtime, {held_event_type}) as (transport, sender):
+            client.control(TURN_STARTED, turn=1)
+            for text in ("One, ", "two, ", "three."):
+                client.emit(TEXT, TEXT_DELTA, {"text": text}, turn=1)
+            await asyncio.wait_for(
+                transport.send_started.get(), TEST_WAIT_TIMEOUT_SECONDS
+            )
+            if closes_by_itself:
+                runtime.fail("the model stopped")
+            else:
+                pass
+            await runtime.close("client_closed")
+            transport.send_releases.put_nowait(None)
+            await asyncio.wait_for(sender, TEST_WAIT_TIMEOUT_SECONDS)
+            created, delta, text_done, done = transport.response_events()
+
+    assert delta["delta"] == "One, "
+    assert text_done["transcript"] == "One, two, three."
+    assert done["response"]["status"] == status
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_read_after_an_output_that_could_not_be_sent() -> None:
+    client = FakeSessionClient()
+    bridge = SessionBridge(client, PORTS)
+    runtime = SessionRuntime(
+        MODEL_NAME,
+        capabilities_of(PORTS),
+        lambda: bridge,
+        RuntimeLimits(max_history_chars=5),
+    )
+    async with running_runtime(runtime):
+        await runtime.update({"output_modalities": ["audio"]}, "open")
+        async with sending_session(runtime, set()) as (transport, sender):
+            client.control(TURN_STARTED, turn=1)
+            for text in ("Hell", " there", "o"):
+                client.emit(TEXT, TEXT_DELTA, {"text": text}, turn=1)
+            await asyncio.wait_for(sender, TEST_WAIT_TIMEOUT_SECONDS)
+            text_done = await transport.wait_for_event(
+                "response.output_audio_transcript.done"
+            )
+
+    assert text_done["transcript"] == "Hell"
+    assert runtime.close_reason == "context_limit"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("error", "code", "has_traceback"),
     [
         (
@@ -1753,7 +1815,7 @@ async def test_output_no_client_reads_restarts_idle_timeout(
     adapter = GatedAdapter([])
     async with open_runtime(adapter, ACTIVITY_LIMITS) as runtime:
         await fake_clock.advance(ACTIVITY_TIMEOUT_SECONDS * 0.75)
-        await adapter.output_sink(TextDelta("response_0", "item_0", "reply"))
+        await adapter.output_sink(ResponseStarted("response_0"))
         await fake_clock.advance(ACTIVITY_TIMEOUT_SECONDS * 0.75)
         assert runtime.state == "OPEN"
         await fake_clock.advance(ACTIVITY_TIMEOUT_SECONDS * 0.5)
@@ -2049,8 +2111,8 @@ async def test_timeout_releases_connection_with_blocked_websocket_send(
             expected_reason = "idle_timeout"
             await session.runtime.update({}, "client_update")
             if blocked_event_type == "response.output_audio.delta":
-                await session.runtime.emit(ResponseStarted("response_0"))
-                await session.runtime.emit(AudioDelta("response_0", "item_0", b"\1\2"))
+                session.runtime.emit(ResponseStarted("response_0"))
+                session.runtime.emit(AudioDelta("response_0", "item_0", b"\1\2"))
             else:
                 pass
         if blocked_event_type != "websocket.close":

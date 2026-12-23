@@ -141,6 +141,8 @@ class SessionRuntime:
         self.admission_deadline_seconds: float | None = None
         self.is_admitting: bool = False
         self.is_unit_in_flight: bool = False
+        # note (ratish): The sender takes the adapter's output from the opening until a close has read what was ready, or until an output could not be sent.
+        self.is_reading_output: bool = False
         self.output_buffer = OutputBuffer(limits)
         self.session_wake = SessionWake(self)
         self.pump_task: asyncio.Task[None] | None = None
@@ -216,27 +218,35 @@ class SessionRuntime:
                 yield envelope
             if self.state == "CLOSED":
                 return
-            elif self.state == "OPEN" and self.close_task is None:
-                assert self.adapter is not None
-                try:
-                    produced = self.adapter.take_output()
-                    if produced is None:
-                        pass
-                    else:
-                        await self.emit(*produced)
-                        continue
-                except Exception as exc:
-                    self.fail_for(exc, "output")
-                    continue
+            elif self.is_reading_output and self.take_output():
+                continue
             else:
                 pass
             self.output_buffer.output_ready.clear()
             await self.output_buffer.output_ready.wait()
 
-    async def emit(self, event: OutputEvent, unit: Unit | None = None) -> None:
-        if self.state != "OPEN":
-            return
-        elif isinstance(event, TurnFailure):
+    def take_output(self) -> bool:
+        """Move the adapter's next output into the buffer; False when the adapter has none ready."""
+        assert self.adapter is not None
+        try:
+            produced = self.adapter.take_output()
+            if produced is None:
+                return False
+            else:
+                self.emit(*produced)
+        except Exception as exc:
+            self.is_reading_output = False
+            self.fail_for(exc, "output")
+        return True
+
+    def read_ready_output(self) -> None:
+        """Take all the output made before a close, which a slow client leaves in the adapter: the closing text holds every word of it."""
+        while self.is_reading_output and self.take_output():
+            pass
+        self.is_reading_output = False
+
+    def emit(self, event: OutputEvent, unit: Unit | None = None) -> None:
+        if isinstance(event, TurnFailure):
             self.fail(event.message, event.code)
         elif isinstance(event, UnitRead):
             if self.unread_unit_receipts:
@@ -305,6 +315,7 @@ class SessionRuntime:
                 else:
                     pass
                 self.state = "OPEN"
+                self.is_reading_output = True
                 self.mark_activity()
                 self.pump_task = asyncio.create_task(self.pump())
             else:
@@ -956,6 +967,7 @@ class SessionRuntime:
         code: str = CLOSE_REASON_INTERNAL,
         event_id: str | None = None,
     ) -> None:
+        self.read_ready_output()
         if self.close_task is None:
             self.output_buffer.enqueue_terminal(
                 Failure(code, message[:MAX_FAILURE_MESSAGE_CHARS], True, event_id)
@@ -965,6 +977,7 @@ class SessionRuntime:
             pass
 
     async def close(self, reason: str, event_id: str | None = None) -> None:
+        self.read_ready_output()
         if self.close_task is None:
             self.close_task = asyncio.create_task(self.run_close(reason, event_id))
         else:
