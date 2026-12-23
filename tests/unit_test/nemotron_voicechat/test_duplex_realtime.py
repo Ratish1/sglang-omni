@@ -17,9 +17,9 @@ from sglang_omni.models.nemotron_voicechat.realtime import deployment
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import (
     OutputChunk,
-    ReleaseObserver,
     SessionIdentity,
     SessionLimits,
+    SessionObserver,
     TimedChunk,
 )
 from sglang_omni.proto.streams import (
@@ -57,7 +57,7 @@ class RecordingSessionClient:
         notifies_output_control: bool = False,
         client_output_bytes: int | None = None,
         output_wake: asyncio.Event | None = None,
-        on_release: ReleaseObserver | None = None,
+        observer: SessionObserver | None = None,
     ) -> SessionIdentity:
         assert stages is None and graph is None
         self.identity = SessionIdentity(session_id)

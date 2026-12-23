@@ -3325,6 +3325,26 @@ async def test_a_reply_ends_in_the_session_before_a_slow_connection_reads_it():
 
 
 @pytest.mark.asyncio
+async def test_a_session_that_failed_still_gives_a_connection_what_it_released():
+    """A failure dropped the output a slow client had not read, so its closing text ended early; the take after it raises the reason."""
+    runner = NodeOutputsRunner([])
+    graph, take = slow_connection_runtime(runner)
+    runner.node_outputs = [
+        speaker_audio(1, 0),
+        reply_output("text_delta", {"text": "said"}, 1),
+        speaker_audio(1, 1000),
+    ]
+    await runner.route_graph_outputs(graph, "speaker")
+    await asyncio.sleep(0)
+    graph.error = RuntimeError("stage failed")
+    graph.playback.close()
+
+    assert [take().format for _ in range(2)] == ["pcm16", "text_delta"]
+    with pytest.raises(RuntimeError, match="stage failed"):
+        take()
+
+
+@pytest.mark.asyncio
 async def test_a_paced_speakers_readers_hear_its_audio_is_whole_before_its_held_turn_done():
     """A paced node's readers get reply.synthesized right after its audio; its turn.done leaves the pacer only once the time its 100 ms of audio takes to play has passed."""
     runner = NodeOutputsRunner(

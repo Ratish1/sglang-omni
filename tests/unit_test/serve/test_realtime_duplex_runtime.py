@@ -22,6 +22,7 @@ from starlette.websockets import WebSocket
 import sglang_omni.serve.realtime.runtime as runtime_module
 from sglang_omni.admission import QueueFullError
 from sglang_omni.client.client import Client
+from sglang_omni.pipeline.types import SessionOutputBudgetError
 from sglang_omni.profiler.duplex_events import SessionUnitReadyObservation
 from sglang_omni.profiler.event_recorder import get_recorder
 from sglang_omni.proto.streams import (
@@ -862,6 +863,40 @@ async def test_the_closing_text_holds_every_word_made_before_the_close(
     assert delta["delta"] == "One, "
     assert text_done["transcript"] == "One, two, three."
     assert done["response"]["status"] == status
+
+
+@pytest.mark.asyncio
+async def test_a_session_s_failure_closes_a_connection_whose_client_is_not_reading() -> (
+    None
+):
+    """The connection heard of its session's failure only when a slow client read again, so it stayed open or closed as an internal error."""
+    client = FakeSessionClient()
+    bridge = SessionBridge(client, PORTS)
+    runtime = SessionRuntime(
+        MODEL_NAME, capabilities_of(PORTS), lambda: bridge, RuntimeLimits()
+    )
+    held_event_type = "response.output_audio_transcript.delta"
+    async with running_runtime(runtime):
+        await runtime.update({"output_modalities": ["audio"]}, "open")
+        async with sending_session(runtime, {held_event_type}) as (transport, sender):
+            client.control(TURN_STARTED, turn=1)
+            for text in ("One, ", "two."):
+                client.emit(TEXT, TEXT_DELTA, {"text": text}, turn=1)
+            await asyncio.wait_for(
+                transport.send_started.get(), TEST_WAIT_TIMEOUT_SECONDS
+            )
+            client.outputs.put_nowait(SessionOutputBudgetError("too much output"))
+            await asyncio.wait_for(
+                runtime.closed_event.wait(), TEST_WAIT_TIMEOUT_SECONDS
+            )
+            transport.send_releases.put_nowait(None)
+            await asyncio.wait_for(sender, TEST_WAIT_TIMEOUT_SECONDS)
+            text_done = await transport.wait_for_event(
+                "response.output_audio_transcript.done"
+            )
+
+    assert runtime.close_reason == "output_budget_exhausted"
+    assert text_done["transcript"] == "One, two."
 
 
 @pytest.mark.asyncio

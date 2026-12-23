@@ -347,13 +347,16 @@ class Playback:
         self.output_wake.clear()
 
     def close(self) -> None:
-        # Note (Junnan Li): Close fences output like a route close; queued data is dropped.
-        self.unpaced.clear()
+        # Note (Junnan Li): Close fences output like a route close; queued data is dropped, but for what a connection was already given.
+        if self.has_connection:
+            pass
+        else:
+            self.unpaced.clear()
         for pacer in self.pacers.values():
             pacer.clear()
         self.held_turn = None
         self.notices.clear()
-        self.output_bytes = 0
+        self.output_bytes = sum(size for _, size, _ in self.unpaced)
         self.is_closed = True
         for handle in (self.timer, self.release_handle):
             if handle is not None:

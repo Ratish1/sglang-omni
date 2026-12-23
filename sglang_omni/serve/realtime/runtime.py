@@ -78,7 +78,7 @@ MEDIA_TIME_TOLERANCE_MS = 1e-7
 
 
 class SessionWake(asyncio.Event):
-    """The wake an adapter's Session sets when it has output for the client. It wakes the connection's sender and restarts the idle timeout: output made for a client that is not reading is activity all the same. What waits inside the Session clears this wake, never the sender's."""
+    """The wake an adapter's Session sets when it has output for the client or has ended. It wakes the connection's sender and restarts the idle timeout: output made for a client that is not reading is activity all the same. An end closes the connection at once, also under a sender that waits for the client. What waits inside the Session clears this wake, never the sender's."""
 
     def __init__(self, runtime: SessionRuntime) -> None:
         super().__init__()
@@ -88,6 +88,10 @@ class SessionWake(asyncio.Event):
         super().set()
         self.runtime.mark_activity()
         self.runtime.output_buffer.output_ready.set()
+        if self.runtime.is_reading_output and self.runtime.adapter.has_ended:
+            self.runtime.read_ready_output()
+        else:
+            pass
 
 
 class SessionRuntime:

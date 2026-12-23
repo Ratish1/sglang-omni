@@ -13,9 +13,9 @@ from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import (
     ChunkPayload,
     OutputChunk,
-    ReleaseObserver,
     SessionIdentity,
     SessionLimits,
+    SessionObserver,
     TimedChunk,
 )
 from sglang_omni.proto.streams import (
@@ -41,21 +41,25 @@ def start_sender(adapter, sink, wake: asyncio.Event) -> asyncio.Task[None]:
 
 
 class WakingQueue(asyncio.Queue):
-    """A fake session's output, released at once: a put shows the output to the observer its reader opened the session with, whose error fails the output, and sets the reader's wake."""
+    """A fake session's output, released at once: a put tells the observer its reader opened the session with, whose error fails the output, and sets the reader's wake."""
 
     wake: asyncio.Event | None = None
-    on_release: ReleaseObserver | None = None
+    observer: SessionObserver | None = None
 
     def put_nowait(self, item) -> None:
-        if isinstance(item, OutputChunk) and self.on_release is not None:
+        if isinstance(item, OutputChunk) and self.observer is not None:
             try:
-                released = self.on_release(item)
+                released = self.observer.on_release(item)
             except Exception as error:
                 released = [error]
         else:
             released = [item]
         for output in released:
             super().put_nowait(output)
+        if self.observer is not None and not isinstance(item, OutputChunk):
+            self.observer.on_end()
+        else:
+            pass
         if self.wake is not None:
             self.wake.set()
         else:
@@ -125,9 +129,9 @@ class FakeSessionClient:
         notifies_output_control: bool = False,
         client_output_bytes: int | None = None,
         output_wake: asyncio.Event | None = None,
-        on_release: ReleaseObserver | None = None,
+        observer: SessionObserver | None = None,
     ) -> SessionIdentity:
-        self.outputs.wake, self.outputs.on_release = output_wake, on_release
+        self.outputs.wake, self.outputs.observer = output_wake, observer
         self.notifies_output_control = notifies_output_control
         self.client_output_bytes = client_output_bytes
         self.loop = asyncio.get_running_loop()

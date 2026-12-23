@@ -355,6 +355,9 @@ async def read_outputs(
 class InteractionAdapter:
     """Adapters override what they support; the runtime never probes for methods."""
 
+    # Set, before the wake, by an adapter whose session has ended: what is left to take ends with the reason.
+    has_ended: bool = False
+
     def set_limits(self, limits: RuntimeLimits) -> None:
         pass
 

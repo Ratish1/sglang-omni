@@ -30,11 +30,11 @@ from sglang_omni.proto.session import (
     SESSION_METADATA_KEY,
     TENTATIVE_BARGE_IN_METADATA_KEY,
     OutputChunk,
-    ReleaseObserver,
     SessionGraph,
     SessionIdentity,
     SessionLimits,
     SessionNode,
+    SessionObserver,
     SessionOperation,
     SessionOperationKind,
     TentativeBargeInSources,
@@ -308,7 +308,7 @@ class SessionGraphRuntime:
     cleanup_error: BaseException | None = None
     is_closing: bool = False
     has_output_consumer: bool = False
-    on_release: ReleaseObserver | None = None
+    observer: SessionObserver | None = None
     close_task: asyncio.Task[None] | None = None
 
     def __post_init__(self) -> None:
@@ -408,7 +408,7 @@ class CoordinatorSessions:
         notifies_output_control: bool = False,
         client_output_bytes: int | None = None,
         output_wake: asyncio.Event | None = None,
-        on_release: ReleaseObserver | None = None,
+        observer: SessionObserver | None = None,
     ) -> SessionIdentity:
         """Open an explicit route, or else the pipeline's declared Session, before accepting input.
 
@@ -439,7 +439,7 @@ class CoordinatorSessions:
                     notifies_output_control=notifies_output_control,
                     client_output_bytes=client_output_bytes,
                     output_wake=output_wake,
-                    on_release=on_release,
+                    observer=observer,
                 )
             except QueueFullError as rejection:
                 if not session_close_wake.is_set() and not self.has_closing_sessions():

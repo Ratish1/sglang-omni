@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Literal, Protocol, TypedDict
@@ -195,8 +195,16 @@ class OutputChunk:
             )
 
 
-# note (ratish): Sees an output of a Session as it is released to the client's connection, and returns what goes out in its place.
-ReleaseObserver = Callable[[OutputChunk], list[OutputChunk]]
+class SessionObserver(Protocol):
+    """What a client's connection hears of its Session at once, however slowly it reads the output."""
+
+    def on_release(self, output: OutputChunk) -> list[OutputChunk]:
+        """The output was released to the connection; returns what goes out in its place."""
+        ...
+
+    def on_end(self) -> None:
+        """The Session ended; what it released can still be taken, and the take after it raises the reason."""
+        ...
 
 
 def parse_input(entry: str) -> tuple[str, str | None]:

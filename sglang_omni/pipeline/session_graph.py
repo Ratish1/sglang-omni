@@ -31,10 +31,10 @@ from sglang_omni.proto.session import (
     TENTATIVE_BARGE_IN_METADATA_KEY,
     ControlEdge,
     OutputChunk,
-    ReleaseObserver,
     SessionGraph,
     SessionIdentity,
     SessionLimits,
+    SessionObserver,
     TentativeBargeInContext,
     TimedChunk,
     wire_size,
@@ -530,9 +530,9 @@ class SessionGraphRunner(CoordinatorSessions):
         notifies_output_control: bool = False,
         client_output_bytes: int | None = None,
         output_wake: asyncio.Event | None = None,
-        on_release: ReleaseObserver | None = None,
+        observer: SessionObserver | None = None,
     ) -> SessionIdentity:
-        """Open one node session per node, then route between them. output_wake, when the client gives one, is set whenever an output may leave; on_release then sees each output a paced node releases and returns what goes out in its place.
+        """Open one node session per node, then route between them. output_wake, when the client gives one, is set whenever an output may leave; observer then hears of each output a paced node releases, which it may replace, and of the end.
 
         With notifies_output_control the client's output carries the pause,
         resume and stop of its replies as controls. client_output_bytes is
@@ -623,7 +623,7 @@ class SessionGraphRunner(CoordinatorSessions):
                 else None
             ),
             tentative_barge_in_sources=tentative_barge_in_sources,
-            on_release=on_release,
+            observer=observer,
         )
         runtime.playback.publish = partial(self.publish_to_connection, runtime)
         self.graphs[session_id] = runtime
@@ -1436,7 +1436,11 @@ class SessionGraphRunner(CoordinatorSessions):
         """Hand over what a pacer released, or what the connection's observer puts in its place; a failure fails the graph, as in the task of a node's router."""
         graph.drain_wake.set()
         try:
-            outputs = [output] if graph.on_release is None else graph.on_release(output)
+            outputs = (
+                [output]
+                if graph.observer is None
+                else graph.observer.on_release(output)
+            )
             return [
                 self.hand_over(graph, name, item) if item.kind == "data" else item
                 for item in outputs
@@ -1452,14 +1456,14 @@ class SessionGraphRunner(CoordinatorSessions):
     def graph_output_taker(
         self, graph: SessionGraphRuntime
     ) -> Callable[[], OutputChunk | None]:
-        """For the one reader that takes without waiting: a function that returns the next output the client may have now, or None, and raises the conversation's error, or SessionEndedError, once it has closed. The reader waits on the wake it opened the conversation with, and closes the conversation itself."""
+        """For the one reader that takes without waiting: a function that returns the next output the client may have now, or None, and raises the conversation's error, or SessionEndedError, once it has closed and what a connection was given is taken. The reader waits on the wake it opened the conversation with, and closes the conversation itself."""
         if graph.has_output_consumer:
             raise RuntimeError("session already has an output consumer")
         else:
             graph.has_output_consumer = True
 
         def take() -> OutputChunk | None:
-            if graph.playback.is_closed:
+            if graph.playback.is_closed and not graph.playback.unpaced:
                 raise graph.error or SessionEndedError()
             else:
                 return self.take_graph_output(graph)
@@ -1559,6 +1563,10 @@ class SessionGraphRunner(CoordinatorSessions):
         else:
             pass
         await self.stop_graph_tasks(graph, graph.tasks)
+        if graph.observer is not None:
+            graph.observer.on_end()
+        else:
+            pass
         graph.playback.close()
         end_input_waits(graph.input_waiters, graph.error)
         self.graphs.pop(graph.session_identity.id, None)

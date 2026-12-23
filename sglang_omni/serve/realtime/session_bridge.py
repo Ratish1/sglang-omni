@@ -335,7 +335,7 @@ class SessionBridge(InteractionAdapter):
             ),
             client_output_bytes=self.client_output_bytes,
             output_wake=wake,
-            on_release=self.on_release,
+            observer=self,
         )
         self.wake = wake
         self.take_session_output = self.client.session_output_taker(
@@ -471,6 +471,9 @@ class SessionBridge(InteractionAdapter):
     def on_release(self, output: OutputChunk) -> list[OutputChunk]:
         """An output of the session, as it is released and before it waits for the client; returns what goes out in its place."""
         return [output]
+
+    def on_end(self) -> None:
+        self.has_ended = True
 
     def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
         """The session's next output as the event the client reads, with the unit it answers; the connection's sender takes the next only after it sent the last, so the Session's queue is the one in front of the client."""
