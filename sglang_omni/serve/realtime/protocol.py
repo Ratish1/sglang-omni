@@ -143,6 +143,7 @@ class SharedRealtimeSession:
                 self.runtime.mark_activity()
             else:
                 pass
+            self.runtime.output_buffer.sent(envelope)
         close_reason = self.runtime.close_reason
         assert close_reason is not None
         if close_reason in (CLOSE_REASON_CLIENT_CLOSED, CLOSE_REASON_DISCONNECT):

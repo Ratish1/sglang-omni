@@ -25,7 +25,7 @@ from sglang_omni.serve.realtime.constants import (
     CLOSE_REASON_SESSION_OPEN_TIMEOUT,
 )
 from sglang_omni.serve.realtime.control import ControlEvent
-from sglang_omni.serve.realtime.output import OutputEvent, ResponseStatus, UnitRead
+from sglang_omni.serve.realtime.output import OutputEvent, UnitRead
 from sglang_omni.serve.realtime.schema import (
     GrantedCapabilities,
     Interaction,
@@ -370,10 +370,6 @@ class InteractionAdapter:
 
     async def process(self, unit: Unit) -> int | tuple[int, int]:
         raise NotImplementedError
-
-    def end_response(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
-        """The events that close the response the adapter has open, for a session that closes under it; none when none is open."""
-        return []
 
     async def clear(self) -> int:
         return 0

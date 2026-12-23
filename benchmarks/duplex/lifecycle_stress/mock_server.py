@@ -125,25 +125,10 @@ class EchoAdapter(InteractionAdapter):
     unit_count: int = 0
     is_holding_slot: bool = False
     is_replying: bool = False
-    # The ids of the reply in progress and its text so far, for a session that closes under it.
-    reply_ids: tuple[str, str] | None = None
-    reply_so_far: str = ""
     cancel_requested: asyncio.Event = field(default_factory=asyncio.Event)
 
     def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
         return self.output_sink.take()
-
-    def end_response(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
-        if self.reply_ids is None:
-            return []
-        else:
-            response_id, item_id = self.reply_ids
-            return [
-                TextFinished(response_id, item_id, self.reply_so_far),
-                ResponseFinished(
-                    response_id, item_id, self.reply_so_far, False, status, reason
-                ),
-            ]
 
     async def open(
         self, session_id: str, config: SessionConfiguration, wake: asyncio.Event
@@ -164,7 +149,6 @@ class EchoAdapter(InteractionAdapter):
         item_id = f"item_{unit.index}"
         await self.output_sink(ResponseStarted(response_id), unit)
         self.is_replying = True
-        self.reply_ids, self.reply_so_far = (response_id, item_id), ""
         if self.unit_count == 1 and self.reply_holds.remaining > 0:
             self.reply_holds.remaining -= 1
             await self.cancel_requested.wait()
@@ -180,7 +164,6 @@ class EchoAdapter(InteractionAdapter):
                 break
             else:
                 reply_text += self.reply_text
-                self.reply_so_far = reply_text
                 await self.output_sink(
                     TextDelta(response_id, item_id, self.reply_text), unit
                 )
@@ -191,7 +174,6 @@ class EchoAdapter(InteractionAdapter):
             status, reason = "completed", "stop"
             await self.output_sink(TextFinished(response_id, item_id, reply_text), unit)
         self.is_replying = False
-        self.reply_ids = None
         self.cancel_requested.clear()
         await self.output_sink(
             ResponseFinished(response_id, item_id, reply_text, False, status, reason),
@@ -247,20 +229,6 @@ class SpeechTurnAdapter(InteractionAdapter):
 
     def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
         return self.output_sink.take()
-
-    def end_response(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
-        if self.deltas_sent is None:
-            return []
-        else:
-            response_id = f"response_{self.reply_index}"
-            item_id = f"item_{self.reply_index}"
-            reply_text = self.reply_text * self.deltas_sent
-            return [
-                TextFinished(response_id, item_id, reply_text),
-                ResponseFinished(
-                    response_id, item_id, reply_text, False, status, reason
-                ),
-            ]
 
     async def end_reply(self, unit: Unit, status: ResponseStatus, reason: str) -> None:
         assert self.deltas_sent is not None

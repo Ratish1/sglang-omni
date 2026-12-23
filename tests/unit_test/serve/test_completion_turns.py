@@ -15,7 +15,10 @@ import pytest
 from sglang_omni.audio.vad import Emit, VADEvent
 from sglang_omni.client.types import CompletionStreamChunk
 from sglang_omni.serve.realtime import completion_turns
-from sglang_omni.serve.realtime.completion_turns import CompletionTurnAdapter
+from sglang_omni.serve.realtime.completion_turns import (
+    CompletionTurnAdapter,
+    completion_turn_capabilities,
+)
 from sglang_omni.serve.realtime.output import (
     AudioDelta,
     AudioFinished,
@@ -28,8 +31,13 @@ from sglang_omni.serve.realtime.output import (
     TextFinished,
     UnitRead,
 )
-from sglang_omni.serve.realtime.types import ProtocolError, Unit
+from sglang_omni.serve.realtime.runtime import SessionRuntime
+from sglang_omni.serve.realtime.types import ProtocolError, RuntimeLimits, Unit
 from tests.unit_test.fixtures.completion_turns_golden import GOLDEN
+from tests.unit_test.serve.test_realtime_duplex_runtime import (
+    running_runtime,
+    sending_session,
+)
 
 StreamFactory = Callable[[], AsyncIterator[CompletionStreamChunk]]
 PCM = bytes(range(256)) * 8
@@ -503,36 +511,59 @@ async def test_an_utterance_open_at_the_input_end_is_answered(
 
 
 @pytest.mark.asyncio
-async def test_a_reply_open_at_close_is_ended_by_end_response(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("has_generation_ended", [False, True])
+async def test_a_close_ends_the_reply_the_client_is_receiving(
+    monkeypatch: pytest.MonkeyPatch, has_generation_ended: bool
 ) -> None:
+    """A reply whose generation had ended lost its response.done when the session closed before the client read it."""
     ScriptedVAD.script = [
-        [Emit(VADEvent.SPEECH_STARTED, 0)],
-        [Emit(VADEvent.SPEECH_STOPPED, 1024)],
+        [Emit(VADEvent.SPEECH_STARTED, 0), Emit(VADEvent.SPEECH_STOPPED, 1024)]
     ]
-    streaming = asyncio.Event()
+    monkeypatch.setattr(completion_turns, "StreamingVAD", ScriptedVAD)
 
     async def reply() -> AsyncIterator[CompletionStreamChunk]:
         yield chunk(text="Answer")
-        streaming.set()
-        await asyncio.Event().wait()
-        yield chunk(finish_reason="stop")
+        if has_generation_ended:
+            yield chunk(finish_reason="stop")
+        else:
+            await asyncio.Event().wait()
 
-    adapter = await open_adapter(monkeypatch, [reply])
-    await adapter.process(Unit(0, 0, PCM, 1024))
-    await adapter.process(Unit(1, 1024, PCM, 1024))
-    await asyncio.wait_for(streaming.wait(), 5)
-    await adapter.close()
-    assert not any(
-        isinstance(event, ResponseFinished) for event, _ in adapter.queue.items
+    async def transcript() -> AsyncIterator[CompletionStreamChunk]:
+        yield chunk(text="question", finish_reason="stop")
+
+    client = RecordingClient([reply, transcript])
+    adapter = CompletionTurnAdapter(client, model_name="m", smart_turn_model=None)
+    runtime = SessionRuntime(
+        "m",
+        completion_turn_capabilities(
+            supports_audio_output=False, smart_turn_model=None
+        ),
+        lambda: adapter,
+        RuntimeLimits(),
     )
-    [finished] = [
-        event
-        for event in adapter.end_response("cancelled", "client_closed")
-        if isinstance(event, ResponseFinished)
+    async with running_runtime(runtime):
+        await runtime.update({}, "open")
+        async with sending_session(runtime, {"response.output_text.delta"}) as (
+            transport,
+            sender,
+        ):
+            await runtime.append(PCM, 0, None, "append")
+            await asyncio.wait_for(transport.send_started.get(), 5)
+            if has_generation_ended:
+                await settle(adapter, client, 2)
+            else:
+                pass
+            await runtime.close("client_closed")
+            transport.send_releases.put_nowait(None)
+            await asyncio.wait_for(sender, 5)
+            events = transport.response_events()
+
+    assert [event["type"] for event in events] == [
+        "response.created",
+        "response.output_text.delta",
+        "response.output_text.done",
+        "response.done",
     ]
-    assert (finished.status, finished.reason, finished.text) == (
-        "cancelled",
-        "client_closed",
-        "Answer",
-    )
+    assert events[2]["text"] == "Answer"
+    assert events[3]["response"]["status"] == "cancelled"
+    assert events[3]["response"]["status_details"]["reason"] == "client_closed"

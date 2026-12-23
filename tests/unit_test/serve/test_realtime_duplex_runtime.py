@@ -29,6 +29,8 @@ from sglang_omni.proto.streams import (
     INTERRUPT,
     PCM_F32,
     RESUME_OUTPUT,
+    TEXT,
+    TEXT_DELTA,
     TURN_DONE,
     TURN_STARTED,
     YIELD_OUTPUT,
@@ -49,8 +51,10 @@ from sglang_omni.serve.realtime.output import (
     AudioFinished,
     OutputEvent,
     ResponseFinished,
+    ResponseProgress,
     ResponseStarted,
     TextDelta,
+    TextFinished,
 )
 from sglang_omni.serve.realtime.output_buffer import (
     ENVELOPE_BYTES,
@@ -758,22 +762,16 @@ async def test_optional_image_does_not_delay_audio_ready_timestamp(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("is_seen", [True, False])
-async def test_close_finishes_only_a_response_the_client_has_seen(
-    is_seen: bool,
-) -> None:
-    class OpenReplyAdapter(GatedAdapter):
-        def end_response(self, status, reason):
-            return [ResponseFinished("reply", "item", "", False, status, reason)]
-
-    adapter = OpenReplyAdapter([ResponseStarted("reply")])
+async def test_close_finishes_only_responses_the_client_has_seen() -> None:
+    adapter = GatedAdapter([ResponseStarted("seen"), ResponseStarted("unseen")])
     async with open_runtime(adapter) as runtime:
         await runtime.append(b"\1" * UNIT_BYTES, 0, None, "client_append_0")
         await asyncio.wait_for(adapter.has_started.wait(), TEST_WAIT_TIMEOUT_SECONDS)
         adapter.release.set()
         for envelope in await receive_until(runtime, UnitCompleted):
-            if is_seen and envelope.event == ResponseStarted("reply"):
+            if envelope.event == ResponseStarted("seen"):
                 runtime.output_buffer.before_send(envelope)
+                runtime.output_buffer.sent(envelope)
             else:
                 pass
 
@@ -781,9 +779,49 @@ async def test_close_finishes_only_a_response_the_client_has_seen(
         closing = [envelope.event for envelope in await receive_until(runtime, Closed)]
 
         finished = [event for event in closing if isinstance(event, ResponseFinished)]
-        assert [(event.response_id, event.status) for event in finished] == (
-            [("reply", "cancelled")] if is_seen else []
-        )
+        assert [event.response_id for event in finished] == ["seen"]
+        assert finished[0].status == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "held_event_type",
+    ["response.output_audio_transcript.done", "response.output_audio.done"],
+)
+async def test_a_close_sends_the_closing_events_the_client_is_missing(
+    held_event_type: str,
+) -> None:
+    """A reply had ended, and the session closed while its closing events were being sent: the client never got its response.done."""
+    client = FakeSessionClient()
+    bridge = SessionBridge(client, PORTS)
+    runtime = SessionRuntime(
+        MODEL_NAME, capabilities_of(PORTS), lambda: bridge, RuntimeLimits()
+    )
+    async with running_runtime(runtime):
+        await runtime.update({"output_modalities": ["audio"]}, "open")
+        async with sending_session(runtime, {held_event_type}) as (transport, sender):
+            client.control(TURN_STARTED, turn=1)
+            client.emit(TEXT, TEXT_DELTA, {"text": "Hello"}, turn=1)
+            client.emit(AUDIO, PCM_F32, struct.pack("<f", 0.25), turn=1)
+            client.control(TURN_DONE, turn=1)
+            await asyncio.wait_for(
+                transport.send_started.get(), TEST_WAIT_TIMEOUT_SECONDS
+            )
+            await runtime.close("client_closed")
+            transport.send_releases.put_nowait(None)
+            await asyncio.wait_for(sender, TEST_WAIT_TIMEOUT_SECONDS)
+            events = transport.response_events()
+
+    assert [event["type"] for event in events] == [
+        "response.created",
+        "response.output_audio_transcript.delta",
+        "response.output_audio.delta",
+        "response.output_audio_transcript.done",
+        "response.output_audio.done",
+        "response.done",
+    ]
+    assert events[-1]["response"]["status"] == "cancelled"
+    assert events[-1]["response"]["status_details"]["reason"] == "client_closed"
 
 
 @pytest.mark.asyncio
@@ -971,6 +1009,123 @@ def test_output_budget_counts_outbound_events_only() -> None:
         buffer.enqueue(completed)
     assert buffer.queued_bytes == 3 * ENVELOPE_BYTES
     assert [buffer.dequeue() for _ in range(4)] == [completed] * 3 + [None]
+
+
+def test_a_cancelled_response_drops_only_its_queued_audio() -> None:
+    """A socket slower than the reply still held two audio deltas of a cancelled reply, and both left after the cancel. They are dropped at the cancelled response.done, while the reply's text, progress and audio done, an earlier reply's queued audio and the terminals stay in order with the byte count exact."""
+    buffer = OutputBuffer(RuntimeLimits())
+    earlier_audio = AudioDelta("resp_0", "item_0", bytes(UNIT_BYTES))
+    earlier_finished = ResponseFinished(
+        "resp_0", "item_0", "earlier", True, "completed", "stop"
+    )
+    cancelled_text = TextDelta(CANCELLED_RESPONSE_ID, CANCELLED_ITEM_ID, "unheard")
+    cancelled_progress = ResponseProgress(
+        CANCELLED_RESPONSE_ID, CANCELLED_ITEM_ID, 7, 40.0
+    )
+    cancelled_audio_done = AudioFinished(CANCELLED_RESPONSE_ID, CANCELLED_ITEM_ID)
+    cancelled_finished = ResponseFinished(
+        CANCELLED_RESPONSE_ID,
+        CANCELLED_ITEM_ID,
+        "unheard",
+        True,
+        "cancelled",
+        "interrupted",
+    )
+    for event in (
+        ResponseStarted("resp_0"),
+        earlier_audio,
+        earlier_finished,
+        ResponseStarted(CANCELLED_RESPONSE_ID),
+        AudioDelta(CANCELLED_RESPONSE_ID, CANCELLED_ITEM_ID, bytes(UNIT_BYTES)),
+        cancelled_text,
+        AudioDelta(CANCELLED_RESPONSE_ID, CANCELLED_ITEM_ID, bytes(UNIT_BYTES)),
+        cancelled_progress,
+        cancelled_audio_done,
+        cancelled_finished,
+    ):
+        buffer.emit(event, None, ("text", "audio"))
+
+    assert buffer.queued_bytes == 256 + 1112 + 263 + 256 + 263 + 256 + 256 + 263
+    drained_events: list[OutputEvent] = []
+    while (envelope := buffer.dequeue()) is not None:
+        drained_events.append(envelope.event)
+    assert drained_events == [
+        ResponseStarted("resp_0"),
+        earlier_audio,
+        earlier_finished,
+        ResponseStarted(CANCELLED_RESPONSE_ID),
+        cancelled_text,
+        cancelled_progress,
+        cancelled_audio_done,
+        cancelled_finished,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("events", "message"),
+    [
+        ([TextDelta("resp_0", "item_0", "a")], "response output precedes creation"),
+        (
+            [ResponseStarted("resp_0"), ResponseStarted("resp_0")],
+            "duplicate response creation",
+        ),
+        (
+            [
+                ResponseStarted("resp_0"),
+                TextDelta("resp_0", "item_0", "a"),
+                TextDelta("resp_0", "item_1", "b"),
+            ],
+            "only one message item per response is supported",
+        ),
+        (
+            [ResponseStarted("resp_0"), AudioDelta("resp_0", "item_0", b"\1")],
+            "producer emitted invalid PCM16",
+        ),
+    ],
+)
+def test_output_no_client_could_place_is_refused(
+    events: list[OutputEvent], message: str
+) -> None:
+    buffer = OutputBuffer(RuntimeLimits())
+    with pytest.raises(RuntimeError, match=message):
+        for event in events:
+            buffer.emit(event, None, ("text", "audio"))
+
+
+def test_output_after_a_response_ended_is_dropped() -> None:
+    buffer = OutputBuffer(RuntimeLimits())
+    finished = ResponseFinished("resp_0", "item_0", "", False, "failed", "error")
+    for event in (
+        ResponseStarted("resp_0"),
+        finished,
+        TextDelta("resp_0", "item_0", "late"),
+    ):
+        buffer.emit(event, None, ("text", "audio"))
+
+    assert [envelope.event for envelope, _ in buffer.queued_envelopes] == [
+        ResponseStarted("resp_0"),
+        finished,
+    ]
+
+
+def test_the_closing_text_leaves_out_the_delta_over_the_text_limit() -> None:
+    """The closing text of a reply that outgrew its limit held the delta that was refused, which the client never got."""
+    buffer = OutputBuffer(RuntimeLimits(max_history_chars=5))
+    buffer.emit(ResponseStarted("resp_0"), None, ("text",))
+    created = buffer.dequeue()
+    assert created is not None
+    buffer.before_send(created)
+    buffer.emit(TextDelta("resp_0", "item_0", "Hello"), None, ("text",))
+    with pytest.raises(ContextLimitError):
+        buffer.emit(TextDelta("resp_0", "item_0", "!"), None, ("text",))
+    buffer.clear()
+
+    buffer.finish_responses("failed", "context_limit")
+
+    assert [envelope.event for envelope, _ in buffer.queued_envelopes] == [
+        TextFinished("resp_0", "item_0", "Hello"),
+        ResponseFinished("resp_0", "item_0", "Hello", False, "failed", "context_limit"),
+    ]
 
 
 @pytest.mark.asyncio

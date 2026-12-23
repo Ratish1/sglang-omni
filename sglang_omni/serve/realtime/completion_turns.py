@@ -193,7 +193,6 @@ class CompletionTurnAdapter(InteractionAdapter):
         self.active_response_task: asyncio.Task[ResponseOutput] | None = None
         self.active_response_request_id: str | None = None
         self.active_response_has_audio = False
-        self.response: OpenResponse | None = None
         self.response_cancel_reason: str | None = None
         self.turn_cancel_requested = False
         self.cancelled_response_request_id: str | None = None
@@ -619,18 +618,6 @@ class CompletionTurnAdapter(InteractionAdapter):
             pass
         return events
 
-    def end_response(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
-        response = self.response
-        if response is None:
-            return []
-        else:
-            return self.finish_response(
-                response,
-                include_audio=response.wants_audio and response.saw_audio,
-                status=status,
-                reason=reason,
-            )
-
     async def claim_terminal(self, request_id: str) -> bool:
         async with self.response_state_lock:
             cancelled = self.cancelled_response_request_id == request_id
@@ -652,7 +639,6 @@ class CompletionTurnAdapter(InteractionAdapter):
         else:
             pass
         try:
-            self.response = response
             self.put([ResponseStarted(response.response_id)])
             async with self.response_state_lock:
                 self.response_start_pending = False
@@ -773,7 +759,7 @@ class CompletionTurnAdapter(InteractionAdapter):
                 retain_for_history = wants_audio
                 return ResponseOutput(item_id=response.item_id, text=response_text)
         except asyncio.CancelledError:
-            # note (ratish): A reply open at close is ended by the runtime's end_response, after its reader has stopped.
+            # note (ratish): A reply open at close is ended by the connection's buffer, from what the client was sent.
             if not response.is_done and not self.closed:
                 await self.claim_terminal(request_id)
                 self.put(
@@ -809,10 +795,6 @@ class CompletionTurnAdapter(InteractionAdapter):
             )
             return ResponseOutput(item_id=response.item_id, text="")
         finally:
-            if self.response is response and not self.closed:
-                self.response = None
-            else:
-                pass
             if wants_audio and not retain_for_history:
                 self.pending_assistant_item_ids.discard(response.item_id)
                 self.truncated_assistant_item_ids.discard(response.item_id)
