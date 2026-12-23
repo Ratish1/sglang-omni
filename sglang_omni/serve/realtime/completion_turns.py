@@ -607,8 +607,9 @@ class CompletionTurnAdapter(InteractionAdapter):
         include_audio: bool,
         status: ResponseStatus,
         reason: str,
+        failure: TurnFailure | None = None,
     ) -> list[OutputEvent]:
-        """The response's closing events not yet sent: its text, the end of its audio when it had any, and its end."""
+        """The response's closing events not yet sent: its text, the end of its audio when it had any, why it failed, and its end."""
         if response.is_done:
             return []
         else:
@@ -623,6 +624,10 @@ class CompletionTurnAdapter(InteractionAdapter):
         if include_audio and response.saw_audio and not response.audio_done:
             response.audio_done = True
             events.append(AudioFinished(response.response_id, response.item_id))
+        else:
+            pass
+        if failure is not None:
+            events.append(failure)
         else:
             pass
         events.append(
@@ -765,6 +770,12 @@ class CompletionTurnAdapter(InteractionAdapter):
                         include_audio=False,
                         status="failed",
                         reason="audio_output_missing",
+                        failure=TurnFailure(
+                            "server_error",
+                            "audio_output_missing",
+                            "The configured pipeline completed without audio output.",
+                            is_fatal=False,
+                        ),
                     )
                 )
                 return ResponseOutput(item_id=response.item_id, text="")
@@ -812,6 +823,16 @@ class CompletionTurnAdapter(InteractionAdapter):
                         (self.cancelled_response_reason or "client_cancelled")
                         if cancelled
                         else "error"
+                    ),
+                    failure=(
+                        None
+                        if cancelled
+                        else TurnFailure(
+                            "server_error",
+                            "response_generation_failed",
+                            "Realtime response generation failed.",
+                            is_fatal=False,
+                        )
                     ),
                 )
             )

@@ -96,9 +96,12 @@ class ResponseFinished(ResponseEvent):
 
 @dataclass(frozen=True)
 class TurnFailure:
+    """An error of the adapter: a fatal one closes the session, any other is told to the client and the session goes on."""
+
     error_type: str
     code: str
     message: str
+    is_fatal: bool = True
 
 
 @dataclass(frozen=True)

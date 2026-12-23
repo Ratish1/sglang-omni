@@ -205,7 +205,7 @@ class SessionRuntime:
     async def emit(self, event: OutputEvent, unit: Unit | None = None) -> None:
         if self.state != "OPEN":
             pass
-        elif isinstance(event, TurnFailure):
+        elif isinstance(event, TurnFailure) and event.is_fatal:
             self.fail(event.message, event.code)
         elif isinstance(event, PlaybackControl):
             if self.close_task is None and self.output_buffer.enqueue_playback_control(

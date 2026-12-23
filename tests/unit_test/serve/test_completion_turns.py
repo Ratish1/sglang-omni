@@ -30,6 +30,7 @@ from sglang_omni.serve.realtime.output import (
     SpeechStopped,
     TextDelta,
     TextFinished,
+    TurnFailure,
 )
 from sglang_omni.serve.realtime.runtime import SessionRuntime
 from sglang_omni.serve.realtime.types import ProtocolError, RuntimeLimits, Unit
@@ -139,6 +140,8 @@ def adapter_trace(adapter: CompletionTurnAdapter) -> list[tuple[Any, ...]]:
             )
         elif isinstance(event, InputTranscription):
             trace.append(("transcript", event.text, event.is_final))
+        elif isinstance(event, TurnFailure):
+            trace.append(("error", event.code))
         else:
             raise AssertionError(event)
     return trace
@@ -580,6 +583,48 @@ async def test_a_detector_change_tells_the_client_its_open_utterance_is_gone(
     cleared = kinds.index("input_audio_buffer.cleared")
     assert kinds[cleared + 1 :].count("session.updated") == 2
     assert transport.sent_events[cleared]["client_event_id"] == "louder"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fails", "reason", "code"),
+    [
+        (True, "error", "response_generation_failed"),
+        (False, "audio_output_missing", "audio_output_missing"),
+    ],
+)
+async def test_a_failed_reply_tells_the_client_why_and_the_session_goes_on(
+    monkeypatch: pytest.MonkeyPatch, fails: bool, reason: str, code: str
+) -> None:
+    """The client got a failed response and no word of the cause, which the old session had sent as an error."""
+    ScriptedVAD.script = [
+        [Emit(VADEvent.SPEECH_STARTED, 0), Emit(VADEvent.SPEECH_STOPPED, 1024)]
+    ]
+    monkeypatch.setattr(completion_turns, "StreamingVAD", ScriptedVAD)
+
+    async def reply() -> AsyncIterator[CompletionStreamChunk]:
+        yield chunk(text="Par")
+        if fails:
+            raise RuntimeError("pipeline failed")
+        else:
+            yield chunk(finish_reason="stop")
+
+    async def transcript() -> AsyncIterator[CompletionStreamChunk]:
+        yield chunk(text="question", finish_reason="stop")
+
+    asyncio.get_running_loop().set_exception_handler(lambda loop, context: None)
+    runtime = completion_runtime([reply, transcript], supports_audio_output=True)
+    async with running_runtime(runtime):
+        await runtime.update({"output_modalities": ["text", "audio"]}, "open")
+        async with sending_session(runtime, set()) as (transport, _):
+            await runtime.append(PCM, 0, None, "append")
+            done = await transport.wait_for_event("response.done")
+            error = await transport.wait_for_event("error")
+            assert runtime.state == "OPEN"
+    assert done["response"]["status_details"]["reason"] == reason
+    assert (error["error"]["code"], error["sglang"]) == (code, {"fatal": False})
+    kinds = [event["type"] for event in transport.sent_events]
+    assert kinds.index("error") < kinds.index("response.done")
 
 
 @pytest.mark.asyncio

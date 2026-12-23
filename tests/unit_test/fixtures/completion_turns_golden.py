@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""What the retired beta conversation connection did in the scenarios of test_completion_turns.py, recorded from it before it was removed: the event trace under neutral names, each pipeline request with its audio as a SHA-1 prefix of the data URI, and the history after the last turn."""
+"""What the retired beta conversation connection did in the scenarios of test_completion_turns.py, recorded from it before it was removed: the event trace under neutral names, each pipeline request with its audio as a SHA-1 prefix of the data URI, and the history after the last turn. The recording left out the error the connection sent before a failed reply's end; those two entries were added from its code."""
 
 GOLDEN = {
     "two_spoken_turns": {
@@ -289,6 +289,7 @@ GOLDEN = {
             ["response_started"],
             ["text_delta", "Par"],
             ["text_finished", "Par"],
+            ["error", "response_generation_failed"],
             ["response_finished", "failed", "error", "Par", False],
             ["transcript", "first", False],
             ["transcript", "first", True],
@@ -297,6 +298,7 @@ GOLDEN = {
             ["response_started"],
             ["text_delta", "Words only"],
             ["text_finished", "Words only"],
+            ["error", "audio_output_missing"],
             [
                 "response_finished",
                 "failed",

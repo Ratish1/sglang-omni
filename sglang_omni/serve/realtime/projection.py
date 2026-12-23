@@ -271,6 +271,7 @@ def project_output(
     elif isinstance(event, TurnFailure):
         return dict(
             type="error",
+            sglang=dict(fatal=event.is_fatal),
             error=dict(type=event.error_type, code=event.code, message=event.message),
         )
     elif isinstance(event, SpeechStarted):
