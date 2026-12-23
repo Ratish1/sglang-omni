@@ -25,6 +25,7 @@ from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import (
     ChunkPayload,
     OutputChunk,
+    ReleaseObserver,
     SessionIdentity,
     SessionLimits,
     TimedChunk,
@@ -136,6 +137,7 @@ class ScriptedPipeline:
         notifies_output_control: bool = False,
         client_output_bytes: int | None = None,
         output_wake: asyncio.Event | None = None,
+        on_release: ReleaseObserver | None = None,
     ) -> SessionIdentity:
         self.outputs.wake = output_wake
         self.opened.append(request)

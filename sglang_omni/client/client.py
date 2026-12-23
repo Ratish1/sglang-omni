@@ -46,6 +46,7 @@ from sglang_omni.proto import OmniRequest, RequestState, StreamMessage
 from sglang_omni.proto.admin import AdminResponse
 from sglang_omni.proto.session import (
     OutputChunk,
+    ReleaseObserver,
     SessionIdentity,
     SessionLimits,
     TimedChunk,
@@ -140,8 +141,9 @@ class Client:
         notifies_output_control: bool = False,
         client_output_bytes: int | None = None,
         output_wake: asyncio.Event | None = None,
+        on_release: ReleaseObserver | None = None,
     ) -> SessionIdentity:
-        """Open the Session the pipeline declares; output_wake is set whenever an output may leave, for a reader that takes with session_output_taker."""
+        """Open the Session the pipeline declares; output_wake is set whenever an output may leave, for a reader that takes with session_output_taker, and on_release sees each output before it waits for that reader."""
         return await self.coordinator.open_session(
             request,
             limits=limits,
@@ -150,6 +152,7 @@ class Client:
             notifies_output_control=notifies_output_control,
             client_output_bytes=client_output_bytes,
             output_wake=output_wake,
+            on_release=on_release,
         )
 
     async def append_session(

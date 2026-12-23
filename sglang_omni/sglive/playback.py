@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from sglang_omni.pipeline.session_delivery import DeliveryPacer
 from sglang_omni.pipeline.types import SessionOutputBudgetError
@@ -20,6 +20,7 @@ from sglang_omni.proto.session import (
 from sglang_omni.proto.streams import (
     AUDIO_FORMATS,
     INTERRUPT,
+    VOICE_UNIT,
     control_type,
     is_presentation_chunk,
     is_reply_report,
@@ -61,8 +62,8 @@ class Playback:
     # The timer that sets output_wake, or releases for a connection, when the first held output of a pacer may leave.
     timer: asyncio.TimerHandle | None = None
     has_connection: bool = False
-    # For a connection: what an output's release does in the Session, given the node and the output; returns the output as the client gets it.
-    publish: Callable[[str, OutputChunk], OutputChunk] | None = None
+    # For a connection: what an output's release does in the Session, given the node and the output; returns what the client gets for it.
+    publish: Callable[[str, OutputChunk], list[OutputChunk]] | None = None
     release_handle: asyncio.Handle | None = None
 
     def release_hold(self, turn: int | None) -> bool:
@@ -152,6 +153,14 @@ class Playback:
             if output.turn == turn and output.format in AUDIO_FORMATS:
                 self.output_bytes -= size
                 self.audio_dropped_turns.add(turn)
+            elif (
+                output.turn == turn
+                and output.format == VOICE_UNIT
+                and output.payload["pcm"]
+            ):
+                self.audio_dropped_turns.add(turn)
+                words = {**output.payload, "pcm": b""}
+                kept.append((replace(output, payload=words), size, name))
             else:
                 kept.append((output, size, name))
         self.unpaced.clear()
@@ -272,7 +281,15 @@ class Playback:
                 pass
             while pacer.unsent:
                 output, size = pacer.unsent.popleft()
-                self.unpaced.append((self.publish(name, output), size, name))
+                self.output_bytes -= size
+                for published in self.publish(name, output):
+                    published_size = (
+                        size
+                        if published.payload is output.payload
+                        else wire_size(published.to_dict())
+                    )
+                    self.output_bytes += published_size
+                    self.unpaced.append((published, published_size, name))
                 has_released = True
         self.wake_after(now, delays_s)
         if has_released:

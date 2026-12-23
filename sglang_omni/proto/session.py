@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Literal, Protocol, TypedDict
@@ -193,6 +193,10 @@ class OutputChunk:
             return msgspec.convert(
                 data, type=cls, strict=True, builtin_types=BUILTIN_TYPES
             )
+
+
+# note (ratish): Sees an output of a Session as it is released to the client's connection, and returns what goes out in its place.
+ReleaseObserver = Callable[[OutputChunk], list[OutputChunk]]
 
 
 def parse_input(entry: str) -> tuple[str, str | None]:

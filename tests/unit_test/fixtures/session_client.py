@@ -13,6 +13,7 @@ from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import (
     ChunkPayload,
     OutputChunk,
+    ReleaseObserver,
     SessionIdentity,
     SessionLimits,
     TimedChunk,
@@ -40,12 +41,21 @@ def start_sender(adapter, sink, wake: asyncio.Event) -> asyncio.Task[None]:
 
 
 class WakingQueue(asyncio.Queue):
-    """A fake session's output: a put also sets the wake its reader opened the session with, as a Session does when an output may leave."""
+    """A fake session's output, released at once: a put shows the output to the observer its reader opened the session with, whose error fails the output, and sets the reader's wake."""
 
     wake: asyncio.Event | None = None
+    on_release: ReleaseObserver | None = None
 
     def put_nowait(self, item) -> None:
-        super().put_nowait(item)
+        if isinstance(item, OutputChunk) and self.on_release is not None:
+            try:
+                released = self.on_release(item)
+            except Exception as error:
+                released = [error]
+        else:
+            released = [item]
+        for output in released:
+            super().put_nowait(output)
         if self.wake is not None:
             self.wake.set()
         else:
@@ -115,8 +125,9 @@ class FakeSessionClient:
         notifies_output_control: bool = False,
         client_output_bytes: int | None = None,
         output_wake: asyncio.Event | None = None,
+        on_release: ReleaseObserver | None = None,
     ) -> SessionIdentity:
-        self.outputs.wake = output_wake
+        self.outputs.wake, self.outputs.on_release = output_wake, on_release
         self.notifies_output_control = notifies_output_control
         self.client_output_bytes = client_output_bytes
         self.loop = asyncio.get_running_loop()

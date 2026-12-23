@@ -4,6 +4,8 @@
 import asyncio
 import base64
 import threading
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Literal
 from unittest.mock import AsyncMock, Mock
@@ -59,6 +61,7 @@ from sglang_omni.serve.realtime.output import (
     TextFinished,
     UnitRead,
 )
+from sglang_omni.serve.realtime.runtime import SessionRuntime
 from sglang_omni.serve.realtime.schema import JsonObject, SessionConfiguration
 from sglang_omni.serve.realtime.types import (
     InteractionAdapter,
@@ -67,6 +70,12 @@ from sglang_omni.serve.realtime.types import (
     Unit,
 )
 from tests.unit_test.fixtures.session_client import FakeSessionClient, start_sender
+from tests.unit_test.fixtures.session_pipeline import wait_until
+from tests.unit_test.serve.test_realtime_duplex_runtime import (
+    GatedWebSocketTransport,
+    running_runtime,
+    sending_session,
+)
 from tests.unit_test.serve.test_realtime_reference_audio import wav_reference
 
 REFERENCE = {"media_type": "audio/wav", "data": wav_reference()}
@@ -1337,3 +1346,123 @@ async def test_partial_audio_preserves_final_delegate_call() -> None:
         ]
     finally:
         await adapter.close()
+
+
+@asynccontextmanager
+async def slow_client(
+    coordinator: StageCoordinator,
+    held_event_type: str,
+    *,
+    finish_mode: Literal["input_end", "natural"] = "input_end",
+    idle_timeout_s: float = 60,
+) -> AsyncIterator[tuple[SessionRuntime, GatedWebSocketTransport]]:
+    """A session whose client stops reading at each event of held_event_type until the test lets it go on."""
+    deployment = build_realtime_deployment(
+        Client(coordinator), MiniCPMODuplexPipelineConfig(model_path="unused")
+    )
+    runtime = SessionRuntime(
+        "minicpm-o",
+        deployment.capabilities,
+        deployment.adapter_factory,
+        replace(deployment.limits, idle_timeout_s=idle_timeout_s),
+    )
+    async with running_runtime(runtime):
+        await runtime.update(
+            {**SESSION_CONFIG, "sglang": {"finish_mode": finish_mode}}, "open"
+        )
+        async with sending_session(runtime, {held_event_type}) as (transport, _):
+            yield runtime, transport
+
+
+async def answer_unit(
+    runtime: SessionRuntime,
+    coordinator: VoiceCoordinator,
+    index: int,
+    turn: int,
+    payload: dict[str, object],
+) -> None:
+    await runtime.append(b"\0\0" * UNIT_SAMPLES, index, None, f"append_{index}")
+    await wait_until(lambda: len(coordinator.appended) > index)
+    coordinator.voice(index, turn, payload)
+    coordinator.done(index)
+    await wait_until(lambda: not runtime.is_unit_in_flight)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "held_event_type",
+    ["response.created", "response.output_audio_transcript.delta"],
+)
+async def test_a_stop_reaches_a_reply_the_client_has_not_read(
+    held_event_type: str,
+) -> None:
+    """A cancel was dropped until the client had read the reply's first unit, so the reply played on; the words already made still reach the client."""
+    coordinator = VoiceCoordinator()
+    async with slow_client(coordinator, held_event_type) as (runtime, transport):
+        await answer_unit(
+            runtime, coordinator, 0, 1, {**voice(HEARD_PCM), "text": "one "}
+        )
+        await asyncio.wait_for(transport.send_started.get(), 5)
+        await answer_unit(
+            runtime, coordinator, 1, 1, {**voice(HEARD_PCM), "text": "two "}
+        )
+        await runtime.cancel()
+        assert coordinator.controlled == [interrupt_of_turn_1(1)]
+        await answer_unit(
+            runtime,
+            coordinator,
+            2,
+            1,
+            {**voice(TAIL_PCM, end_of_turn=True), "text": "three"},
+        )
+        for _ in range(2):
+            transport.send_releases.put_nowait(None)
+        done = await transport.wait_for_event("response.done")
+        said = await transport.wait_for_event("response.output_audio_transcript.done")
+
+    assert done["response"]["status"] == "cancelled"
+    assert done["response"]["status_details"]["reason"] == "interrupted"
+    assert said["transcript"] == "one two "
+
+
+@pytest.mark.asyncio
+async def test_a_stop_after_the_model_ended_the_reply_stops_nothing() -> None:
+    """A cancel that came after the model's end of turn, which a slow client had not read, lost that end, and the next reply went out inside the old response."""
+    coordinator = VoiceCoordinator()
+    held_event_type = "response.output_audio.delta"
+    async with slow_client(coordinator, held_event_type) as (runtime, transport):
+        await answer_unit(runtime, coordinator, 0, 1, voice(HEARD_PCM))
+        await asyncio.wait_for(transport.send_started.get(), 5)
+        await answer_unit(runtime, coordinator, 1, 1, voice(TAIL_PCM, end_of_turn=True))
+        await runtime.cancel()
+        assert coordinator.controlled == []
+        await answer_unit(
+            runtime, coordinator, 2, 2, voice(NEXT_REPLY_PCM, end_of_turn=True)
+        )
+        for _ in range(3):
+            transport.send_releases.put_nowait(None)
+        await transport.wait_for_event("response.done", occurrence=2)
+
+    assert [
+        (event["response"]["id"], event["response"]["status"])
+        for event in transport.sent_events
+        if event["type"] == "response.done"
+    ] == [(FIRST_RESPONSE, "completed"), (SECOND_RESPONSE, "completed")]
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_stops_reading_a_natural_tail_times_out() -> None:
+    """The silent units after the input's end waited for the client to read, which held the idle timeout off for ever."""
+    coordinator = TailCoordinator(end_on_unit=2)
+    async with slow_client(
+        coordinator,
+        "response.output_audio.delta",
+        finish_mode="natural",
+        idle_timeout_s=0.3,
+    ) as (runtime, transport):
+        await runtime.append(b"\0\0" * UNIT_SAMPLES, 0, None, "append_0")
+        await asyncio.wait_for(transport.send_started.get(), 5)
+        await runtime.end("end")
+        await wait_until(lambda: runtime.state == "CLOSED")
+
+    assert runtime.close_reason == "idle_timeout"

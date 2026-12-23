@@ -279,7 +279,6 @@ class SessionBridge(InteractionAdapter):
         self.input_done: asyncio.Future[None] | None = None
         # note (ratish): The units whose input_done the reader has not reached, by the seq of their audio; an image or a control has a seq of its own.
         self.units: dict[int, Unit] = {}
-        self.unit_read = asyncio.Event()
         # The session's next output as the Client hands it over, the events projected from it that the sender has not taken, and the wake the sender waits on.
         self.take_session_output: Callable[[], OutputChunk | None] | None = None
         self.ready_outputs: deque[tuple[OutputEvent, Unit | None]] = deque()
@@ -336,6 +335,7 @@ class SessionBridge(InteractionAdapter):
             ),
             client_output_bytes=self.client_output_bytes,
             output_wake=wake,
+            on_release=self.on_release,
         )
         self.wake = wake
         self.take_session_output = self.client.session_output_taker(
@@ -468,6 +468,10 @@ class SessionBridge(InteractionAdapter):
             pass
         self.params = params
 
+    def on_release(self, output: OutputChunk) -> list[OutputChunk]:
+        """An output of the session, as it is released and before it waits for the client; returns what goes out in its place."""
+        return [output]
+
     def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
         """The session's next output as the event the client reads, with the unit it answers; the connection's sender takes the next only after it sent the last, so the Session's queue is the one in front of the client."""
         while not self.ready_outputs:
@@ -494,7 +498,6 @@ class SessionBridge(InteractionAdapter):
                         for event in self.project(output)
                     )
                 elif (unit := self.units.pop(output.input_seq, None)) is not None:
-                    self.unit_read.set()
                     self.ready_outputs.append((UnitRead(), unit))
                 else:
                     pass
@@ -512,7 +515,6 @@ class SessionBridge(InteractionAdapter):
                 else:
                     pass
                 self.reader_error = exc
-                self.unit_read.set()
                 if self.input_done is not None and not self.input_done.done():
                     self.input_done.set_exception(exc)
                     return None

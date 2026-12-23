@@ -4,6 +4,7 @@
 import json
 import logging
 from array import array
+from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import partial
 from hashlib import sha256
@@ -49,11 +50,15 @@ from sglang_omni.proto.streams import (
     INTERRUPT,
     PCM16,
     PCM16_BYTES_PER_SAMPLE,
+    REPLY_TRUNCATED,
     SESSION_CONTROL,
     TOOL,
     TOOL_CALL,
     TOOL_RESPONSE,
     TRUNCATE,
+    TURN_DONE,
+    TURN_INTERRUPTED,
+    TURN_STARTED,
     AudioPort,
     SessionPorts,
     control_type,
@@ -70,10 +75,10 @@ from sglang_omni.serve.realtime.manager import (
     runtime_limits_for_pipeline,
 )
 from sglang_omni.serve.realtime.output import (
+    AudioDelta,
     FunctionCallFinished,
     OutputEvent,
     ReplyFormat,
-    UnitRead,
 )
 from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
@@ -683,25 +688,25 @@ class DeliveredUnit:
 
 @dataclass(kw_only=True)
 class Reply:
-    """What the client received of the latest reply, and the unit a stop or a truncate keeps it through."""
+    """What the pipeline gave the client of the latest reply, read or not, and the unit a stop or a truncate keeps it through."""
 
-    item_id: str
     turn: int | None
+    start_unit_index: int
     audio_samples: int = 0
     is_open: bool = True
     is_cancelled: bool = False
-    call_count: int = 0
     delivered_units: list[DeliveredUnit] = field(default_factory=list)
     keep_through_unit: int | None = None
     completed_input_unit_index: int | None = None
 
     @property
     def last_delivered_unit(self) -> int:
-        latest = self.delivered_units[-1]
-        if latest.is_partial:
-            return self.played_through_unit(latest.audio_end_ms)
+        if not self.delivered_units:
+            return self.start_unit_index - 1
+        elif self.delivered_units[-1].is_partial:
+            return self.played_through_unit(self.delivered_units[-1].audio_end_ms)
         else:
-            return latest.unit_index
+            return self.delivered_units[-1].unit_index
 
     def played_through_unit(self, audio_end_ms: float) -> int:
         """The last delivered unit whose audio had fully ended at audio_end_ms, so a position inside a unit rounds down; the unit before the first one when none had."""
@@ -713,7 +718,7 @@ class Reply:
         if played_unit_indices:
             return played_unit_indices[-1]
         else:
-            return self.delivered_units[0].unit_index - 1
+            return self.start_unit_index - 1
 
 
 PORTS = SessionPorts(
@@ -749,11 +754,14 @@ def build_session_request(
 
 
 class RealtimeAdapter(SessionBridge):
-    """The bridge with what a native duplex reply needs beside its turns: the record of the units the client received, which a stop and a truncate cut by, the tail after the input's end, the client's answers to the model's calls, and the commit of a chunked unit."""
+    """The bridge with what a native duplex reply needs beside its turns: the record of the units the client was given, which a stop and a truncate cut by, the tail after the input's end, the client's answers to the model's calls, and the commit of a chunked unit."""
 
     def __init__(self, client: Client, config: MiniCPMODuplexPipelineConfig) -> None:
         self.reply: Reply | None = None
         self.unanswered_call_ids: set[str] = set()
+        # The response the latest call belongs to, and its calls so far.
+        self.call_response_id: str | None = None
+        self.call_count = 0
         self.tail_cap_reached = False
         # note (GitWJW): A buffered chunked unit is not committed to the reply until input_done.
         self.commits_units = (
@@ -772,11 +780,20 @@ class RealtimeAdapter(SessionBridge):
         )
         self.projections[(TOOL, TOOL_CALL)] = self.on_tool_call
 
-    def project(self, output: OutputChunk) -> list[OutputEvent]:
+    def on_release(self, output: OutputChunk) -> list[OutputChunk]:
+        """Keep the reply's record as its output arrives, however slowly the client reads. A committed unit waits here for its input_done, so a unit that fails first leaves nothing."""
         if not self.commits_units:
-            return super().project(output)
+            return self.record(output)
+        elif output.kind != "input_done":
+            self.hold_uncommitted(output)
+            return []
         else:
-            pass
+            committed = self.uncommitted_outputs
+            self.uncommitted_outputs, self.uncommitted_bytes = [], 0
+            released = [item for held in committed for item in self.record(held)]
+            return [*released, output]
+
+    def hold_uncommitted(self, output: OutputChunk) -> None:
         size_bytes = len(repr(output.payload).encode())
         if (
             len(self.uncommitted_outputs) >= self.limits.max_output_chunks
@@ -786,144 +803,97 @@ class RealtimeAdapter(SessionBridge):
         else:
             self.uncommitted_outputs.append(output)
             self.uncommitted_bytes += size_bytes
-            return []
 
-    def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
-        """The bridge's output, with a committed unit's output released once the sender has taken the unit's input_done, so a unit that fails first leaves nothing."""
-        produced = super().take_output()
-        if (
-            produced is None
-            or not isinstance(produced[0], UnitRead)
-            or not self.uncommitted_outputs
-        ):
-            return produced
-        else:
-            unit = produced[1]
-            committed = self.uncommitted_outputs
-            self.uncommitted_outputs, self.uncommitted_bytes = [], 0
-            released = [
-                (event, unit)
-                for output in committed
-                for event in super().project(output)
-            ]
-            self.ready_outputs.extendleft(reversed([*released, produced]))
-            return self.ready_outputs.popleft()
-
-    def is_stopped(self, output: OutputChunk) -> bool:
+    def record(self, output: OutputChunk) -> list[OutputChunk]:
+        """Note what an output adds to the latest reply, or that it ends it; a reply the client had stopped ends interrupted, and one the tail's cap ended is truncated."""
         reply = self.reply
-        return (
-            reply is not None
-            and reply.is_open
-            and reply.is_cancelled
-            and output.turn == reply.turn
-        )
-
-    def record_delivered(
-        self, output: OutputChunk, *, audio_samples: int = 0, is_partial: bool
-    ) -> Reply:
-        """Note that the client received output of the unit; a unit vocoded in several chunks ends where its last chunk ends, so a position between its chunks still rounds down to the unit before it."""
-        reply = self.reply
-        if reply is None or not reply.is_open:
-            reply = Reply(item_id=self.response.item_id, turn=output.turn)
-            self.reply = reply
-        else:
-            pass
-        reply.audio_samples += audio_samples
-        delivered_unit = DeliveredUnit(
-            unit_index=output.input_seq,
-            audio_end_ms=samples_to_ms(reply.audio_samples, OUTPUT_SAMPLE_RATE),
-            is_partial=is_partial,
-        )
-        if (
-            reply.delivered_units
-            and reply.delivered_units[-1].unit_index == output.input_seq
-        ):
-            reply.delivered_units[-1] = delivered_unit
-        else:
-            reply.delivered_units.append(delivered_unit)
-        return reply
-
-    def on_voice_unit(self, output: OutputChunk) -> list[OutputEvent]:
-        value = output.payload
-        reply = self.reply
-        if self.is_stopped(output):
+        if output.kind == "input_done":
+            return [output]
+        elif control_type(output) == TURN_STARTED:
+            self.reply = Reply(turn=output.turn, start_unit_index=output.input_seq)
+            return [output]
+        elif reply is None or not reply.is_open or output.turn != reply.turn:
+            return [output]
+        elif control_type(output) == TURN_DONE:
+            reply.is_open = False
+            reply.completed_input_unit_index = output.input_seq
+            if reply.is_cancelled:
+                self.drop_ready_audio(reply.turn)
+                return [replace(output, payload={"type": TURN_INTERRUPTED})]
+            elif self.tail_cap_reached:
+                payload = {"type": TURN_DONE, REPLY_TRUNCATED: True}
+                return [replace(output, payload=payload)]
+            else:
+                return [output]
+        elif reply.is_cancelled:
             # note (ruoyu): The client stopped this reply, so what the pipeline still produces for its turn is not played.
             return []
-        elif value["text"] or value["pcm"]:
-            events = super().on_voice_unit(output)
-            self.record_delivered(
-                output,
-                audio_samples=len(value["pcm"]) // PCM16_BYTES_PER_SAMPLE,
-                is_partial=value["is_partial"],
-            )
-            return events
-        elif (
-            reply is not None
-            and reply.is_open
-            and reply.delivered_units
-            and reply.delivered_units[-1].unit_index == output.input_seq
-            and reply.delivered_units[-1].is_partial
-            and not value["is_partial"]
-        ):
-            reply.delivered_units[-1] = replace(
-                reply.delivered_units[-1], is_partial=False
-            )
-            return []
         else:
-            return []
+            self.record_unit(reply, output)
+            return [output]
+
+    def drop_ready_audio(self, turn: int | None) -> None:
+        """The audio of a stopped reply's unit the sender has begun to send goes with the audio the Session drops."""
+        if self.response_turn == turn:
+            self.ready_outputs = deque(
+                ready
+                for ready in self.ready_outputs
+                if not isinstance(ready[0], AudioDelta)
+            )
+        else:
+            pass
+
+    def record_unit(self, reply: Reply, output: OutputChunk) -> None:
+        """Note that the client was given output of the unit; a unit vocoded in several chunks ends where its last chunk ends, so a position between its chunks still rounds down to the unit before it."""
+        value = output.payload
+        latest = reply.delivered_units[-1] if reply.delivered_units else None
+        is_same_unit = latest is not None and latest.unit_index == output.input_seq
+        # note (cuzmi): A unit that only hands off a task still reached the client, so a stop keeps it in the history the task's result answers.
+        is_call = output.format == TOOL_CALL
+        is_partial = not is_call and value["is_partial"]
+        if is_call or value["text"] or value["pcm"]:
+            if not is_call:
+                reply.audio_samples += len(value["pcm"]) // PCM16_BYTES_PER_SAMPLE
+            else:
+                pass
+            delivered_unit = DeliveredUnit(
+                unit_index=output.input_seq,
+                audio_end_ms=samples_to_ms(reply.audio_samples, OUTPUT_SAMPLE_RATE),
+                is_partial=is_partial,
+            )
+            if is_same_unit:
+                reply.delivered_units[-1] = delivered_unit
+            else:
+                reply.delivered_units.append(delivered_unit)
+        elif is_same_unit and latest.is_partial and not is_partial:
+            reply.delivered_units[-1] = replace(latest, is_partial=False)
+        else:
+            pass
 
     def on_tool_call(self, output: OutputChunk) -> list[OutputEvent]:
         """A task the model hands to the client: a call item of the reply, answered by its call id."""
-        if self.is_stopped(output):
-            return []
-        else:
-            pass
-        # note (cuzmi): A unit that only hands off a task still reached the client, so a stop keeps it in the history the task's result answers.
-        reply = self.record_delivered(output, is_partial=False)
         response_id = self.response.response_id
         assert response_id is not None
+        if self.call_response_id != response_id:
+            self.call_response_id, self.call_count = response_id, 0
+        else:
+            pass
         events: list[OutputEvent] = []
         for call in output.payload["calls"]:
-            reply.call_count += 1
+            self.call_count += 1
             self.unanswered_call_ids.add(call["id"])
             events.append(
                 FunctionCallFinished(
                     response_id,
-                    item_id=f"{response_id}-function-call-{reply.call_count}",
+                    item_id=f"{response_id}-function-call-{self.call_count}",
                     # note (cuzmi): The message is the response's first output item and its calls follow it.
-                    output_index=reply.call_count,
+                    output_index=self.call_count,
                     call_id=call["id"],
                     name=call["name"],
                     arguments=json.dumps(call["arguments"]),
                 )
             )
         return events
-
-    def on_turn_done(self, output: OutputChunk) -> list[OutputEvent]:
-        """The stage ended the turn: cancelled when the client had stopped the reply, incomplete when the tail's cap ended it, otherwise as the stage says."""
-        reply = self.reply
-        if reply is None or not reply.is_open:
-            return super().on_turn_done(output)
-        elif reply.is_cancelled:
-            events = self.finish_response("cancelled", "interrupted", output)
-        elif self.tail_cap_reached:
-            events = self.finish_response("incomplete", "max_output_tokens", output)
-        else:
-            events = super().on_turn_done(output)
-        reply.is_open = False
-        reply.completed_input_unit_index = output.input_seq
-        return events
-
-    async def process_until_read(self, unit: Unit) -> None:
-        """Feed a unit of the tail and wait until the sender has taken its output: the tail goes on by what the reply's record then says."""
-        sequence = self.next_input_sequence
-        await self.process(unit)
-        while sequence in self.units:
-            if self.reader_error is not None:
-                raise self.reader_error
-            else:
-                self.unit_read.clear()
-                await self.unit_read.wait()
 
     async def finish_tail(self, last_unit: Unit, max_tail_units: int) -> None:
         """Feed bounded silence so the reply can end without more client audio."""
@@ -953,7 +923,7 @@ class RealtimeAdapter(SessionBridge):
                 break
             else:
                 pass
-            await self.process_until_read(
+            await self.process(
                 Unit(
                     index=next_unit_index,
                     start_sample=start_sample,
@@ -976,7 +946,7 @@ class RealtimeAdapter(SessionBridge):
             or reply.completed_input_unit_index < last_input_unit_index
         )
         try:
-            await self.process_until_read(
+            await self.process(
                 Unit(
                     index=next_unit_index,
                     start_sample=start_sample,
@@ -1020,7 +990,8 @@ class RealtimeAdapter(SessionBridge):
         reply = self.reply
         if (
             reply is None
-            or reply.item_id != item_id
+            or item_id not in self.item_turns
+            or self.item_turns[item_id] != reply.turn
             or (reply.is_open and not reply.is_cancelled)
         ):
             # note (luojiaxuan): Only the latest reply's units are still in reach of a cut, and an open reply the client has not stopped goes on past any cut.

@@ -31,6 +31,7 @@ from sglang_omni.proto.session import (
     TENTATIVE_BARGE_IN_METADATA_KEY,
     ControlEdge,
     OutputChunk,
+    ReleaseObserver,
     SessionGraph,
     SessionIdentity,
     SessionLimits,
@@ -372,9 +373,13 @@ class SessionGraphRunner(CoordinatorSessions):
         else:
             pass
         if graph.graph.is_route:
-            # note (ratish): A route's client control reaches the stages of its node, all of them or the named ones, in its place among the node's inputs, and an interrupt drops what the playback still holds of its turn.
+            # note (ratish): A route's client control reaches the stages of its node, all of them or the named ones, in its place among the node's inputs, and an interrupt drops what the playback still holds of its turn, not an end that is due for a connection: no reply owner would send another.
             ((name, node),) = graph.nodes.items()
             if control_type(event) == INTERRUPT:
+                if graph.playback.has_connection:
+                    graph.playback.release_to_connection()
+                else:
+                    pass
                 graph.playback.clear_turn(name, event)
             else:
                 pass
@@ -525,8 +530,9 @@ class SessionGraphRunner(CoordinatorSessions):
         notifies_output_control: bool = False,
         client_output_bytes: int | None = None,
         output_wake: asyncio.Event | None = None,
+        on_release: ReleaseObserver | None = None,
     ) -> SessionIdentity:
-        """Open one node session per node, then route between them. output_wake, when the client gives one, is set whenever an output may leave.
+        """Open one node session per node, then route between them. output_wake, when the client gives one, is set whenever an output may leave; on_release then sees each output a paced node releases and returns what goes out in its place.
 
         With notifies_output_control the client's output carries the pause,
         resume and stop of its replies as controls. client_output_bytes is
@@ -617,6 +623,7 @@ class SessionGraphRunner(CoordinatorSessions):
                 else None
             ),
             tentative_barge_in_sources=tentative_barge_in_sources,
+            on_release=on_release,
         )
         runtime.playback.publish = partial(self.publish_to_connection, runtime)
         self.graphs[session_id] = runtime
@@ -1425,22 +1432,22 @@ class SessionGraphRunner(CoordinatorSessions):
 
     def publish_to_connection(
         self, graph: SessionGraphRuntime, name: str, output: OutputChunk
-    ) -> OutputChunk:
-        """Hand over what a pacer released; a failure fails the graph, as in the task of a node's router."""
+    ) -> list[OutputChunk]:
+        """Hand over what a pacer released, or what the connection's observer puts in its place; a failure fails the graph, as in the task of a node's router."""
         graph.drain_wake.set()
-        if output.kind != "data":
-            return output
-        else:
-            pass
         try:
-            return self.hand_over(graph, name, output)
+            outputs = [output] if graph.on_release is None else graph.on_release(output)
+            return [
+                self.hand_over(graph, name, item) if item.kind == "data" else item
+                for item in outputs
+            ]
         except Exception as error:
             logger.warning(
                 f"graph {graph.session_identity.id} node {name} failed", exc_info=error
             )
             graph.error = graph.error or error
             self.begin_graph_close(graph)
-            return output
+            return []
 
     def graph_output_taker(
         self, graph: SessionGraphRuntime
