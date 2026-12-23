@@ -159,8 +159,10 @@ class Playback:
                 and output.payload["pcm"]
             ):
                 self.audio_dropped_turns.add(turn)
-                words = {**output.payload, "pcm": b""}
-                kept.append((replace(output, payload=words), size, name))
+                words = replace(output, payload={**output.payload, "pcm": b""})
+                words_size = wire_size(words.to_dict())
+                self.output_bytes -= size - words_size
+                kept.append((words, words_size, name))
             else:
                 kept.append((output, size, name))
         self.unpaced.clear()

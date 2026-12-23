@@ -21,8 +21,9 @@ from sglang_omni.proto.session import (
     SessionLimits,
     SessionNode,
     TimedChunk,
+    wire_size,
 )
-from sglang_omni.proto.streams import PCM_F32, control_type
+from sglang_omni.proto.streams import PCM_F32, VOICE_UNIT, control_type
 from sglang_omni.serve.realtime.output_buffer import OutputBuffer
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import RuntimeLimits
@@ -229,6 +230,20 @@ async def test_a_held_turn_keeps_its_screen_report_back_while_other_output_passe
     assert playback.take(100.0) is None
     playback.release_hold(1)
     assert playback.take(100.0)[0] is screen
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_unit_keeps_its_words_and_frees_the_budget_of_its_audio():
+    playback = Playback(limits=SessionLimits(), has_connection=True)
+    unit = output(
+        0, 100, {"text": "said", "pcm": bytes(3200), "is_partial": False}, VOICE_UNIT
+    )
+    playback.output_bytes = wire_size(unit.to_dict())
+    playback.unpaced.append((unit, playback.output_bytes, "node"))
+    playback.drop_unsent_audio(1)
+    ((words, size, _),) = playback.unpaced
+    assert words.payload == {"text": "said", "pcm": b"", "is_partial": False}
+    assert playback.output_bytes == size == wire_size(words.to_dict())
 
 
 def test_a_pause_before_first_audio_starts_the_clock_after_resume(pacer):
