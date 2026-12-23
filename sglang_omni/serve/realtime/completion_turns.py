@@ -339,6 +339,11 @@ class CompletionTurnAdapter(InteractionAdapter):
         for event in events:
             self.queue.put(event, None)
 
+    async def send(self, event: OutputEvent) -> None:
+        """Put an event of a turn and wait until it is sent, so a turn is made no faster than its client reads it and a cancel finds the reply open."""
+        self.queue.put(event, None)
+        await self.queue.all_sent.wait()
+
     def absolute_sample(self, sample_offset: int) -> int:
         return self.vad_origin_samples + sample_offset
 
@@ -639,7 +644,7 @@ class CompletionTurnAdapter(InteractionAdapter):
         else:
             pass
         try:
-            self.put([ResponseStarted(response.response_id)])
+            await self.send(ResponseStarted(response.response_id))
             async with self.response_state_lock:
                 self.response_start_pending = False
                 reason = self.pending_response_cancel_reason
@@ -670,21 +675,19 @@ class CompletionTurnAdapter(InteractionAdapter):
                     pass
                 if chunk.text and (chunk.modality == "text" or not response.text_parts):
                     response.text_parts.append(chunk.text)
-                    self.put(
-                        [TextDelta(response.response_id, response.item_id, chunk.text)]
+                    await self.send(
+                        TextDelta(response.response_id, response.item_id, chunk.text)
                     )
                 else:
                     pass
                 if wants_audio and chunk.modality == "audio" and chunk.audio_b64:
                     response.saw_audio = True
-                    self.put(
-                        [
-                            AudioDelta(
-                                response.response_id,
-                                response.item_id,
-                                base64.b64decode(chunk.audio_b64),
-                            )
-                        ]
+                    await self.send(
+                        AudioDelta(
+                            response.response_id,
+                            response.item_id,
+                            base64.b64decode(chunk.audio_b64),
+                        )
                     )
                 else:
                     pass
@@ -705,14 +708,12 @@ class CompletionTurnAdapter(InteractionAdapter):
                     and not response.text_done
                 ):
                     response.text_done = True
-                    self.put(
-                        [
-                            TextFinished(
-                                response.response_id,
-                                response.item_id,
-                                "".join(response.text_parts),
-                            )
-                        ]
+                    await self.send(
+                        TextFinished(
+                            response.response_id,
+                            response.item_id,
+                            "".join(response.text_parts),
+                        )
                     )
                 elif (
                     wants_audio
@@ -722,7 +723,9 @@ class CompletionTurnAdapter(InteractionAdapter):
                     and not response.audio_done
                 ):
                     response.audio_done = True
-                    self.put([AudioFinished(response.response_id, response.item_id)])
+                    await self.send(
+                        AudioFinished(response.response_id, response.item_id)
+                    )
                 else:
                     pass
             response_text = "".join(response.text_parts)
@@ -831,7 +834,7 @@ class CompletionTurnAdapter(InteractionAdapter):
             ):
                 if chunk.modality == "text" and chunk.text:
                     text_parts.append(chunk.text)
-                    self.put([InputTranscription(item_id, chunk.text, False)])
+                    await self.send(InputTranscription(item_id, chunk.text, False))
                 else:
                     pass
                 if chunk.finish_reason is not None:
@@ -839,7 +842,7 @@ class CompletionTurnAdapter(InteractionAdapter):
                 else:
                     pass
             transcript = "".join(text_parts)
-            self.put([InputTranscription(item_id, transcript, True)])
+            await self.send(InputTranscription(item_id, transcript, True))
             return transcript
         finally:
             self.active_request_id = None

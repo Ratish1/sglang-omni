@@ -317,17 +317,20 @@ class OutputEnded(Exception):
 
 
 class OutputQueue:
-    """The outputs an adapter makes while it processes a unit, in order, for its take_output to hand on: called with an event and its unit, and told when a unit's output is complete. wake is the wake its adapter was opened with."""
+    """The outputs an adapter makes, in order, for its take_output to hand on: called with an event and its unit, and told when a unit's output is complete. wake is the wake its adapter was opened with."""
 
     def __init__(self) -> None:
         self.items: deque[tuple[OutputEvent, Unit | None]] = deque()
         self.wake: asyncio.Event | None = None
+        # The reader takes the next output only after it sent the last, so a take that finds none says that all are sent.
+        self.all_sent = asyncio.Event()
 
     async def __call__(self, event: OutputEvent, unit: Unit | None = None) -> None:
         self.put(event, unit)
 
     def put(self, event: OutputEvent, unit: Unit | None) -> None:
         assert self.wake is not None
+        self.all_sent.clear()
         self.items.append((event, unit))
         self.wake.set()
 
@@ -335,7 +338,11 @@ class OutputQueue:
         self.put(UnitRead(), unit)
 
     def take(self) -> tuple[OutputEvent, Unit | None] | None:
-        return self.items.popleft() if self.items else None
+        if self.items:
+            return self.items.popleft()
+        else:
+            self.all_sent.set()
+            return None
 
 
 async def read_outputs(

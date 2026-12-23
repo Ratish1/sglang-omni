@@ -34,6 +34,7 @@ from sglang_omni.serve.realtime.output import (
 from sglang_omni.serve.realtime.runtime import SessionRuntime
 from sglang_omni.serve.realtime.types import ProtocolError, RuntimeLimits, Unit
 from tests.unit_test.fixtures.completion_turns_golden import GOLDEN
+from tests.unit_test.fixtures.realtime_fakes import ReadQueue
 from tests.unit_test.serve.test_realtime_duplex_runtime import (
     running_runtime,
     sending_session,
@@ -111,7 +112,7 @@ def chunk(
 
 def adapter_trace(adapter: CompletionTurnAdapter) -> list[tuple[Any, ...]]:
     trace: list[tuple[Any, ...]] = []
-    for event, _ in adapter.queue.items:
+    for event, _ in adapter.queue.outputs:
         if isinstance(event, SpeechStarted):
             trace.append(("speech_started", event.audio_start_ms))
         elif isinstance(event, SpeechStopped):
@@ -189,6 +190,7 @@ async def run_adapter(
         model_name="qwen3-omni",
         smart_turn_model=None,
     )
+    adapter.queue = ReadQueue()
     await adapter.open("sess", {"output_modalities": list(modalities)}, asyncio.Event())
     sample = 0
 
@@ -423,6 +425,7 @@ async def open_adapter(
         model_name="qwen3-omni",
         smart_turn_model=None,
     )
+    adapter.queue = ReadQueue()
     await adapter.open("sess", {"output_modalities": ["text"]}, asyncio.Event())
     return adapter
 
@@ -431,7 +434,7 @@ def read_position(adapter: CompletionTurnAdapter, unit: Unit) -> int | None:
     return next(
         (
             index
-            for index, (event, owner) in enumerate(adapter.queue.items)
+            for index, (event, owner) in enumerate(adapter.queue.outputs)
             if isinstance(event, UnitRead) and owner is unit
         ),
         None,
@@ -441,7 +444,7 @@ def read_position(adapter: CompletionTurnAdapter, unit: Unit) -> int | None:
 def finished_position(adapter: CompletionTurnAdapter) -> int:
     return next(
         index
-        for index, (event, _) in enumerate(adapter.queue.items)
+        for index, (event, _) in enumerate(adapter.queue.outputs)
         if isinstance(event, ResponseFinished)
     )
 
@@ -506,14 +509,77 @@ async def test_an_utterance_open_at_the_input_end_is_answered(
         ("text_finished", "Answer"),
         ("response_finished", "completed", "stop", "Answer", False),
     ]
-    assert read_position(adapter, last) == len(adapter.queue.items) - 1
+    assert read_position(adapter, last) == len(adapter.queue.outputs) - 1
     await adapter.close()
 
 
+def completion_runtime(
+    streams: list[StreamFactory], *, supports_audio_output: bool
+) -> SessionRuntime:
+    client = RecordingClient(streams)
+    return SessionRuntime(
+        "m",
+        completion_turn_capabilities(
+            supports_audio_output=supports_audio_output, smart_turn_model=None
+        ),
+        lambda: CompletionTurnAdapter(client, model_name="m", smart_turn_model=None),  # type: ignore[arg-type]
+        RuntimeLimits(),
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("has_generation_ended", [False, True])
+async def test_a_cancel_stops_a_reply_the_client_is_still_receiving(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reply was generated whole into a queue without a limit, so a cancel found it finished and a slow client got all its audio."""
+    ScriptedVAD.script = [
+        [Emit(VADEvent.SPEECH_STARTED, 0), Emit(VADEvent.SPEECH_STOPPED, 1024)]
+    ]
+    monkeypatch.setattr(completion_turns, "StreamingVAD", ScriptedVAD)
+    taken_chunks = 0
+
+    async def reply() -> AsyncIterator[CompletionStreamChunk]:
+        nonlocal taken_chunks
+        for _ in range(100):
+            taken_chunks += 1
+            yield chunk(modality="audio")
+        yield chunk(finish_reason="stop")
+
+    async def transcript() -> AsyncIterator[CompletionStreamChunk]:
+        yield chunk(text="question", finish_reason="stop")
+
+    runtime = completion_runtime([reply, transcript], supports_audio_output=True)
+    async with running_runtime(runtime):
+        await runtime.update({"output_modalities": ["text", "audio"]}, "open")
+        async with sending_session(runtime, {"response.output_audio.delta"}) as (
+            transport,
+            _,
+        ):
+            await runtime.append(PCM, 0, None, "append")
+            await asyncio.wait_for(transport.send_started.get(), 5)
+            await asyncio.sleep(0.01)
+            assert taken_chunks == 1
+            await runtime.cancel()
+            transport.send_releases.put_nowait(None)
+            done = await transport.wait_for_event("response.done")
+            events = transport.response_events()
+
+    assert done["response"]["status"] == "cancelled"
+    assert [event["type"] for event in events] == [
+        "response.created",
+        "response.output_audio.delta",
+        "response.output_text.done",
+        "response.output_audio.done",
+        "response.done",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "held_event_type", ["response.output_text.delta", "response.output_text.done"]
+)
 async def test_a_close_ends_the_reply_the_client_is_receiving(
-    monkeypatch: pytest.MonkeyPatch, has_generation_ended: bool
+    monkeypatch: pytest.MonkeyPatch, held_event_type: str
 ) -> None:
     """A reply whose generation had ended lost its response.done when the session closed before the client read it."""
     ScriptedVAD.script = [
@@ -523,36 +589,14 @@ async def test_a_close_ends_the_reply_the_client_is_receiving(
 
     async def reply() -> AsyncIterator[CompletionStreamChunk]:
         yield chunk(text="Answer")
-        if has_generation_ended:
-            yield chunk(finish_reason="stop")
-        else:
-            await asyncio.Event().wait()
+        yield chunk(finish_reason="stop")
 
-    async def transcript() -> AsyncIterator[CompletionStreamChunk]:
-        yield chunk(text="question", finish_reason="stop")
-
-    client = RecordingClient([reply, transcript])
-    adapter = CompletionTurnAdapter(client, model_name="m", smart_turn_model=None)
-    runtime = SessionRuntime(
-        "m",
-        completion_turn_capabilities(
-            supports_audio_output=False, smart_turn_model=None
-        ),
-        lambda: adapter,
-        RuntimeLimits(),
-    )
+    runtime = completion_runtime([reply], supports_audio_output=False)
     async with running_runtime(runtime):
         await runtime.update({}, "open")
-        async with sending_session(runtime, {"response.output_text.delta"}) as (
-            transport,
-            sender,
-        ):
+        async with sending_session(runtime, {held_event_type}) as (transport, sender):
             await runtime.append(PCM, 0, None, "append")
             await asyncio.wait_for(transport.send_started.get(), 5)
-            if has_generation_ended:
-                await settle(adapter, client, 2)
-            else:
-                pass
             await runtime.close("client_closed")
             transport.send_releases.put_nowait(None)
             await asyncio.wait_for(sender, 5)

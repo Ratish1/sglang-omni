@@ -60,6 +60,20 @@ class HealthCoordinator:
         return {"running": self.is_running}
 
 
+class ReadQueue(OutputQueue):
+    """An adapter's outputs with a client that reads each at once; outputs keeps them all."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.wake = asyncio.Event()
+        self.outputs: list[tuple[OutputEvent, Unit | None]] = []
+
+    def put(self, event: OutputEvent, unit: Unit | None) -> None:
+        super().put(event, unit)
+        self.outputs.append(self.items.popleft())
+        self.all_sent.set()
+
+
 @dataclass(kw_only=True)
 class ScriptedAdapter(InteractionAdapter):
     """Records native units and emits a fixed reply while processing each one."""

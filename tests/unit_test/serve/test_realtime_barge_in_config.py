@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
-import asyncio
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -12,6 +11,7 @@ from sglang_omni.serve.realtime.completion_turns import CompletionTurnAdapter
 from sglang_omni.serve.realtime.events import TurnDetection
 from sglang_omni.serve.realtime.negotiation import merge_config
 from sglang_omni.serve.realtime.turn_detector import TurnDetectorBuild
+from tests.unit_test.fixtures.realtime_fakes import ReadQueue
 
 
 class FakeVAD:
@@ -27,7 +27,7 @@ def make_adapter(monkeypatch: pytest.MonkeyPatch) -> CompletionTurnAdapter:
         model_name="qwen3-omni",
         smart_turn_model=None,
     )
-    adapter.queue.wake = asyncio.Event()
+    adapter.queue = ReadQueue()
     return adapter
 
 
