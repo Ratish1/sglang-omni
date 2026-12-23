@@ -979,7 +979,7 @@ async def test_the_session_takes_units_whose_length_is_no_whole_number_of_ms(
     unit_samples: int, first_sample: int
 ) -> None:
     h = Harness(replace(PORTS, input=(AudioPort(PCM16, 24000),)))
-    await h.open()
+    await h.open({"audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}}}})
     for index in range(20):
         start_sample = first_sample + index * unit_samples
         await h.bridge.process(
