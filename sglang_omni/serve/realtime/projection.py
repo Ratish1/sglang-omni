@@ -19,10 +19,12 @@ from sglang_omni.serve.realtime.control import (
     Updated,
 )
 from sglang_omni.serve.realtime.output import (
+    AudioCommitted,
     AudioDelta,
     AudioFinished,
     FunctionCallFinished,
     InputTranscription,
+    ItemTruncated,
     OutputEvent,
     PlaybackControl,
     PluginChunk,
@@ -284,6 +286,15 @@ def project_output(
         return dict(
             type="input_audio_buffer.speech_stopped",
             item_id=event.item_id,
+            audio_end_ms=event.audio_end_ms,
+        )
+    elif isinstance(event, AudioCommitted):
+        return dict(type="input_audio_buffer.committed", item_id=event.item_id)
+    elif isinstance(event, ItemTruncated):
+        return dict(
+            type="conversation.item.truncated",
+            item_id=event.item_id,
+            content_index=0,
             audio_end_ms=event.audio_end_ms,
         )
     elif isinstance(event, PluginChunk):

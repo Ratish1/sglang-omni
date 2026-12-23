@@ -26,9 +26,11 @@ from sglang_omni.serve.realtime.audio_buffer import RealtimeAudioBuffer
 from sglang_omni.serve.realtime.events import TurnDetection, TurnDetectionType
 from sglang_omni.serve.realtime.manager import RealtimeDeployment
 from sglang_omni.serve.realtime.output import (
+    AudioCommitted,
     AudioDelta,
     AudioFinished,
     InputTranscription,
+    ItemTruncated,
     OutputEvent,
     ResponseFinished,
     ResponseStarted,
@@ -388,7 +390,7 @@ class CompletionTurnAdapter(InteractionAdapter):
                 [SpeechStopped(self.utterance_item_id or new_id("item"), timestamp_ms)]
             )
             try:
-                self.commit_utterance(emit.sample_offset)
+                await self.commit_utterance(emit.sample_offset)
             finally:
                 self.speech_idle.set()
         else:
@@ -402,7 +404,7 @@ class CompletionTurnAdapter(InteractionAdapter):
         self.utterance_item_id = None
         self.vad.reset()
 
-    def commit_utterance(self, end_sample_offset: int) -> None:
+    async def commit_utterance(self, end_sample_offset: int) -> None:
         if self.audio_buffer.is_empty():
             return
         else:
@@ -424,6 +426,7 @@ class CompletionTurnAdapter(InteractionAdapter):
         self.buffer_origin_samples += end_byte // 2
         self.utterance_start_byte = None
         self.utterance_item_id = None
+        await self.put([AudioCommitted(item_id)])
         self.response_queue.put_nowait((item_id, payload))
         if self.queue_drainer is None or self.queue_drainer.done():
             self.queue_drainer = asyncio.create_task(self.drain_queue())
@@ -450,7 +453,7 @@ class CompletionTurnAdapter(InteractionAdapter):
             pass
 
     async def truncate(self, item_id: str, audio_end_ms: float) -> None:
-        """A reply still streaming never enters the history; a cancelled one is gone already; one in the history leaves it whole."""
+        """Take a reply out of the history and tell the client: one still streaming never enters it; a cancelled one is gone already; one it holds leaves it whole."""
         if item_id in self.pending_assistant_item_ids:
             self.truncated_assistant_item_ids.add(item_id)
         elif item_id in self.cancelled_assistant_item_ids:
@@ -472,6 +475,7 @@ class CompletionTurnAdapter(InteractionAdapter):
                 )
             else:
                 del self.conversation[item_index]
+        await self.put([ItemTruncated(item_id, audio_end_ms)])
 
     async def cancel_active_response(self, reason: str) -> None:
         async with self.response_state_lock:

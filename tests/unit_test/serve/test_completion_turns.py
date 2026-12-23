@@ -21,9 +21,11 @@ from sglang_omni.serve.realtime.completion_turns import (
     completion_turn_capabilities,
 )
 from sglang_omni.serve.realtime.output import (
+    AudioCommitted,
     AudioDelta,
     AudioFinished,
     InputTranscription,
+    ItemTruncated,
     ResponseFinished,
     ResponseStarted,
     SpeechStarted,
@@ -118,6 +120,10 @@ def adapter_trace(adapter: CompletionTurnAdapter) -> list[tuple[Any, ...]]:
             trace.append(("speech_started", event.audio_start_ms))
         elif isinstance(event, SpeechStopped):
             trace.append(("speech_stopped", event.audio_end_ms))
+        elif isinstance(event, AudioCommitted):
+            trace.append(("committed",))
+        elif isinstance(event, ItemTruncated):
+            trace.append(("truncated", event.audio_end_ms))
         elif isinstance(event, ResponseStarted):
             trace.append(("response_started",))
         elif isinstance(event, TextDelta):
@@ -485,9 +491,10 @@ async def test_an_utterance_open_at_the_input_end_is_answered(
     await adapter.process(Unit(0, 0, PCM, 1024))
     last = Unit(1, 1024, b"", 0, eos=True)
     await adapter.process(last)
-    assert adapter_trace(adapter)[:6] == [
+    assert adapter_trace(adapter)[:7] == [
         ("speech_started", 0),
         ("speech_stopped", 64),
+        ("committed",),
         ("response_started",),
         ("text_delta", "Answer"),
         ("text_finished", "Answer"),
@@ -583,6 +590,47 @@ async def test_a_detector_change_tells_the_client_its_open_utterance_is_gone(
     cleared = kinds.index("input_audio_buffer.cleared")
     assert kinds[cleared + 1 :].count("session.updated") == 2
     assert transport.sent_events[cleared]["client_event_id"] == "louder"
+
+
+@pytest.mark.asyncio
+async def test_a_client_hears_which_speech_became_a_turn_and_that_its_truncate_was_done(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client counted a turn at every stop of the speech, also at one that left no audio to answer, and waited for the answer to its truncate."""
+    ScriptedVAD.script = [
+        [
+            *(Emit(VADEvent.SPEECH_STARTED, 512), Emit(VADEvent.SPEECH_STOPPED, 512)),
+            *(Emit(VADEvent.SPEECH_STARTED, 512), Emit(VADEvent.SPEECH_STOPPED, 1024)),
+        ]
+    ]
+    monkeypatch.setattr(completion_turns, "StreamingVAD", ScriptedVAD)
+
+    async def reply() -> AsyncIterator[CompletionStreamChunk]:
+        yield chunk(modality="audio")
+        yield chunk(text="Answer", finish_reason="stop")
+
+    async def transcript() -> AsyncIterator[CompletionStreamChunk]:
+        yield chunk(text="question", finish_reason="stop")
+
+    runtime = completion_runtime([reply, transcript], supports_audio_output=True)
+    async with running_runtime(runtime):
+        await runtime.update({"output_modalities": ["text", "audio"]}, "open")
+        async with sending_session(runtime, set()) as (transport, _):
+            await runtime.append(PCM, 0, None, "append")
+            done = await transport.wait_for_event("response.done")
+            item_id = done["response"]["output"][0]["id"]
+            await runtime.truncate(item_id, 120.0)
+            truncated = await transport.wait_for_event("conversation.item.truncated")
+    stopped, committed = (
+        [event["item_id"] for event in transport.sent_events if event["type"] == name]
+        for name in (
+            "input_audio_buffer.speech_stopped",
+            "input_audio_buffer.committed",
+        )
+    )
+    assert len(stopped) == 2 and committed == stopped[1:]
+    assert (truncated["item_id"], truncated["content_index"]) == (item_id, 0)
+    assert truncated["audio_end_ms"] == 120.0
 
 
 @pytest.mark.asyncio

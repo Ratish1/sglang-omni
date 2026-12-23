@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""What the retired beta conversation connection did in the scenarios of test_completion_turns.py, recorded from it before it was removed: the event trace under neutral names, each pipeline request with its audio as a SHA-1 prefix of the data URI, and the history after the last turn. The recording left out the error the connection sent before a failed reply's end; those two entries were added from its code."""
+"""What the retired beta conversation connection did in the scenarios of test_completion_turns.py, recorded from it before it was removed: the event trace under neutral names, each pipeline request with its audio as a SHA-1 prefix of the data URI, and the history after the last turn. The recording left out what the connection sent when it took an utterance, when it had truncated a reply and before a failed reply's end; those entries were added from its code."""
 
 GOLDEN = {
     "two_spoken_turns": {
         "trace": [
             ["speech_started", 16],
             ["speech_stopped", 96],
+            ["committed"],
             ["response_started"],
             ["text_delta", "Hello"],
             ["audio_delta", "01020304"],
@@ -18,6 +19,7 @@ GOLDEN = {
             ["transcript", "hi", True],
             ["speech_started", 144],
             ["speech_stopped", 240],
+            ["committed"],
             ["response_started"],
             ["text_delta", "Again"],
             ["audio_delta", "01020304"],
@@ -150,6 +152,7 @@ GOLDEN = {
         "trace": [
             ["speech_started", 0],
             ["speech_stopped", 64],
+            ["committed"],
             ["response_started"],
             ["text_delta", "Long"],
             ["audio_delta", "01020304"],
@@ -160,6 +163,7 @@ GOLDEN = {
             ["transcript", "first", False],
             ["transcript", "first", True],
             ["speech_stopped", 128],
+            ["committed"],
             ["response_started"],
             ["text_delta", "Short"],
             ["text_finished", "Short"],
@@ -168,6 +172,7 @@ GOLDEN = {
             ["response_finished", "completed", "stop", "Short", True],
             ["transcript", "second", False],
             ["transcript", "second", True],
+            ["truncated", 120.0],
         ],
         "requests": [
             [
@@ -286,6 +291,7 @@ GOLDEN = {
         "trace": [
             ["speech_started", 0],
             ["speech_stopped", 64],
+            ["committed"],
             ["response_started"],
             ["text_delta", "Par"],
             ["text_finished", "Par"],
@@ -295,6 +301,7 @@ GOLDEN = {
             ["transcript", "first", True],
             ["speech_started", 68],
             ["speech_stopped", 128],
+            ["committed"],
             ["response_started"],
             ["text_delta", "Words only"],
             ["text_finished", "Words only"],
@@ -426,6 +433,7 @@ GOLDEN = {
         "trace": [
             ["speech_started", 0],
             ["speech_stopped", 64],
+            ["committed"],
             ["response_started"],
             ["text_delta", "Plain"],
             ["text_delta", " text"],

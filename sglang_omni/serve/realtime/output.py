@@ -119,6 +119,21 @@ class SpeechStopped:
 
 
 @dataclass(frozen=True)
+class AudioCommitted:
+    """An utterance became the user's turn; one whose end the detector heard without any audio left to answer does not."""
+
+    item_id: str
+
+
+@dataclass(frozen=True)
+class ItemTruncated:
+    """The history no longer holds a reply item past the audio the client played."""
+
+    item_id: str
+    audio_end_ms: float
+
+
+@dataclass(frozen=True)
 class PluginChunk:
     """A published chunk of a plugin format, one the realtime protocol does not interpret, sent as the Session produced it."""
 
@@ -165,6 +180,8 @@ OutputEvent = (
     | TurnFailure
     | SpeechStarted
     | SpeechStopped
+    | AudioCommitted
+    | ItemTruncated
     | PluginChunk
     | InputTranscription
 )
