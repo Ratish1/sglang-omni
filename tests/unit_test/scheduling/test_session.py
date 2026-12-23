@@ -1609,8 +1609,10 @@ def test_cancelling_a_retracted_unit_takes_it_out_of_the_native_history(
         assert freed == [(0, history_token_count + 4)]
 
 
-def test_cancelling_a_retracted_first_unit_starts_the_native_session_again() -> None:
-    """A session's first unit, committed by SGLang's retraction and then cancelled, leaves no history: the native session starts again, its KV row goes free, and the next unit's prompt is only its own ids."""
+def retracted_first_unit_bridge() -> (
+    tuple[ARSessionBridge, SessionUnit, StreamingSession, list[tuple[int, int]], int]
+):
+    """Queue a session's first unit again after SGLang's retraction committed it, over SGLang's own session controller; returns the bridge, the unit, the streaming session, the freed KV ranges and the length of the unit's KV row."""
     freed: list[tuple[int, int]] = []
     cache = SimpleNamespace(
         page_size=1,
@@ -1669,13 +1671,61 @@ def test_cancelling_a_retracted_first_unit_starts_the_native_session_again() -> 
     bridge.sessions[identity.id] = BridgeSession(session_identity=identity, unit=unit)
     bridge.units_by_request_id[unit.request_id] = unit
 
+    return bridge, unit, streaming, freed, row_length
+
+
+def test_cancelling_a_retracted_first_unit_starts_the_native_session_again() -> None:
+    """A session's first unit, committed by SGLang's retraction and then cancelled, leaves no history: the native session starts again, its KV row goes free, and the next unit's prompt is only its own ids."""
+    bridge, unit, streaming, freed, row_length = retracted_first_unit_bridge()
+
     bridge.cancel(unit.request_id)
     second, match = next_real_unit_after_draft(bridge, unit, streaming)
 
     assert list(second.origin_input_ids) == THIRD_UNIT_IDS
     assert match is None
-    assert NATIVE_SESSION_ID not in cache.session_records()
+    assert NATIVE_SESSION_ID not in streaming.slots
     assert freed == [(0, row_length)]
+
+
+def test_cancelling_an_opening_unit_closes_its_session() -> None:
+    """The unit a session opens with acknowledges the open, so a cancel of it leaves no session behind: the native session and its KV row go with it."""
+    bridge, unit, streaming, freed, row_length = retracted_first_unit_bridge()
+    unit.is_opening = True
+
+    bridge.cancel(unit.request_id)
+
+    assert bridge.sessions == {}
+    assert bridge.bridge_scheduler.session_controller.get(NATIVE_SESSION_ID) is None
+    assert streaming.slots == {}
+    assert freed == [(0, row_length)]
+
+
+def test_cancelling_a_continuation_unit_drops_the_append_behind_it() -> None:
+    """A unit whose result already left goes on decoding while the next append waits for it. A cancel takes the unit back out of the history and aborts the append that waited, so the unit after them extends the history before both and reuses its KV."""
+    bridge, unit, streaming, freed, history_token_count = running_unit_bridge()
+    deferred_request_payloads: dict[str, StagePayload] = {}
+
+    def abort(request_id: str) -> None:
+        deferred_request_payloads.pop(request_id, None)
+
+    bridge.bridge_scheduler.deferred_request_payloads = deferred_request_payloads
+    bridge.bridge_scheduler.abort.side_effect = abort
+    unit.is_continuation = True
+    bridge.defer_append(unit, StagePayload("unit-3", OmniRequest(None), {}))
+
+    bridge.cancel(unit.request_id)
+    third, match = next_real_unit_after_draft(bridge, unit, streaming)
+
+    assert deferred_request_payloads == {}
+    assert list(third.origin_input_ids) == [
+        *FIRST_UNIT_IDS,
+        *FIRST_UNIT_OUTPUT_IDS,
+        *SECOND_UNIT_IDS,
+        *SECOND_UNIT_OUTPUT_IDS,
+        *THIRD_UNIT_IDS,
+    ]
+    assert match is not None
+    assert match.device_prefix_len == history_token_count
 
 
 def next_real_unit_after_draft(
