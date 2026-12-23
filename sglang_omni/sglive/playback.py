@@ -152,8 +152,8 @@ class Playback:
             pass
 
     def is_full(self) -> bool:
-        """Whether unpaced holds max_output_chunks outputs; a bound of 0 sets none."""
-        return 0 < self.limits.max_output_chunks <= len(self.unpaced)
+        """Whether unpaced holds max_output_chunks outputs."""
+        return self.limits.max_output_chunks <= len(self.unpaced)
 
     def take(self, now: float) -> tuple[OutputChunk, int, str] | None:
         """The next output for the client and its budgeted bytes and node: a notice first, then unpaced output, then what a pacer released, in node order; a pacer whose released output is all taken releases at now when its queue changed or its first held output is due; None when nothing may leave."""

@@ -763,8 +763,7 @@ class SessionGraphRunner(CoordinatorSessions):
     def is_output_full(self, graph: SessionGraphRuntime, confirmations: int) -> bool:
         """Whether the confirmations an append makes at once find no room among the unpaced outputs the client has yet to take."""
         return (
-            graph.playback.limits.max_output_chunks > 0
-            and len(graph.playback.unpaced) + confirmations
+            len(graph.playback.unpaced) + confirmations
             > graph.playback.limits.max_output_chunks
         )
 
@@ -975,8 +974,8 @@ class SessionGraphRunner(CoordinatorSessions):
     def publish_route_output(
         self, graph: SessionGraphRuntime, name: str, output: OutputChunk, size: int
     ) -> None:
-        """Hand a route's node output to the client's playback as the node made it: a confirmation closes its client input, and a reply chunk is dropped when its turn was interrupted. Outputs no reader has taken count against the playback's max_output_chunks; a bound of 0 sets none."""
-        if 0 < graph.playback.limits.max_output_chunks <= graph.playback.unread_outputs:
+        """Hand a route's node output to the client's playback as the node made it: a confirmation closes its client input, and a reply chunk is dropped when its turn was interrupted. Outputs no reader has taken count against the playback's max_output_chunks."""
+        if graph.playback.limits.max_output_chunks <= graph.playback.unread_outputs:
             raise SessionOutputBudgetError()
         else:
             graph.playback.unread_outputs += 1
