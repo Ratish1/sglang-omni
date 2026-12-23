@@ -645,6 +645,23 @@ async def test_a_client_that_asks_for_manual_turns_is_refused(
 
 
 @pytest.mark.asyncio
+async def test_a_waiting_update_changes_no_setting_before_it_is_granted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A queued reply that started while an update waited for the detector made audio the connection had not been granted, which it then dropped."""
+    adapter = await open_adapter(monkeypatch, [])
+    async with adapter.input_lock:
+        updating = asyncio.create_task(
+            adapter.update({"output_modalities": ["text", "audio"]})
+        )
+        await asyncio.sleep(0.01)
+        assert adapter.output_modalities == ("text",)
+    await updating
+    assert adapter.output_modalities == ("text", "audio")
+    await adapter.close()
+
+
+@pytest.mark.asyncio
 async def test_a_reply_past_the_text_limit_closes_the_session_under_its_own_code(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

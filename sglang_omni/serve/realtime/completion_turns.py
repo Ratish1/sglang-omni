@@ -276,11 +276,12 @@ class CompletionTurnAdapter(InteractionAdapter):
                     "session.audio.input.turn_detection",
                 ) from exc
         sampling = config.get("sglang", {}).get("sampling") or {}
-        self.instructions = config.get("instructions") or DEFAULT_INSTRUCTIONS
-        self.output_modalities = tuple(config.get("output_modalities") or ("text",))
-        self.temperature = sampling.get("temperature", DEFAULT_TEMPERATURE)
-        self.max_new_tokens = sampling.get("max_new_tokens")
         async with self.input_lock:
+            # note (ratish): Nothing is awaited from here until the runtime grants the settings, so no reply starts under settings the client was not granted.
+            self.instructions = config.get("instructions") or DEFAULT_INSTRUCTIONS
+            self.output_modalities = tuple(config.get("output_modalities") or ("text",))
+            self.temperature = sampling.get("temperature", DEFAULT_TEMPERATURE)
+            self.max_new_tokens = sampling.get("max_new_tokens")
             has_dropped_audio = replacement_vad is not None and (
                 not self.audio_buffer.is_empty() or self.utterance_item_id is not None
             )
