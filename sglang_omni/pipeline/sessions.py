@@ -1052,8 +1052,9 @@ class CoordinatorSessions:
 
             def emit_operation_output(message: StreamMessage) -> None:
                 # Note (Junnan Li): A read's chunk belongs to the latest input the session accepted.
+                accepted_inputs = session.next_input + session.inbox.admitted
                 input_seq = (
-                    chunk.seq if chunk is not None else max(session.next_input - 1, 0)
+                    chunk.seq if chunk is not None else max(accepted_inputs - 1, 0)
                 )
                 try:
                     self.emit_session_output(

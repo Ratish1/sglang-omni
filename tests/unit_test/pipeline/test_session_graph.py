@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator
 from dataclasses import replace
 from multiprocessing.queues import Queue
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -762,6 +763,7 @@ class RouteRunner(SessionGraphRunner):
     def __init__(self, early_output: TimedChunk | None = None) -> None:
         super().__init__()
         self.early_output = early_output
+        self.replica_topology = SimpleNamespace(logical_name=lambda owner: owner)
 
     async def open_route(
         self, request, *, stages, limits, session_id, begins_at_entry_stage
@@ -779,6 +781,9 @@ class RouteRunner(SessionGraphRunner):
         else:
             pass
         return session.session_identity
+
+    async def submit_request(self, *args: object, **kwargs: object) -> None:
+        pass
 
     def begin_graph_close(self, graph: SessionGraphRuntime) -> None:
         graph.is_closing = True
@@ -834,6 +839,19 @@ async def test_a_route_that_closes_gives_its_client_no_more_output():
     runner.begin_session_close(session)
     assert runner.take_graph_output(graph) is None
     assert graph.is_closing and graph.playback.output_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_what_a_stage_sends_by_itself_belongs_to_the_latest_input_the_route_took():
+    """It named the last input the stage had been given, so a reply's end fell to a unit before those that waited."""
+    runner = RouteRunner()
+    graph, session = await open_test_route(runner)
+    read_request = await runner.submit_session_operation(session, "read")
+    for seq in range(3):
+        runner.append_graph(graph, TimedChunk(AUDIO, seq * 20, 20, seq, b"pcm"))
+    read_output = SimpleNamespace(chunk=text_output("by itself").to_dict())
+    runner.session_stream_handlers[read_request](read_output)
+    assert runner.take_graph_output(graph).input_seq == 2
 
 
 @pytest.mark.asyncio
