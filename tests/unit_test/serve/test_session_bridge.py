@@ -12,6 +12,7 @@ from sglang_omni.admission import QueueFullError
 from sglang_omni.config.manager import ConfigManager
 from sglang_omni.models.qwen3_omni.session_node import SESSION_PORTS as QWEN3_OMNI_PORTS
 from sglang_omni.models.streaming_cascade.config import StreamingCascadePipelineConfig
+from sglang_omni.pipeline.sessions import check_timing
 from sglang_omni.pipeline.types import SessionIdleTimeoutError, SessionOutputBudgetError
 from sglang_omni.profiler.duplex_events import SessionUnitReadyObservation
 from sglang_omni.proto.session import DEFAULT_IDLE_TIMEOUT_S, OutputChunk, SessionLimits
@@ -965,6 +966,32 @@ async def test_a_unit_s_camera_frames_are_appended_before_its_audio_at_its_time(
         (AUDIO, PCM16, 200.0, 200.0, 3),
     ]
     assert tuple(c.payload for c in h.client.appended[1:3]) == frames
+    await h.bridge.close()
+
+
+@pytest.mark.parametrize(
+    ("unit_samples", "first_sample"),
+    [(3200, 0), (1920, 9601)],
+    ids=["haru_frames", "after_a_clear_inside_a_unit"],
+)
+@pytest.mark.asyncio
+async def test_the_session_takes_units_whose_length_is_no_whole_number_of_ms(
+    unit_samples: int, first_sample: int
+) -> None:
+    h = Harness(replace(PORTS, input=(AudioPort(PCM16, 24000),)))
+    await h.open()
+    for index in range(20):
+        start_sample = first_sample + index * unit_samples
+        await h.bridge.process(
+            Unit(index, start_sample, bytes(2 * unit_samples), unit_samples)
+        )
+    modality_end_ms: dict[str, float] = {}
+    for chunk in h.client.appended:
+        check_timing(chunk, modality_end_ms)
+        modality_end_ms[chunk.modality] = chunk.t_start_ms + chunk.duration_ms
+    assert modality_end_ms[AUDIO] == pytest.approx(
+        (first_sample + 20 * unit_samples) / 24
+    )
     await h.bridge.close()
 
 

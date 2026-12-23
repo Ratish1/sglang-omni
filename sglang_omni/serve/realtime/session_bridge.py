@@ -361,7 +361,8 @@ class SessionBridge(InteractionAdapter):
             pass
         rate = self.ports.audio_input.sample_rate_hz
         t_ms = samples_to_ms(unit.start_sample, rate)
-        duration_ms = samples_to_ms(unit.real_samples, rate)
+        # note (ratish): The Session adds the duration back to the start, and a duration taken from the unit's own samples rounds apart from the next unit's start.
+        duration_ms = samples_to_ms(unit.start_sample + unit.real_samples, rate) - t_ms
         self.input_done = asyncio.get_running_loop().create_future()
         try:
             async with self.append_lock:
