@@ -628,6 +628,23 @@ async def test_a_failed_reply_tells_the_client_why_and_the_session_goes_on(
 
 
 @pytest.mark.asyncio
+async def test_a_client_that_asks_for_manual_turns_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The session echoed no detector while its detector went on ending turns, and the next partial update put the default detector in its place."""
+    monkeypatch.setattr(completion_turns, "StreamingVAD", ScriptedVAD)
+    runtime = completion_runtime([], supports_audio_output=False)
+    async with running_runtime(runtime):
+        await runtime.update({}, "open")
+        with pytest.raises(ProtocolError) as error:
+            await runtime.update(
+                {"audio": {"input": {"turn_detection": None}}}, "manual"
+            )
+        assert "turn_detection" not in runtime.config["audio"]["input"]
+    assert error.value.code == "not_applicable"
+
+
+@pytest.mark.asyncio
 async def test_a_reply_past_the_text_limit_closes_the_session_under_its_own_code(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

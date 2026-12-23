@@ -229,12 +229,17 @@ class CompletionTurnAdapter(InteractionAdapter):
 
     async def update(self, config: SessionConfiguration) -> bool:
         """Apply the negotiated settings; a turn detector that cannot be built rejects the update before any setting changes, and one that replaces another starts without the audio no turn took."""
-        turn_detection_config = (
-            config.get("audio", {}).get("input", {}).get("turn_detection")
-        )
+        input_config = config.get("audio", {}).get("input", {})
+        turn_detection_config = input_config.get("turn_detection")
         candidate = self.turn_detection
         replacement_vad: TurnDetector | None = None
-        if turn_detection_config is None:
+        if "turn_detection" in input_config and turn_detection_config is None:
+            raise ProtocolError(
+                "not_applicable",
+                "this session ends turns by its detector, and manual turns are not granted",
+                "session.audio.input.turn_detection",
+            )
+        elif turn_detection_config is None:
             pass
         else:
             try:
