@@ -1433,11 +1433,15 @@ class SessionGraphRunner(CoordinatorSessions):
                 unclosed[name] = exc
             graph.error = graph.error or node.error
         if unclosed:
-            graph.cleanup_error = RuntimeError(
-                f"graph nodes {sorted(unclosed)} did not close: {unclosed}"
-            )
-            graph.cleanup_error.__cause__ = next(iter(unclosed.values()))
-            graph.error = graph.error or next(iter(unclosed.values()))
+            first_error = next(iter(unclosed.values()))
+            if graph.graph.is_route:
+                graph.cleanup_error = first_error
+            else:
+                graph.cleanup_error = RuntimeError(
+                    f"graph nodes {sorted(unclosed)} did not close: {unclosed}"
+                )
+                graph.cleanup_error.__cause__ = first_error
+            graph.error = graph.error or first_error
         else:
             pass
         await self.stop_graph_tasks(graph, graph.tasks)

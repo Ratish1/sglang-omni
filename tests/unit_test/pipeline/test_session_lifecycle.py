@@ -84,7 +84,7 @@ async def test_unconfirmed_owner_release_blocks_new_sessions(linear_pair):
         stages=["source", "sink"],
         session_id="held",
     )
-    with pytest.raises(RuntimeError, match="cleanup incomplete"):
+    with pytest.raises(RuntimeError, match="^session cleanup incomplete; capacity"):
         await coordinator.close_session(session_identity)
     assert coordinator.sessions["held"].cleanup_error is not None
     with pytest.raises(ValueError, match="unavailable owner"):
