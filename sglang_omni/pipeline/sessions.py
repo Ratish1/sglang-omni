@@ -1196,7 +1196,8 @@ class CoordinatorSessions:
         session.output_wake.set()
         graph = session.conversation
         if graph is not None and graph.graph.is_route:
-            # note (ratish): A route closes with its node, so the conversation takes no more input from here on; a larger graph learns of a node's end from the node's router.
+            # note (ratish): A route closes with its node, so from here on its client gets no more output and the conversation takes no more input; a larger graph learns of a node's end from the node's router.
+            graph.playback.clear()
             self.begin_graph_close(graph)
         else:
             pass

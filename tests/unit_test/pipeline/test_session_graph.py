@@ -780,6 +780,9 @@ class RouteRunner(SessionGraphRunner):
             pass
         return session.session_identity
 
+    def begin_graph_close(self, graph: SessionGraphRuntime) -> None:
+        graph.is_closing = True
+
     def emit(self, session: Session, chunk: TimedChunk) -> None:
         self.emit_session_output(session, "read", 0, chunk)
 
@@ -818,6 +821,19 @@ async def test_a_route_counts_what_its_stage_sent_since_the_reader_last_emptied_
         runner.emit(session, text_output("five"))
     assert runner.take_graph_output(graph).payload == {"text": "three"}
     runner.emit(session, text_output("six"))
+
+
+@pytest.mark.asyncio
+async def test_a_route_that_closes_gives_its_client_no_more_output():
+    """A client that was behind still got what was due while its session closed."""
+    runner = RouteRunner()
+    graph, session = await open_test_route(runner)
+    for text in ("one", "two"):
+        runner.emit(session, text_output(text))
+    assert runner.take_graph_output(graph).payload == {"text": "one"}
+    runner.begin_session_close(session)
+    assert runner.take_graph_output(graph) is None
+    assert graph.is_closing and graph.playback.output_bytes == 0
 
 
 @pytest.mark.asyncio

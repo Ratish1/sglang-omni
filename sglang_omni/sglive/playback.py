@@ -236,14 +236,17 @@ class Playback:
         await self.output_wake.wait()
         self.output_wake.clear()
 
-    def close(self) -> None:
-        # Note (Junnan Li): Close fences output like a route close; queued data is dropped.
+    def clear(self) -> None:
         self.unpaced.clear()
         for pacer in self.pacers.values():
             pacer.clear()
         self.held_turn = None
         self.notices.clear()
         self.output_bytes = 0
+
+    def close(self) -> None:
+        # Note (Junnan Li): Close fences output like a route close; queued data is dropped.
+        self.clear()
         self.is_closed = True
         if self.timer is not None:
             self.timer.cancel()
