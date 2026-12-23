@@ -4,7 +4,6 @@
 import json
 import logging
 from array import array
-from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import partial
 from hashlib import sha256
@@ -75,7 +74,6 @@ from sglang_omni.serve.realtime.manager import (
     runtime_limits_for_pipeline,
 )
 from sglang_omni.serve.realtime.output import (
-    AudioDelta,
     FunctionCallFinished,
     OutputEvent,
     ReplyFormat,
@@ -818,8 +816,9 @@ class RealtimeAdapter(SessionBridge):
             reply.is_open = False
             reply.completed_input_unit_index = output.input_seq
             if reply.is_cancelled:
-                self.drop_ready_audio(reply.turn)
-                return [replace(output, payload={"type": TURN_INTERRUPTED})]
+                return super().on_release(
+                    replace(output, payload={"type": TURN_INTERRUPTED})
+                )
             elif self.tail_cap_reached:
                 payload = {"type": TURN_DONE, REPLY_TRUNCATED: True}
                 return [replace(output, payload=payload)]
@@ -831,17 +830,6 @@ class RealtimeAdapter(SessionBridge):
         else:
             self.record_unit(reply, output)
             return [output]
-
-    def drop_ready_audio(self, turn: int | None) -> None:
-        """The audio of a stopped reply's unit the sender has begun to send goes with the audio the Session drops."""
-        if self.response_turn == turn:
-            self.ready_outputs = deque(
-                ready
-                for ready in self.ready_outputs
-                if not isinstance(ready[0], AudioDelta)
-            )
-        else:
-            pass
 
     def record_unit(self, reply: Reply, output: OutputChunk) -> None:
         """Note that the client was given output of the unit; a unit vocoded in several chunks ends where its last chunk ends, so a position between its chunks still rounds down to the unit before it."""

@@ -688,6 +688,22 @@ async def test_runtime_updates_cancel_and_truncate_reach_the_session_client():
 
 
 @pytest.mark.asyncio
+async def test_a_stopped_reply_sends_no_audio_the_sender_had_only_taken():
+    """The audio that opened a response waited behind response.created, and a stop then let it out."""
+    h = Harness()
+    await h.bridge.open("rt", CONFIG, asyncio.Event())
+    h.client.emit(AUDIO, PCM_F32, np.zeros(2, dtype="<f4").tobytes(), turn=1)
+    assert h.bridge.take_output() == (ResponseStarted("resp_0"), None)
+    h.client.control(TURN_INTERRUPTED, turn=1)
+    assert [event for event, _ in iter(h.bridge.take_output, None)] == [
+        TextFinished("resp_0", "item_0", ""),
+        AudioFinished("resp_0", "item_0"),
+        ResponseFinished("resp_0", "item_0", "", True, "cancelled", "interrupted"),
+    ]
+    await h.bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_a_cancel_or_truncate_the_session_does_not_grant_is_refused_and_reaches_no_stage():
     """A session whose model declares neither command answers both with not_supported and stays open, with nothing sent to its stages."""
     h = Harness(NATIVE_PORTS)

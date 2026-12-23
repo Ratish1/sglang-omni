@@ -61,9 +61,11 @@ from sglang_omni.proto.streams import (
     YIELD_OUTPUT,
     ImagePort,
     SessionPorts,
+    control_type,
 )
 from sglang_omni.serve.realtime.constants import CLOSE_REASON_INTERNAL
 from sglang_omni.serve.realtime.output import (
+    AudioDelta,
     InputTranscription,
     OutputEvent,
     PlaybackControl,
@@ -469,7 +471,18 @@ class SessionBridge(InteractionAdapter):
         self.params = params
 
     def on_release(self, output: OutputChunk) -> list[OutputChunk]:
-        """An output of the session, as it is released and before it waits for the client; returns what goes out in its place."""
+        """An output of the session, as it is released and before it waits for the client; returns what goes out in its place. The end of a stopped reply also drops the reply's audio the sender has taken and not sent, as the Session drops what it still holds."""
+        if (
+            control_type(output) == TURN_INTERRUPTED
+            and output.turn == self.response_turn
+        ):
+            self.ready_outputs = deque(
+                ready
+                for ready in self.ready_outputs
+                if not isinstance(ready[0], AudioDelta)
+            )
+        else:
+            pass
         return [output]
 
     def on_end(self) -> None:
