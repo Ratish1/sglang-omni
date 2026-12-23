@@ -31,6 +31,7 @@ from sglang_omni.proto.streams import (
     PCM_F32,
     REPLY_PROGRESS,
     RESUME_OUTPUT,
+    SPEECH_STARTED,
     TEXT,
     TEXT_DELTA,
     TURN_DONE,
@@ -40,6 +41,7 @@ from sglang_omni.proto.streams import (
 )
 from sglang_omni.serve.realtime.control import (
     Closed,
+    ControlEvent,
     Drained,
     Failure,
     UnitCompleted,
@@ -424,6 +426,129 @@ def test_priority_controls_hold_and_resume_the_unchanged_fifo_after_response_cre
     assert buffer.next_chunk_index == 9
 
 
+def test_interrupt_purges_only_target_queued_audio() -> None:
+    buffer = OutputBuffer(RuntimeLimits())
+    target_id = "resp_target"
+    other_id = "resp_other"
+    target_audio = AudioDelta(target_id, "item_target", b"\1\2")
+    other_audio = AudioDelta(other_id, "item_other", b"\3\4")
+    buffer.emit(ResponseStarted(target_id), None, ("text", "audio"))
+    buffer.emit(target_audio, None, ("text", "audio"))
+    buffer.emit(ResponseStarted(other_id), None, ("text", "audio"))
+    buffer.emit(other_audio, None, ("text", "audio"))
+
+    assert buffer.enqueue_playback_control(PlaybackControl(target_id, "interrupt"))
+    assert not any(
+        isinstance(envelope.event, AudioDelta)
+        and envelope.event.response_id == target_id
+        for envelope, _ in buffer.queued_envelopes
+    )
+    assert any(
+        isinstance(envelope.event, AudioDelta) and envelope.event == other_audio
+        for envelope, _ in buffer.queued_envelopes
+    )
+
+    target_created = buffer.dequeue()
+    assert target_created is not None and target_created.event == ResponseStarted(
+        target_id
+    )
+    buffer.before_send(target_created)
+    assert buffer.dequeue().event == PlaybackControl(target_id, "interrupt")
+    other_created = buffer.dequeue()
+    assert other_created is not None and other_created.event == ResponseStarted(
+        other_id
+    )
+    buffer.before_send(other_created)
+    assert buffer.dequeue().event == other_audio
+
+
+def test_closing_a_held_visible_response_releases_its_terminal() -> None:
+    buffer = OutputBuffer(RuntimeLimits())
+    response_id = "resp_held_close"
+    buffer.emit(ResponseStarted(response_id), None, ("text", "audio"))
+    buffer.emit(
+        AudioDelta(response_id, "item_held_close", b"\1\2"), None, ("text", "audio")
+    )
+    assert buffer.enqueue_playback_control(PlaybackControl(response_id, "yield_output"))
+    created = buffer.dequeue()
+    assert created is not None
+    buffer.before_send(created)
+
+    buffer.finish_responses("cancelled", "client_closed")
+    buffer.enqueue_terminal(Closed("client_closed"))
+    drained: list[OutputEvent | ControlEvent] = []
+    while (envelope := buffer.dequeue()) is not None:
+        drained.append(envelope.event)
+
+    assert buffer.held_response_id is None
+    assert not buffer.priority_envelopes
+    assert drained == [
+        TextFinished(response_id, "item_held_close", ""),
+        ResponseFinished(
+            response_id, "item_held_close", "", False, "cancelled", "client_closed"
+        ),
+        Closed("client_closed"),
+    ]
+
+
+def test_cancelled_terminal_releases_its_hold_without_synthesizing_a_stop() -> None:
+    buffer = OutputBuffer(RuntimeLimits())
+    response_id = "resp_cancelled_hold"
+    finished = ResponseFinished(
+        response_id, "item_cancelled_hold", "unheard", True, "cancelled", "stop"
+    )
+    buffer.emit(ResponseStarted(response_id), None, ("text", "audio"))
+    created = buffer.dequeue()
+    assert created is not None and created.event == ResponseStarted(response_id)
+    buffer.before_send(created)
+    assert buffer.enqueue_playback_control(PlaybackControl(response_id, "yield_output"))
+    assert buffer.dequeue().event == PlaybackControl(response_id, "yield_output")
+    audio = AudioDelta(response_id, finished.item_id, bytes(2))
+    buffer.emit(audio, None, ("text", "audio"))
+
+    buffer.emit(finished, None, ("text", "audio"))
+
+    assert buffer.held_response_id is None
+    assert not buffer.enqueue_playback_control(
+        PlaybackControl(response_id, "resume_output")
+    )
+    assert buffer.dequeue().event == finished
+    assert buffer.enqueue_playback_control(PlaybackControl(response_id, "interrupt"))
+    assert buffer.dequeue().event == PlaybackControl(response_id, "interrupt")
+
+
+def test_cancelled_terminal_does_not_release_another_response_hold() -> None:
+    buffer = OutputBuffer(RuntimeLimits())
+    cancelled_id = "resp_cancelled"
+    held_id = "resp_held"
+    for response_id in (cancelled_id, held_id):
+        created = ResponseStarted(response_id)
+        buffer.emit(created, None, ("text", "audio"))
+        envelope = buffer.dequeue()
+        assert envelope is not None and envelope.event == created
+        buffer.before_send(envelope)
+    cancelled_audio = AudioDelta(cancelled_id, "item_cancelled", bytes(2))
+    held_audio = AudioDelta(held_id, "item_held", bytes(2))
+    buffer.emit(cancelled_audio, None, ("text", "audio"))
+
+    assert buffer.enqueue_playback_control(PlaybackControl(held_id, "yield_output"))
+    assert buffer.dequeue().event == PlaybackControl(held_id, "yield_output")
+    buffer.emit(held_audio, None, ("text", "audio"))
+    cancelled_finished = ResponseFinished(
+        cancelled_id, "item_cancelled", "unheard", True, "cancelled", "stop"
+    )
+    buffer.emit(cancelled_finished, None, ("text", "audio"))
+
+    assert buffer.held_response_id == held_id
+    assert buffer.dequeue() is None
+    assert buffer.enqueue_playback_control(PlaybackControl(held_id, "resume_output"))
+    assert buffer.dequeue().event == PlaybackControl(held_id, "resume_output")
+    assert [buffer.dequeue().event, buffer.dequeue().event] == [
+        held_audio,
+        cancelled_finished,
+    ]
+
+
 def pcm_f32(sample_count: int) -> bytes:
     return bytes(4 * sample_count)
 
@@ -535,6 +660,231 @@ async def test_playback_notices_reach_the_wire_in_the_session_s_order() -> None:
                 "response.done",
                 "sglang.output.stop",
             ]
+
+
+@pytest.mark.asyncio
+async def test_bridge_controls_pause_resume_fifo_after_inflight_audio_without_losing_pcm() -> (
+    None
+):
+    client = FakeSessionClient()
+    bridge = SessionBridge(client, PORTS)
+    capabilities = replace(
+        capabilities_of(PORTS), supports_priority_output_control=True
+    )
+    runtime = SessionRuntime(MODEL_NAME, capabilities, lambda: bridge, RuntimeLimits())
+    audio_a = struct.pack("<ff", 0.25, -0.5)
+    audio_b = struct.pack("<ff", -0.25, 0.75)
+    expected_a = struct.pack("<hh", 8191, -16383)
+    expected_b = struct.pack("<hh", -8191, 24575)
+
+    async with running_runtime(runtime):
+        await runtime.update(
+            {
+                "output_modalities": ["audio"],
+                "sglang": {"priority_output_control": True},
+            },
+            "open",
+        )
+        client.control(TURN_STARTED, turn=3)
+        client.emit(AUDIO, PCM_F32, audio_a, turn=3)
+        client.emit(AUDIO, PCM_F32, audio_b, turn=3)
+
+        async with sending_session(runtime, {"response.output_audio.delta"}) as (
+            transport,
+            _sender,
+        ):
+            first_audio = await asyncio.wait_for(
+                transport.send_started.get(), TEST_WAIT_TIMEOUT_SECONDS
+            )
+            assert base64.b64decode(first_audio["delta"]) == expected_a
+            client.notify_output_control(YIELD_OUTPUT, turn=3)
+            transport.send_releases.put_nowait(None)
+
+            await transport.wait_for_event("sglang.output.pause")
+            assert [event["type"] for event in transport.response_events()] == [
+                "response.created",
+                "response.output_audio.delta",
+                "sglang.output.pause",
+            ]
+            assert transport.send_started.empty()
+
+            client.notify_output_control(RESUME_OUTPUT, turn=3)
+            client.notify_output_control(YIELD_OUTPUT, turn=3)
+            await transport.wait_for_event("sglang.output.pause", occurrence=2)
+            assert [event["type"] for event in transport.response_events()] == [
+                "response.created",
+                "response.output_audio.delta",
+                "sglang.output.pause",
+                "sglang.output.resume",
+                "sglang.output.pause",
+            ]
+            control_events = [
+                event
+                for event in transport.response_events()
+                if event["type"].startswith("sglang.output.")
+            ]
+            assert all(
+                set(event) == {"type", "response_id", "event_id"}
+                and event["response_id"] == "resp_0"
+                and event["event_id"].startswith("evt_")
+                for event in control_events
+            )
+            assert transport.send_started.empty()
+
+            client.notify_output_control(RESUME_OUTPUT, turn=3)
+            second_audio = await asyncio.wait_for(
+                transport.send_started.get(), TEST_WAIT_TIMEOUT_SECONDS
+            )
+            assert base64.b64decode(second_audio["delta"]) == expected_b
+            transport.send_releases.put_nowait(None)
+            client.control(TURN_DONE, turn=3)
+            await transport.wait_for_event("response.done")
+
+            assert [
+                event["type"]
+                for event in transport.response_events()
+                if event["type"].startswith(
+                    ("sglang.output.", "response.output_audio.")
+                )
+            ] == [
+                "response.output_audio.delta",
+                "sglang.output.pause",
+                "sglang.output.resume",
+                "sglang.output.pause",
+                "sglang.output.resume",
+                "response.output_audio.delta",
+                "response.output_audio.done",
+            ]
+            assert [
+                base64.b64decode(event["delta"])
+                for event in transport.response_events()
+                if event["type"] == "response.output_audio.delta"
+            ] == [expected_a, expected_b]
+            assert (
+                sum(
+                    event["type"] == "response.done"
+                    for event in transport.response_events()
+                )
+                == 1
+            )
+            assert "resp_0" not in runtime.output_buffer.responses
+            client.notify_output_control(INTERRUPT, turn=3)
+            late_stop = await transport.wait_for_event("sglang.output.stop")
+            assert late_stop["response_id"] == "resp_0"
+            assert (
+                sum(
+                    event["type"] == "response.created"
+                    for event in transport.response_events()
+                )
+                == 1
+            )
+            assert (
+                sum(
+                    event["type"] == "response.done"
+                    for event in transport.response_events()
+                )
+                == 1
+            )
+
+
+@pytest.mark.asyncio
+async def test_bridge_interrupt_purges_queued_and_late_audio_before_canonical_terminal() -> (
+    None
+):
+    client = FakeSessionClient()
+    bridge = SessionBridge(client, PORTS)
+    capabilities = replace(
+        capabilities_of(PORTS), supports_priority_output_control=True
+    )
+    runtime = SessionRuntime(MODEL_NAME, capabilities, lambda: bridge, RuntimeLimits())
+    in_flight_pcm = struct.pack("<ff", 0.25, -0.5)
+    queued_pcm = struct.pack("<ff", -0.25, 0.75)
+    late_pcm = struct.pack("<ff", 0.5, -0.75)
+    expected_pcm = struct.pack("<hh", 8191, -16383)
+
+    async with running_runtime(runtime):
+        await runtime.update({"sglang": {"priority_output_control": True}}, "open")
+        client.control(TURN_STARTED, turn=5)
+        client.emit(TEXT, TEXT_DELTA, {"text": "keep this text"}, turn=5)
+        client.emit(AUDIO, PCM_F32, in_flight_pcm, turn=5)
+        client.emit(AUDIO, PCM_F32, queued_pcm, turn=5)
+
+        async with sending_session(runtime, {"response.output_audio.delta"}) as (
+            transport,
+            _sender,
+        ):
+            audio_send = await asyncio.wait_for(
+                transport.send_started.get(), TEST_WAIT_TIMEOUT_SECONDS
+            )
+            assert base64.b64decode(audio_send["delta"]) == expected_pcm
+            client.notify_output_control(INTERRUPT, turn=5)
+            await asyncio.sleep(0.01)
+            assert [
+                envelope.event for envelope in runtime.output_buffer.priority_envelopes
+            ] == [PlaybackControl("resp_0", "interrupt")]
+            assert not any(
+                isinstance(envelope.event, AudioDelta)
+                and envelope.event.response_id == "resp_0"
+                for envelope, _ in runtime.output_buffer.queued_envelopes
+            )
+            transport.send_releases.put_nowait(None)
+            stop_event = await transport.wait_for_event("sglang.output.stop")
+            assert stop_event["response_id"] == "resp_0"
+            assert not any(
+                event["type"] == "response.done" for event in transport.sent_events
+            )
+
+            client.emit(AUDIO, PCM_F32, late_pcm, turn=5)
+            client.control(SPEECH_STARTED, turn=5, t_ms=100.0)
+            await transport.wait_for_event("input_audio_buffer.speech_started")
+            sent_audio = [
+                event
+                for event in transport.response_events()
+                if event["type"] == "response.output_audio.delta"
+            ]
+            assert [base64.b64decode(event["delta"]) for event in sent_audio] == [
+                expected_pcm
+            ]
+            assert not any(
+                isinstance(envelope.event, AudioDelta)
+                and envelope.event.response_id == "resp_0"
+                for envelope, _ in runtime.output_buffer.queued_envelopes
+            )
+            assert not any(
+                event["type"] == "response.done" for event in transport.sent_events
+            )
+
+            client.control(TURN_INTERRUPTED, turn=5)
+            await transport.wait_for_event("response.done")
+
+            assert [event["type"] for event in transport.response_events()] == [
+                "response.created",
+                "response.output_text.delta",
+                "response.output_audio.delta",
+                "sglang.output.stop",
+                "response.output_text.done",
+                "response.output_audio.done",
+                "response.done",
+            ]
+            audio_events = [
+                event
+                for event in transport.response_events()
+                if event["type"] == "response.output_audio.delta"
+            ]
+            assert [base64.b64decode(event["delta"]) for event in audio_events] == [
+                expected_pcm
+            ]
+            terminal_events = [
+                event
+                for event in transport.response_events()
+                if event["type"] == "response.done"
+            ]
+            assert len(terminal_events) == 1
+            assert terminal_events[0]["response"]["status"] == "cancelled"
+            assert (
+                terminal_events[0]["response"]["output"][0]["content"][0]["text"]
+                == "keep this text"
+            )
 
 
 @pytest.mark.asyncio
