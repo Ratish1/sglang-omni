@@ -4,17 +4,26 @@
 import asyncio
 from concurrent.futures import Future
 from contextlib import aclosing
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from sglang_omni.client.client import Client
-from sglang_omni.models.haru.config import INPUT_FRAME_SAMPLES, HaruPipelineConfig
+from sglang_omni.models.haru.config import (
+    INPUT_FRAME_SAMPLES,
+    SAMPLE_RATE_HZ,
+    HaruPipelineConfig,
+)
 from sglang_omni.models.haru.realtime import (
     build_session_request,
     create_realtime_deployment,
 )
-from sglang_omni.models.haru.runner import HaruSessionState
+from sglang_omni.models.haru.runner import (
+    HaruRequestData,
+    HaruSessionAdapter,
+    HaruSessionState,
+)
 from sglang_omni.proto.session import OutputChunk, SessionIdentity, TimedChunk
 from sglang_omni.serve.realtime.control import Accepted, Drained, Updated
 from sglang_omni.serve.realtime.output import (
@@ -31,7 +40,7 @@ FRAME_PCM = bytes(2 * INPUT_FRAME_SAMPLES)
 
 
 class HaruSessionClient(FakeSessionClient):
-    """A session whose output is what Haru's stage makes of each frame."""
+    """A session whose output is what Haru's stage makes of each frame and each control."""
 
     def __init__(
         self, delayed_sequence: int | None = None, first_frame_text: str = "hello"
@@ -40,14 +49,23 @@ class HaruSessionClient(FakeSessionClient):
         self.delayed_sequence = delayed_sequence
         self.first_frame_text = first_frame_text
         self.delayed_output = asyncio.Event()
-        self.state = HaruSessionState(
-            sampling=HaruPipelineConfig(model_path="Haru-4B").sampling,
-            prompt=Future(),
-            codec=None,
-            generator=None,
-            detokenizer=None,
-            dry_state=None,
+        self.stage = object.__new__(HaruSessionAdapter)
+        self.stage.model = SimpleNamespace(
+            config=SimpleNamespace(
+                frame_samples=INPUT_FRAME_SAMPLES, sample_rate=SAMPLE_RATE_HZ
+            )
         )
+        self.stage.states = {
+            self.identity: HaruSessionState(
+                sampling=HaruPipelineConfig(model_path="Haru-4B").sampling,
+                prompt=Future(),
+                codec=None,
+                generator=None,
+                detokenizer=None,
+                dry_state=None,
+            )
+        }
+        self.stage.attach_output_stream(self.identity, self.send)
 
     async def append_session(
         self,
@@ -70,26 +88,46 @@ class HaruSessionClient(FakeSessionClient):
         if chunk.payload or not chunk.eos:
             text = self.first_frame_text if chunk.seq == 0 else ""
             pcm = np.frombuffer(FRAME_PCM, dtype="<i2")
-            self.send(chunk.seq, self.state.voice_frame(text, pcm, 80.0))
-            self.state.frame_index += 1
+            state = self.stage.states[self.identity]
+            frame = object.__new__(HaruRequestData)
+            frame.frames = state.voice_frame(text, pcm, 80.0)
+            frame.ends_input = chunk.eos
+            state.frame_index += 1
+            for output in self.stage.flush(self.identity, frame):
+                self.send(output)
+        else:
+            self.stage.finish_input(self.identity, None)
+
+    async def control_session(
+        self,
+        session_identity: SessionIdentity,
+        event: TimedChunk,
+        *,
+        stages: list[str] | None = None,
+        should_preempt: bool = False,
+        is_ordered: bool = True,
+    ) -> None:
+        assert not should_preempt
+        if self.waiters:
+            await asyncio.wait(self.waiters.values())
         else:
             pass
+        self.stage.control(self.identity, event)
 
-    def send(self, input_seq: int, chunks: tuple[TimedChunk, ...]) -> None:
-        for chunk in chunks:
-            self.outputs.put_nowait(
-                OutputChunk(
-                    self.identity,
-                    0,
-                    input_seq,
-                    chunk.modality,
-                    chunk.t_start_ms,
-                    chunk.duration_ms,
-                    chunk.payload,
-                    chunk.format,
-                    turn=chunk.turn,
-                )
+    def send(self, chunk: TimedChunk) -> None:
+        self.outputs.put_nowait(
+            OutputChunk(
+                self.identity,
+                0,
+                len(self.appended) - 1,
+                chunk.modality,
+                chunk.t_start_ms,
+                chunk.duration_ms,
+                chunk.payload,
+                chunk.format,
+                turn=chunk.turn,
             )
+        )
 
 
 @pytest.mark.asyncio
@@ -204,8 +242,17 @@ async def test_cancelling_an_in_flight_frame_only_ends_the_current_reply() -> No
 
             await runtime.append(FRAME_PCM, 0, None, "first_input")
             await coordinator.delayed_output.wait()
-            await runtime.cancel()
+            cancel_started = asyncio.Event()
+
+            async def cancel() -> None:
+                cancel_started.set()
+                await runtime.cancel()
+
+            cancel_task = asyncio.create_task(cancel())
+            await cancel_started.wait()
+            assert not cancel_task.done()
             coordinator.done(1)
+            await cancel_task
             await runtime.append(FRAME_PCM, 1, None, "second_input")
             seen = []
             while not (
@@ -217,7 +264,7 @@ async def test_cancelling_an_in_flight_frame_only_ends_the_current_reply() -> No
             (second_response,) = [e for e in seen if isinstance(e, ResponseStarted)]
             (in_flight_audio,) = [e for e in seen if isinstance(e, AudioDelta)]
             assert cancelled.response_id == first_response.response_id
-            assert cancelled.status == "cancelled"
+            assert (cancelled.status, cancelled.reason) == ("cancelled", "cancelled")
             assert seen.index(cancelled) < seen.index(second_response)
             assert in_flight_audio.response_id == first_response.response_id
             assert seen.index(in_flight_audio) < seen.index(cancelled)

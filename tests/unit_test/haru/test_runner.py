@@ -15,7 +15,11 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
 from sglang_omni.model_runner.base import ModelRunner
 from sglang_omni.models.haru import runner as haru_runner
-from sglang_omni.models.haru.config import INPUT_FRAME_SAMPLES, HaruPipelineConfig
+from sglang_omni.models.haru.config import (
+    INPUT_FRAME_SAMPLES,
+    SAMPLE_RATE_HZ,
+    HaruPipelineConfig,
+)
 from sglang_omni.models.haru.runner import (
     QUIET_FRAME_RMS,
     TURN_END_QUIET_FRAMES,
@@ -29,9 +33,12 @@ from sglang_omni.proto.streams import (
     SESSION_CONTROL,
     TURN_DONE,
     TURN_END_REASON,
+    TURN_INTERRUPTED,
     TURN_STARTED,
     VOICE_UNIT,
+    control_type,
 )
+from tests.unit_test.fixtures.session_outputs import control_chunk
 
 MAX_SESSIONS = 2
 
@@ -239,9 +246,12 @@ def test_a_torch_codec_stream_resets_outside_inference_mode_after_stepping(
         session_adapter.prompt_builder.shutdown()
 
 
-def test_a_reply_ends_once_haru_has_been_quiet_for_2_s_after_speaking() -> None:
-    """A call kept one reply, so nothing marked where one of Haru's turns ended."""
-    state = HaruSessionState(
+SPEECH_PCM = np.full(INPUT_FRAME_SAMPLES, 10 * QUIET_FRAME_RMS, dtype="<i2")
+QUIET_PCM = np.full(INPUT_FRAME_SAMPLES, QUIET_FRAME_RMS - 1, dtype="<i2")
+
+
+def open_state() -> HaruSessionState:
+    return HaruSessionState(
         sampling=HaruPipelineConfig(model_path="Haru-4B").sampling,
         prompt=Future(),
         codec=None,
@@ -249,8 +259,56 @@ def test_a_reply_ends_once_haru_has_been_quiet_for_2_s_after_speaking() -> None:
         detokenizer=None,
         dry_state=None,
     )
-    speech_pcm = np.full(INPUT_FRAME_SAMPLES, 10 * QUIET_FRAME_RMS, dtype="<i2")
-    quiet_pcm = np.full(INPUT_FRAME_SAMPLES, QUIET_FRAME_RMS - 1, dtype="<i2")
+
+
+def test_a_cancel_and_the_input_s_end_close_the_open_reply_once() -> None:
+    """The pause count outlived a cancel, so the quiet after it ended a reply in which Haru had said nothing."""
+    identity = SessionIdentity("session")
+    emitted: list[TimedChunk] = []
+    state = open_state()
+    stage = object.__new__(HaruSessionAdapter)
+    stage.model = SimpleNamespace(
+        config=SimpleNamespace(
+            frame_samples=INPUT_FRAME_SAMPLES, sample_rate=SAMPLE_RATE_HZ
+        )
+    )
+    stage.states = {identity: state}
+    stage.attach_output_stream(identity, emitted.append)
+
+    def speak(*frames: tuple[np.ndarray, str]) -> set[int]:
+        """The turns that ended while the frames were spoken."""
+        ended_turns: set[int] = set()
+        for pcm, text in frames:
+            chunks = state.voice_frame(text, pcm, 80.0)
+            state.frame_index += 1
+            ended_turns |= {
+                chunk.turn for chunk in chunks if control_type(chunk) == TURN_DONE
+            }
+        return ended_turns
+
+    interrupt = control_chunk("interrupt")
+    stage.control(identity, interrupt)
+    assert emitted == []
+    quiet_frames = [(QUIET_PCM, "")] * (TURN_END_QUIET_FRAMES - 1)
+    assert speak((SPEECH_PCM, "Hi."), *quiet_frames) == set()
+    stage.control(identity, interrupt)
+    stage.control(identity, interrupt)
+    assert speak(*quiet_frames, *quiet_frames) == set()
+    stage.finish_input(identity, None)
+    stage.finish_input(identity, None)
+    assert [(chunk.turn, chunk.payload) for chunk in emitted] == [
+        (1, {"type": TURN_INTERRUPTED, TURN_END_REASON: "cancelled"}),
+        (2, {"type": TURN_DONE}),
+    ]
+    assert emitted[0].t_start_ms == pytest.approx(
+        TURN_END_QUIET_FRAMES * INPUT_FRAME_SAMPLES * 1000 / SAMPLE_RATE_HZ
+    )
+
+
+def test_a_reply_ends_once_haru_has_been_quiet_for_2_s_after_speaking() -> None:
+    """A call kept one reply, so nothing marked where one of Haru's turns ended."""
+    state = open_state()
+    speech_pcm, quiet_pcm = SPEECH_PCM, QUIET_PCM
     ended: list[TimedChunk] = []
 
     def frame(pcm: np.ndarray, text: str = "") -> list[str]:

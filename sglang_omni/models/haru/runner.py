@@ -35,16 +35,20 @@ from sglang_omni.models.haru.sglang_model import HaruSGLangModel
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import (
+    INTERRUPT,
     TURN_DONE,
     TURN_END_REASON,
+    TURN_INTERRUPTED,
     TURN_STARTED,
     VOICE_UNIT,
+    control_type,
     session_control,
 )
+from sglang_omni.scheduling.session import ChunkEmitter
 from sglang_omni.scheduling.sglang_backend.ar_session import ARSessionAdapter
 from sglang_omni.scheduling.sglang_backend.request_data import SGLangARRequestData
 from sglang_omni.scheduling.types import SchedulerOutput, SchedulerRequest
-from sglang_omni.serve.realtime.types import MS_PER_SECOND
+from sglang_omni.serve.realtime.types import MS_PER_SECOND, samples_to_ms
 
 PCM16_SCALE = 32768.0
 
@@ -78,11 +82,19 @@ class HaruSessionState:
     frame_index: int = 0
     previous_token: torch.Tensor | None = None
     previous_latent: torch.Tensor | None = None
-    # The stream never stops, so a reply is a turn that opens with a frame and ends at a pause.
+    # The stream never stops, so a reply is a turn that opens with a frame and ends at a pause, at a cancel or with the input.
     turn: int = 0
     is_turn_open: bool = False
     has_spoken: bool = False
     quiet_frames: int = 0
+    emit: ChunkEmitter | None = None
+
+    def end_turn(self, control: str, t_ms: float, **fields: object) -> TimedChunk:
+        """The end of the open reply at t_ms; the next frame opens another, with a fresh count of quiet frames."""
+        self.is_turn_open = False
+        self.has_spoken = False
+        self.quiet_frames = 0
+        return session_control(control, t_ms, self.frame_index, self.turn, **fields)
 
     def voice_unit(
         self, text: str, pcm: bytes, t_start_ms: float, duration_ms: float
@@ -129,17 +141,12 @@ class HaruSessionState:
         if self.quiet_frames == TURN_END_QUIET_FRAMES:
             # note (Haoling Pu): The audio stream goes on in the next reply, so the pause reason tells a client to keep playing what it has buffered.
             frames.append(
-                session_control(
+                self.end_turn(
                     TURN_DONE,
                     t_start_ms + frame_duration_ms,
-                    self.frame_index,
-                    self.turn,
                     **{TURN_END_REASON: "pause"},
                 )
             )
-            self.is_turn_open = False
-            self.has_spoken = False
-            self.quiet_frames = 0
         else:
             pass
         return tuple(frames)
@@ -151,6 +158,7 @@ class HaruRequestData(SGLangARRequestData):
     input_embeddings: torch.Tensor | None
     user_latent: torch.Tensor | None
     retained_positions: int
+    ends_input: bool
     frames: tuple[TimedChunk, ...] = ()
 
 
@@ -446,10 +454,41 @@ class HaruSessionAdapter(ARSessionAdapter):
         else:
             pass
 
+    def attach_output_stream(
+        self, session_identity: SessionIdentity, emit: ChunkEmitter
+    ) -> None:
+        self.states[session_identity].emit = emit
+
+    def control(self, session_identity: SessionIdentity, event: TimedChunk) -> None:
+        """A cancel ends the open reply after the frames made so far; the model has no stop, so its next frame opens another."""
+        if control_type(event) == INTERRUPT:
+            for chunk in self.end_reply(
+                session_identity, TURN_INTERRUPTED, **{TURN_END_REASON: "cancelled"}
+            ):
+                self.states[session_identity].emit(chunk)
+        else:
+            pass
+
     def finish_input(
         self, session_identity: SessionIdentity, payload: StagePayload
     ) -> StagePayload:
+        for chunk in self.end_reply(session_identity, TURN_DONE):
+            self.states[session_identity].emit(chunk)
         return payload
+
+    def end_reply(
+        self, session_identity: SessionIdentity, control: str, **fields: object
+    ) -> tuple[TimedChunk, ...]:
+        """The end of the open reply after the frames made so far, or nothing when none is open."""
+        state = self.states[session_identity]
+        config = self.model.config
+        if state.is_turn_open:
+            t_ms = samples_to_ms(
+                state.frame_index * config.frame_samples, config.sample_rate
+            )
+            return (state.end_turn(control, t_ms, **fields),)
+        else:
+            return ()
 
     @torch.no_grad()
     def build(
@@ -530,6 +569,7 @@ class HaruSessionAdapter(ARSessionAdapter):
             input_embeddings=input_embeddings,
             user_latent=user_latent,
             retained_positions=retained_positions,
+            ends_input=chunk.eos,
         )
 
     def result(
@@ -542,4 +582,7 @@ class HaruSessionAdapter(ARSessionAdapter):
     ) -> Iterable[TimedChunk]:
         assert isinstance(request_data, HaruRequestData)
         assert request_data.frames
-        return request_data.frames
+        if request_data.ends_input:
+            return (*request_data.frames, *self.end_reply(session_identity, TURN_DONE))
+        else:
+            return request_data.frames

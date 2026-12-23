@@ -264,7 +264,7 @@ class SessionBridge(InteractionAdapter):
             TURN_STARTED: self.on_turn_started,
             TURN_DONE: self.on_turn_done,
             TURN_EMPTY: self.on_turn_empty,
-            TURN_INTERRUPTED: partial(self.finish_response, "cancelled", "interrupted"),
+            TURN_INTERRUPTED: self.on_turn_interrupted,
             CONFIGURED: self.on_configured,
             REPLY_PROGRESS: self.on_progress,
             REPLY_HEARD: self.on_heard,
@@ -439,7 +439,8 @@ class SessionBridge(InteractionAdapter):
                 {"type": INTERRUPT},
                 format=SESSION_CONTROL,
             ),
-            should_preempt=True,
+            # note (ratish): A native model answers every unit, so a stop follows the unit in flight.
+            should_preempt=not self.ports.answers_units,
         )
 
     async def truncate(self, item_id: str, audio_end_ms: float) -> None:
@@ -761,6 +762,11 @@ class SessionBridge(InteractionAdapter):
             return self.finish_response(
                 "completed", output.payload.get(TURN_END_REASON, "stop"), output
             )
+
+    def on_turn_interrupted(self, output: OutputChunk) -> list[OutputEvent]:
+        return self.finish_response(
+            "cancelled", output.payload.get(TURN_END_REASON, "interrupted"), output
+        )
 
     def on_turn_empty(self, output: OutputChunk) -> list[OutputEvent]:
         events = self.start_response(output)

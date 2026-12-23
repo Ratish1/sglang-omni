@@ -24,12 +24,7 @@ from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
-from sglang_omni.serve.realtime.output import (
-    OutputEvent,
-    ReplyFormat,
-    TurnFailure,
-    UnitRead,
-)
+from sglang_omni.serve.realtime.output import ReplyFormat, TurnFailure
 from sglang_omni.serve.realtime.schema import AudioReference, SessionConfiguration
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import (
@@ -88,7 +83,7 @@ PORTS = SessionPorts(
 
 
 class HaruRealtimeAdapter(SessionBridge):
-    """Haru speaks its first frame from the prompt, before any caller audio, and a cancel ends the reply here, the model having no stop."""
+    """Haru speaks its first frame from the prompt, before any caller audio."""
 
     def __init__(
         self,
@@ -135,25 +130,6 @@ class HaruRealtimeAdapter(SessionBridge):
             self.first_frame.append(output)
             return []
 
-    def take_output(self) -> tuple[OutputEvent, Unit | None] | None:
-        produced = super().take_output()
-        if (
-            produced is not None
-            and isinstance(produced[0], UnitRead)
-            and produced[1] is not None
-            and produced[1].eos
-            and self.response.response_id is not None
-        ):
-            # The model's stream has no end of its own, so the reply open at the input's end ends here.
-            unit = produced[1]
-            finished = [
-                (event, unit) for event in self.response.finish("completed", "stop")
-            ]
-            self.ready_outputs.extendleft(reversed([*finished, produced]))
-            return self.ready_outputs.popleft()
-        else:
-            return produced
-
     async def process(self, unit: Unit) -> int:
         if self.first_frame:
             self.ready_outputs.extend(
@@ -169,24 +145,11 @@ class HaruRealtimeAdapter(SessionBridge):
         return await super().process(unit)
 
     async def cancel(self) -> None:
-        """The reply ends after the frames the model produced before the cancel, which stay in it; while frame zero waits for the caller there is none to end."""
+        """While frame zero waits for the caller, the client has no reply to end."""
         if self.first_frame:
-            return
-        else:
             pass
-        produced: list[tuple[OutputEvent, Unit | None]] = []
-        while (output := self.take_output()) is not None:
-            produced.append(output)
-        if self.response.response_id is not None:
-            produced.extend(
-                (event, None)
-                for event in self.response.finish("cancelled", "cancelled")
-            )
         else:
-            pass
-        self.ready_outputs.extend(produced)
-        assert self.wake is not None
-        self.wake.set()
+            await super().cancel()
 
 
 async def warm_up(

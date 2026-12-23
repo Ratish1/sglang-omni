@@ -92,7 +92,7 @@ TURN_STARTED = "turn.started"  # a reply begins
 TURN_DONE = "turn.done"  # the reply and its audio are complete
 TURN_EMPTY = "turn.empty"  # the utterance carried no words, or its prompt led to no speech; no reply
 TURN_INTERRUPTED = "turn.interrupted"  # the reply stopped before its end
-# On turn.done: why the reply ended, when it is neither the default "stop" nor, truncated, "max_output_tokens".
+# Why the reply ended: on turn.done, when it is neither the default "stop" nor, truncated, "max_output_tokens"; on turn.interrupted, when it is not the default "interrupted".
 TURN_END_REASON = "reason"
 # A reply whose generation stopped at the talker's token budget: the talker flags its terminal stream item with this, and the audio owner repeats the flag on the reply's turn.done so the client can report an incomplete response.
 REPLY_TRUNCATED = "reply_truncated"
