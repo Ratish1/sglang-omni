@@ -18,9 +18,6 @@ from sglang_omni.proto.session import (
 )
 from sglang_omni.proto.streams import is_presentation_chunk, is_reply_report
 
-# note (ratish): Pause, resume and stop notices a client has not taken; one more fails the session, since a client that reads nothing would hold them without end.
-MAX_PENDING_NOTICES = 16
-
 
 @dataclass(kw_only=True)
 class Playback:
@@ -112,8 +109,6 @@ class Playback:
     def send_output_control(self, notice: OutputChunk) -> None:
         if not self.notifies_output_control:
             pass
-        elif len(self.notices) >= MAX_PENDING_NOTICES:
-            raise SessionOutputBudgetError("priority playback control budget exhausted")
         else:
             self.notices.append(notice)
             self.output_wake.set()
