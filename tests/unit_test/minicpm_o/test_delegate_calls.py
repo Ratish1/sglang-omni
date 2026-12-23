@@ -113,20 +113,28 @@ async def test_each_task_the_model_hands_off_reaches_the_client_once_as_a_call(
 async def test_a_stop_keeps_the_unit_whose_call_the_client_received_and_calls_no_later_task() -> (
     None
 ):
-    """The client stopped the reply after it got a call from a unit with no speech, and the thinker forgot the task the client was running; or the thinker forgot what came after the stop, and the client still ran the task written there."""
+    """The client stopped the reply after it got a call from a unit with no speech, and the thinker forgot the task the client was running; or the thinker forgot what came after the stop, and the client still ran the task written there, or missed its number in the ids of later calls."""
     coordinator = VoiceCoordinator()
     adapter, events = await open_adapter(coordinator)
     await run_unit(adapter, coordinator, 0, 1, spoken("Sure.", PCM))
     await run_unit(adapter, coordinator, 1, 1, voice(b"", delegates=(TASK,)))
 
     await adapter.cancel()
-    await run_unit(adapter, coordinator, 2, 1, voice(b"", delegates=(OTHER_TASK,)))
+    await run_unit(
+        adapter,
+        coordinator,
+        2,
+        1,
+        voice(b"", delegates=(OTHER_TASK,), end_of_turn=True),
+    )
+    await run_unit(adapter, coordinator, 3, 2, voice(b"", delegates=(OTHER_TASK,)))
     await adapter.close()
 
     assert coordinator.controlled == [interrupt_of_turn_1(1)]
-    assert [
-        event.call_id for event in events if isinstance(event, FunctionCallFinished)
-    ] == ["session-call-0"]
+    assert [event for event in events if isinstance(event, FunctionCallFinished)] == [
+        call(0, 1, 0, TASK),
+        call(1, 1, 1, OTHER_TASK),
+    ]
 
 
 def test_a_call_reaches_the_wire_as_its_finished_arguments() -> None:

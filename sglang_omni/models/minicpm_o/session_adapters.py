@@ -51,8 +51,6 @@ from sglang_omni.proto.streams import (
     PCM16_BYTES_PER_SAMPLE,
     REPLY_TRUNCATED,
     SESSION_CONTROL,
-    TOOL,
-    TOOL_CALL,
     TOOL_RESPONSE,
     TRUNCATE,
     TURN_DONE,
@@ -757,6 +755,8 @@ class RealtimeAdapter(SessionBridge):
     def __init__(self, client: Client, config: MiniCPMODuplexPipelineConfig) -> None:
         self.reply: Reply | None = None
         self.unanswered_call_ids: set[str] = set()
+        # The calls the client was given in this session.
+        self.call_serial = 0
         # The response the latest call belongs to, and its calls so far.
         self.call_response_id: str | None = None
         self.call_count = 0
@@ -776,7 +776,6 @@ class RealtimeAdapter(SessionBridge):
                 "{session}-response-{reply}", "{response}-message"
             ),
         )
-        self.projections[(TOOL, TOOL_CALL)] = self.on_tool_call
 
     async def emit_output(self, output: OutputChunk) -> None:
         """Keep the reply's record as its output arrives. A committed unit waits here for its input_done, so a unit that fails first leaves nothing."""
@@ -836,14 +835,10 @@ class RealtimeAdapter(SessionBridge):
         value = output.payload
         latest = reply.delivered_units[-1] if reply.delivered_units else None
         is_same_unit = latest is not None and latest.unit_index == output.input_seq
+        is_partial = value["is_partial"]
         # note (cuzmi): A unit that only hands off a task still reached the client, so a stop keeps it in the history the task's result answers.
-        is_call = output.format == TOOL_CALL
-        is_partial = not is_call and value["is_partial"]
-        if is_call or value["text"] or value["pcm"]:
-            if not is_call:
-                reply.audio_samples += len(value["pcm"]) // PCM16_BYTES_PER_SAMPLE
-            else:
-                pass
+        if value["text"] or value["pcm"] or value["calls"]:
+            reply.audio_samples += len(value["pcm"]) // PCM16_BYTES_PER_SAMPLE
             delivered_unit = DeliveredUnit(
                 unit_index=output.input_seq,
                 audio_end_ms=samples_to_ms(reply.audio_samples, OUTPUT_SAMPLE_RATE),
@@ -858,25 +853,27 @@ class RealtimeAdapter(SessionBridge):
         else:
             pass
 
-    def on_tool_call(self, output: OutputChunk) -> list[OutputEvent]:
-        """A task the model hands to the client: a call item of the reply, answered by its call id."""
+    def on_voice_unit(self, output: OutputChunk) -> list[OutputEvent]:
+        """The unit's words and audio, then each task it hands to the client: a call item of the reply, answered by its call id."""
+        events = super().on_voice_unit(output)
         response_id = self.response.response_id
-        assert response_id is not None
         if self.call_response_id != response_id:
             self.call_response_id, self.call_count = response_id, 0
         else:
             pass
-        events: list[OutputEvent] = []
         for call in output.payload["calls"]:
+            assert response_id is not None
+            call_id = f"{output.session_identity.id}-call-{self.call_serial}"
+            self.call_serial += 1
             self.call_count += 1
-            self.unanswered_call_ids.add(call["id"])
+            self.unanswered_call_ids.add(call_id)
             events.append(
                 FunctionCallFinished(
                     response_id,
                     item_id=f"{response_id}-function-call-{self.call_count}",
                     # note (cuzmi): The message is the response's first output item and its calls follow it.
                     output_index=self.call_count,
-                    call_id=call["id"],
+                    call_id=call_id,
                     name=call["name"],
                     arguments=json.dumps(call["arguments"]),
                 )

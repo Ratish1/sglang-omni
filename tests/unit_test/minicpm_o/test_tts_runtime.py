@@ -22,7 +22,6 @@ from sglang_omni.proto.session import SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import (
     REPLY_TRUNCATED,
     SESSION_CONTROL,
-    TOOL_CALL,
     TURN_DONE,
     TURN_END_REASON,
     TURN_STARTED,
@@ -236,25 +235,17 @@ def test_speech_unit_pcm_and_final_markers(
     ] == [
         (SESSION_CONTROL, {"type": TURN_STARTED}),
         (
-            TOOL_CALL,
-            {
-                "calls": [
-                    {
-                        "id": "session-call-0",
-                        "name": DELEGATE_FUNCTION_NAME,
-                        "arguments": {"task": "weather in Nanjing"},
-                    }
-                ]
-            },
-        ),
-        (
             SESSION_CONTROL,
             {"type": TURN_DONE, REPLY_TRUNCATED: True, TURN_END_REASON: "input_end"},
         ),
     ]
-    assert emitted[0].format == SESSION_CONTROL and emitted[-3] is chunks[-1]
+    assert emitted[0].format == SESSION_CONTROL and emitted[-2] is chunks[-1]
     assert b"".join(chunk.payload["pcm"] for chunk in chunks) == bytes(600)
     assert "".join(chunk.payload["text"] for chunk in chunks) == "hello"
+    assert chunks[-1].payload["calls"] == [
+        {"name": DELEGATE_FUNCTION_NAME, "arguments": {"task": "weather in Nanjing"}}
+    ]
+    assert not any(chunk.payload["calls"] for chunk in chunks[:-1])
     assert [chunk.payload["is_partial"] for chunk in chunks] == (
         [True, True, False] if stream_decode_chunks else [False]
     )

@@ -66,8 +66,6 @@ from sglang_omni.proto.streams import (
     AUDIO,
     PCM16_BYTES_PER_SAMPLE,
     REPLY_TRUNCATED,
-    TOOL,
-    TOOL_CALL,
     TURN_DONE,
     TURN_END_REASON,
     TURN_STARTED,
@@ -327,7 +325,6 @@ class SpeechState:
     turn: int = 0
     # A turn opens at its first unit that says or hands off something.
     is_turn_open: bool = False
-    call_count: int = 0
 
 
 def vocoder_runs_unit(payload: StagePayload, chunk: TimedChunk) -> bool:
@@ -406,37 +403,21 @@ class SpeechHooks(BatchedSessionHooks):
                 state.clock_ms,
                 duration_ms,
                 chunk.seq,
-                {"text": text, "pcm": pcm, "is_partial": is_partial_unit},
+                {
+                    "text": text,
+                    "pcm": pcm,
+                    "is_partial": is_partial_unit,
+                    "calls": [
+                        {"name": DELEGATE_FUNCTION_NAME, "arguments": {"task": task}}
+                        for task in delegates
+                    ],
+                },
                 format=VOICE_UNIT,
                 eos=eos,
                 turn=state.turn,
             )
         )
         state.clock_ms += duration_ms
-        if delegates:
-            calls = []
-            for task in delegates:
-                calls.append(
-                    {
-                        "id": f"{state.session_id}-call-{state.call_count}",
-                        "name": DELEGATE_FUNCTION_NAME,
-                        "arguments": {"task": task},
-                    }
-                )
-                state.call_count += 1
-            context.emit(
-                TimedChunk(
-                    TOOL,
-                    state.clock_ms,
-                    0,
-                    chunk.seq,
-                    {"calls": calls},
-                    format=TOOL_CALL,
-                    turn=state.turn,
-                )
-            )
-        else:
-            pass
         if not end_of_turn:
             return
         else:

@@ -32,7 +32,6 @@ from sglang_omni.proto.session import SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import (
     REPLY_TRUNCATED,
     SESSION_CONTROL,
-    TOOL_CALL,
     TURN_DONE,
     TURN_STARTED,
     VOICE_UNIT,
@@ -611,8 +610,6 @@ def test_speech_after_the_model_ends_its_turn_stays_in_that_turn_until_a_new_rep
     ]
     assert chunks.index(controls[1]) == chunks.index(voice[3]) + 1
     assert voice[4].payload["pcm"] == voice_of(fresh_chunks)[0].payload["pcm"]
-    (tool,) = [chunk for chunk in chunks if chunk.format == TOOL_CALL]
-    assert tool.turn == 1 and chunks.index(tool) > chunks.index(voice[4])
-    assert [call["arguments"] for call in tool.payload["calls"]] == [
-        {"task": "weather in Nanjing"}
-    ]
+    assert [
+        [call["arguments"] for call in chunk.payload["calls"]] for chunk in voice
+    ] == [[]] * 4 + [[{"task": "weather in Nanjing"}]]

@@ -30,7 +30,7 @@ TEXT_DELTA = "text_delta"
 MESSAGES = "messages"
 # {"text": str, "full_text": str, "is_first_output": bool}; an ASR stage's one running text
 RUNNING_TEXT = "text"
-# {"text": str, "pcm": bytes, "is_partial"?: bool}; what a native model says in one input unit, its words and their PCM16 at the output rate, either of which may be empty; is_partial marks a chunk of a unit whose audio goes on
+# {"text": str, "pcm": bytes, "is_partial"?: bool, "calls"?: [{"name": str, "arguments": object}, ...]}; what a native model says in one input unit, its words and their PCM16 at the output rate, either of which may be empty; is_partial marks a chunk of a unit whose audio goes on; calls are the functions the unit asks the client to run, which get their ids when the client is given them
 VOICE_UNIT = "voice_unit"
 # The turn of a native model whose whole session is one reply.
 SESSION_REPLY_TURN = 1
