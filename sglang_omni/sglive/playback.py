@@ -117,13 +117,14 @@ class Playback:
         self.output_bytes -= self.pacers[target].purge(event.turn)
         self.changed_pacers.add(target)
 
-    def drop_held(self, target: str, turn: int | None) -> None:
-        """Drop what the target's pacer holds of the turn for later; what is due stays, read or not."""
+    def drop_read(self, target: str, turn: int | None) -> None:
+        """Drop what the target's pacer has of the turn, held or due; what arrived since the reader last emptied it stays, and with it the end of a reply the reader has yet to hear of."""
         pacer = self.pacers[target]
-        due = [*pacer.unsent, *pacer.release(asyncio.get_running_loop().time())]
-        pacer.unsent.clear()
+        arrived = [
+            pacer.items.pop() for _ in range(len(pacer.items) - pacer.held_count)
+        ]
         self.output_bytes -= pacer.purge(turn)
-        pacer.unsent.extend(due)
+        pacer.items.extend(reversed(arrived))
         self.changed_pacers.add(target)
 
     def sent_ms(self, name: str, turn: int) -> float:

@@ -368,10 +368,10 @@ class SessionGraphRunner(CoordinatorSessions):
         else:
             pass
         if graph.graph.is_route:
-            # note (ratish): A route's client control reaches the stages of its node, all of them or the named ones, in its place among the node's inputs, and an interrupt drops what the playback holds of its turn for later, not what is due: no reply owner would send another end.
+            # note (ratish): A route's client control reaches the stages of its node, all of them or the named ones, in its place among the node's inputs, and an interrupt that names a turn drops what the playback has of it, as every other interrupt does.
             ((name, node),) = graph.nodes.items()
             if control_type(event) == INTERRUPT:
-                graph.playback.drop_held(name, event.turn)
+                graph.playback.drop_read(name, event.turn)
             else:
                 pass
             await self.control_node(

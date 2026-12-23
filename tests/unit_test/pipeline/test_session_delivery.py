@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-import math
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
@@ -224,26 +223,22 @@ def test_a_paused_turn_holds_its_audio_and_nothing_else(pacer):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("turn", [1, None])
-async def test_an_interrupt_of_a_route_keeps_what_is_due_and_drops_what_waits(
+async def test_an_interrupt_of_a_route_drops_what_its_reader_has_emptied_from_the_node(
     pacer, turn
 ):
-    """Words and an end that were due but not yet read went with the reply's held audio, and nothing else ended the reply."""
+    """A client that was behind got all of a stopped reply that was due; and before that, the words and the end that had only just arrived went with the reply's held audio, and nothing else ended the reply."""
     playback = playback_of(pacer)
     offer_reply(pacer, 20)
-    due = len(pacer.release(asyncio.get_running_loop().time()))
-    pacer.clear()
-    pacer.reply_started_at = -math.inf
-    pacer.clock_turn = None
-    offer_reply(pacer, 20)
-    playback.output_bytes = 20 * 3300 + 20
-    playback.drop_held("node", turn)
-    kept = labels(list(pacer.unsent))
-    assert len(kept) == due and kept[0] == "turn.started"
-    if turn is None:
-        assert pacer.items
-    else:
-        assert not pacer.items
-        assert playback.output_bytes == sum(size for _, size in pacer.unsent)
+    now = asyncio.get_running_loop().time()
+    pacer.unsent.extend(pacer.release(now))
+    assert pacer.unsent and pacer.items
+    pacer.offer(output(0, 0, {"text": "hi"}, "text_delta", modality="text"), 20)
+    playback.output_bytes = 20 * 3300 + 40
+    queued = [*pacer.unsent, *pacer.items]
+    playback.drop_read("node", turn)
+    left = [*pacer.unsent, *pacer.items]
+    assert left == (queued if turn is None else queued[-1:])
+    assert turn is None or playback.output_bytes == 20
 
 
 def test_a_pause_before_first_audio_starts_the_clock_after_resume(pacer):
