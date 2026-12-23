@@ -1031,7 +1031,10 @@ def validate_accepted_session(
         else None
     )
     if endpoint_spec.protocol == "native":
-        if turn_detection_type(session_payload) is not None:
+        if (
+            turn_detection_type(session_payload) is not None
+            or session_payload.get("turn_detection") is not None
+        ):
             raise RuntimeError(
                 "session.updated enabled turn_detection on a native full-duplex session"
             )
