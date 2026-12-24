@@ -31,7 +31,6 @@ from sglang_omni.serve.realtime.types import (
     MAX_BUFFERED_INPUT_S,
     PCM16_BYTES_PER_SAMPLE,
     Capabilities,
-    OutputSink,
     RuntimeLimits,
     Unit,
 )
@@ -79,71 +78,24 @@ PORTS = SessionPorts(
     output=AudioPort(PCM16, SAMPLE_RATE_HZ),
     unit_ms=NATIVE_UNIT_MILLISECONDS,
     answers_units=True,
+    # Note (wbn): Frame zero comes from prompt prefill, before any caller samples.
+    opens_with_unit=True,
 )
 
 
-class HaruRealtimeAdapter(SessionBridge):
-    """Haru speaks its first frame from the prompt, before any caller audio."""
-
-    def __init__(
-        self,
-        client: Client,
-        pipeline_config: HaruPipelineConfig,
-        *,
-        session_limits: SessionLimits | None = None,
-    ) -> None:
-        self.publish_first_frame = pipeline_config.sampling.speak_first
-        # Frame zero, until the session is open or, when the model does not speak first, until the first caller unit, whose output it then is.
-        self.initial_events: list[OutputEvent] = []
-        super().__init__(
-            client,
-            PORTS,
-            limits=session_limits,
-            request_builder=partial(build_session_request, pipeline_config),
-            reply_format=ReplyFormat(
-                "{session}-o{open}-r{reply}", "{response}-message"
-            ),
-        )
-
-    async def open(
-        self, session_id: str, config: SessionConfiguration, emit: OutputSink
-    ) -> None:
-        async def collect_initial_output(
-            event: OutputEvent, unit: Unit | None = None
-        ) -> None:
-            self.initial_events.append(event)
-
-        self.publish_first_frame = (
-            config.get("sglang", {})
-            .get("sampling", {})
-            .get("speak_first", self.publish_first_frame)
-        )
-        await super().open(session_id, config, collect_initial_output)
-        # Note (wbn): Frame zero comes from prompt prefill, before any caller samples.
-        await super().process(Unit(index=0, start_sample=0, pcm=b"", real_samples=0))
-        self.output_sink = emit
-
-    def startup_output(self) -> tuple[OutputEvent, ...]:
-        if self.publish_first_frame:
-            events = tuple(self.initial_events)
-            self.initial_events.clear()
-            return events
-        else:
-            return ()
-
-    async def process(self, unit: Unit) -> int:
-        assert self.output_sink is not None
-        for event in self.initial_events:
-            await self.output_sink(event, unit)
-        self.initial_events.clear()
-        return await super().process(unit)
-
-    async def cancel(self) -> None:
-        """While frame zero waits for the caller, the client has no reply to end."""
-        if self.initial_events:
-            pass
-        else:
-            await super().cancel()
+def create_adapter(
+    client: Client,
+    pipeline_config: HaruPipelineConfig,
+    *,
+    session_limits: SessionLimits | None = None,
+) -> SessionBridge:
+    return SessionBridge(
+        client,
+        PORTS,
+        limits=session_limits,
+        request_builder=partial(build_session_request, pipeline_config),
+        reply_format=ReplyFormat("{session}-o{open}-r{reply}", "{response}-message"),
+    )
 
 
 async def warm_up(
@@ -176,7 +128,7 @@ async def warm_up(
     }
     pcm = bytes(INPUT_FRAME_SAMPLES * PCM16_BYTES_PER_SAMPLE)
     adapters = [
-        HaruRealtimeAdapter(
+        create_adapter(
             client,
             pipeline_config,
             session_limits=SessionLimits(operation_timeout_s=timeout_seconds),
@@ -233,7 +185,7 @@ def create_realtime_deployment(
             supports_reference_audio=True,
             supports_cancel=True,
         ),
-        adapter_factory=partial(HaruRealtimeAdapter, client, pipeline_config),
+        adapter_factory=partial(create_adapter, client, pipeline_config),
         limits=runtime_limits_for_pipeline(
             pipeline_config,
             RuntimeLimits(

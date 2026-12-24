@@ -14,8 +14,10 @@ from sglang_omni.models.haru.config import (
     INPUT_FRAME_SAMPLES,
     SAMPLE_RATE_HZ,
     HaruPipelineConfig,
+    HaruSampling,
 )
 from sglang_omni.models.haru.realtime import (
+    PORTS,
     build_session_request,
     create_realtime_deployment,
 )
@@ -24,6 +26,7 @@ from sglang_omni.models.haru.runner import (
     HaruSessionAdapter,
     HaruSessionState,
 )
+from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import OutputChunk, SessionIdentity, TimedChunk
 from sglang_omni.serve.realtime.control import Accepted, Drained, Updated
 from sglang_omni.serve.realtime.output import (
@@ -37,6 +40,7 @@ from sglang_omni.serve.realtime.types import RuntimeLimits
 from tests.unit_test.fixtures.session_client import FakeSessionClient
 
 FRAME_PCM = bytes(2 * INPUT_FRAME_SAMPLES)
+NATIVE_UNIT_SAMPLES = PORTS.unit_samples
 
 
 class HaruSessionClient(FakeSessionClient):
@@ -70,6 +74,15 @@ class HaruSessionClient(FakeSessionClient):
         }
         self.stage.attach_output_stream(self.identity, self.send)
 
+    async def open_session(
+        self, request: OmniRequest, **options: object
+    ) -> SessionIdentity:
+        speak_first = request.params["speak_first"]
+        self.stage.states[self.identity].sampling = HaruSampling(
+            speak_first=speak_first
+        )
+        return await super().open_session(request, **options)
+
     async def append_session(
         self,
         session_identity: SessionIdentity,
@@ -96,6 +109,7 @@ class HaruSessionClient(FakeSessionClient):
             text = self.first_frame_text if chunk.seq == 0 else ""
             pcm = np.frombuffer(FRAME_PCM, dtype="<i2")
             state = self.stage.states[self.identity]
+            state.send_first_frame()
             frame = object.__new__(HaruRequestData)
             frame.frames = state.voice_frame(text, pcm, 80.0)
             frame.ends_input = chunk.eos
@@ -217,6 +231,45 @@ async def test_a_cancel_is_answered_without_waiting_for_another_frame(
                 first_response.response_id,
                 "cancelled",
             )
+    finally:
+        await runtime.close("test_finished")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_input", ["frame", "end"])
+async def test_a_cancel_leaves_the_first_frame_that_waits_for_the_caller(
+    first_input: str,
+) -> None:
+    deployment = create_realtime_deployment(
+        Client(HaruSessionClient()), HaruPipelineConfig(model_path="Haru-4B")
+    )
+    runtime = SessionRuntime(
+        "Haru-4B",
+        deployment.capabilities,
+        deployment.adapter_factory,
+        deployment.limits,
+    )
+    try:
+        async with asyncio.timeout(5), aclosing(runtime.outputs()) as outputs:
+            await runtime.update(
+                {"sglang": {"sampling": {"speak_first": False}}}, "initial_update"
+            )
+            await runtime.cancel()
+            if first_input == "frame":
+                await runtime.append(FRAME_PCM, 0, None, "first_audio")
+            else:
+                pass
+            await runtime.end("input_end")
+            events = []
+            while not isinstance(event := (await anext(outputs)).event, Drained):
+                events.append(event)
+            audio_count = sum(isinstance(event, AudioDelta) for event in events)
+            frames_in_a_unit = NATIVE_UNIT_SAMPLES // INPUT_FRAME_SAMPLES
+            assert audio_count == 1 + (
+                frames_in_a_unit if first_input == "frame" else 0
+            )
+            (finished,) = [e for e in events if isinstance(e, ResponseFinished)]
+            assert (finished.status, finished.text) == ("completed", "hello")
     finally:
         await runtime.close("test_finished")
 

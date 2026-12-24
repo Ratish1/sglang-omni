@@ -354,10 +354,6 @@ class InteractionAdapter:
     ) -> None:
         raise NotImplementedError
 
-    def startup_output(self) -> tuple[OutputEvent, ...]:
-        """Output made before the session is open, sent once the client knows that it is."""
-        return ()
-
     async def process(self, unit: Unit) -> int | tuple[int, int]:
         raise NotImplementedError
 

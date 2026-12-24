@@ -281,8 +281,8 @@ class SessionBridge(InteractionAdapter):
         self.next_input_sequence = 0
         self.input_end_ms = 0.0
         self.input_done: asyncio.Future[None] | None = None
-        # note (ratish): The units the Session has not finished, by the seq of their audio; an image or a control has a seq of its own.
-        self.units: dict[int, Unit] = {}
+        # note (ratish): The units the Session has not finished, by the seq of their audio; an image or a control has a seq of its own. The empty unit a session opens with is no unit of the client's.
+        self.units: dict[int, Unit | None] = {}
         self.output_sink: OutputSink | None = None
         self.output_reader_task: asyncio.Task[None] | None = None
         self.reader_error: Exception | None = None
@@ -340,6 +340,10 @@ class SessionBridge(InteractionAdapter):
         )
         self.output_sink = emit
         self.output_reader_task = asyncio.create_task(self.read_session_outputs())
+        if self.ports.opens_with_unit:
+            await self.process(Unit(index=0, start_sample=0, pcm=b"", real_samples=0))
+        else:
+            pass
 
     def build_request(self, config: SessionConfiguration) -> OmniRequest:
         """The request config opens the session with; settings the model cannot take are refused here."""
@@ -390,7 +394,9 @@ class SessionBridge(InteractionAdapter):
                             format=IMAGE_FRAME,
                         )
                     )
-                self.units[self.next_input_sequence] = unit
+                self.units[self.next_input_sequence] = (
+                    unit if unit.pcm or unit.eos else None
+                )
                 # note (ratish): The unit goes as the runtime cut it: a padded tail keeps its padding and its real duration.
                 await self.append_chunk(
                     TimedChunk(
@@ -614,12 +620,14 @@ class SessionBridge(InteractionAdapter):
                 await self.output_sink(
                     event, None if isinstance(event, PluginChunk) else unit
                 )
-        elif self.units.pop(output.input_seq, None) is None:
+        elif output.input_seq not in self.units:
             pass
-        elif self.input_done is not None and not self.input_done.done():
-            self.input_done.set_result(None)
         else:
-            pass
+            del self.units[output.input_seq]
+            if self.input_done is not None and not self.input_done.done():
+                self.input_done.set_result(None)
+            else:
+                pass
 
     def project(self, output: OutputChunk) -> list[OutputEvent]:
         projection = self.projections.get((output.modality, output.format))

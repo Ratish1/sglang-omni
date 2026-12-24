@@ -113,7 +113,8 @@ class SessionRuntime:
         self.bytes_per_sample = PCM16_BYTES_PER_SAMPLE
         self.unit_bytes = capabilities.native_unit_bytes
         self.input_queue = InputQueue()
-        # The function calls the client was given and has not answered.
+        # What the session says before its client knows that it is open.
+        self.opening_output: list[tuple[OutputEvent, Unit | None]] = []
         # The function of each call the client was given and has not answered, by call id.
         self.open_calls: dict[str, str] = {}
         self.pending_frames: dict[int, list[tuple[float, bytes]]] = {}
@@ -236,7 +237,9 @@ class SessionRuntime:
                 await self.output_buffer.output_ready.wait()
 
     async def emit(self, event: OutputEvent, unit: Unit | None = None) -> None:
-        if self.state != "OPEN":
+        if self.state == "CREATED":
+            self.opening_output.append((event, unit))
+        elif self.state != "OPEN":
             pass
         elif isinstance(event, TurnFailure) and event.is_fatal:
             self.fail(event.message, event.code)
@@ -379,8 +382,9 @@ class SessionRuntime:
                 )
             )
             if is_opening:
-                for event in self.adapter.startup_output():
-                    await self.emit(event)
+                opening_output, self.opening_output = self.opening_output, []
+                for event, unit in opening_output:
+                    await self.emit(event, unit)
             else:
                 pass
 

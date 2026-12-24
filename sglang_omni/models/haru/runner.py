@@ -87,6 +87,13 @@ class HaruSessionState:
     has_spoken: bool = False
     quiet_frames: int = 0
     emit: ChunkEmitter | None = None
+    # Frame zero of a session that does not speak first, until the caller's first unit.
+    first_frame: tuple[TimedChunk, ...] = ()
+
+    def send_first_frame(self) -> None:
+        for chunk in self.first_frame:
+            self.emit(chunk)
+        self.first_frame = ()
 
     def end_reply(
         self,
@@ -459,8 +466,11 @@ class HaruSessionAdapter(ARSessionAdapter):
         self.states[session_identity].emit = emit
 
     def control(self, session_identity: SessionIdentity, event: TimedChunk) -> None:
-        """A cancel ends the open reply after the frames made so far; the model has no stop, so its next frame opens another."""
-        if control_type(event) == INTERRUPT:
+        """A cancel ends the open reply after the frames made so far; the model has no stop, so its next frame opens another. While frame zero waits for the caller, the client has no reply to end."""
+        if (
+            control_type(event) == INTERRUPT
+            and not self.states[session_identity].first_frame
+        ):
             self.end_reply(
                 session_identity,
                 self.states[session_identity].emit,
@@ -473,6 +483,7 @@ class HaruSessionAdapter(ARSessionAdapter):
     def finish_input(
         self, session_identity: SessionIdentity, payload: StagePayload
     ) -> StagePayload:
+        self.states[session_identity].send_first_frame()
         self.end_reply(session_identity, self.states[session_identity].emit)
         return payload
 
@@ -524,6 +535,7 @@ class HaruSessionAdapter(ARSessionAdapter):
             assert (
                 state.previous_token is not None and state.previous_latent is not None
             )
+            state.send_first_frame()
             pcm = chunk.payload
             frame_bytes = config.frame_samples * 2
             if not isinstance(pcm, bytes) or len(pcm) != frame_bytes:
@@ -583,7 +595,11 @@ class HaruSessionAdapter(ARSessionAdapter):
     ) -> Iterable[TimedChunk]:
         assert isinstance(request_data, HaruRequestData)
         assert request_data.frames
-        if request_data.ends_input:
+        state = self.states[session_identity]
+        if state.frame_index == 1 and not state.sampling.speak_first:
+            state.first_frame = request_data.frames
+            return ()
+        elif request_data.ends_input:
             frames = list(request_data.frames)
             self.end_reply(session_identity, frames.append)
             return frames

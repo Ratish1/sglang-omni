@@ -284,6 +284,8 @@ class SessionPorts:
     plugin_output: tuple[PluginPort, ...] = ()
     # note (ratish): A native model: every output answers one input unit and carries its seq, and a unit's camera frames ride in its chunk.
     answers_units: bool = False
+    # note (ratish): The model makes its first output from the prompt alone, so the session opens with an empty unit.
+    opens_with_unit: bool = False
     # note (ratish): The model's history is cut by whole units, so a stop and a truncate name the last unit to keep. The connection then records the units of the latest reply, which would grow without end for a model whose session is one reply.
     cuts_by_unit: bool = False
 
