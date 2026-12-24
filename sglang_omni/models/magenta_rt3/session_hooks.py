@@ -36,10 +36,8 @@ from sglang_omni.proto.streams import (
     PCM16_BYTES_PER_SAMPLE,
     PCM16_STEREO,
     SESSION_REPLY_TURN,
-    TURN_DONE,
     TURN_END_REASON,
-    TURN_STARTED,
-    session_control,
+    ReplyTurn,
 )
 from sglang_omni.scheduling.session import (
     BatchedSessionHooks,
@@ -205,8 +203,8 @@ class GenerationState:
     output_channels: int
     emitted_samples: int = 0
     frames_stepped: int = 0
-    # The session is one reply: its turn opens with the first frame, which has no samples yet, and ends with the input. The audio carries no turn, since the pacer times a spoken reply and this music leaves as it is made.
-    is_turn_open: bool = False
+    # The session is one reply, which opens with the first frame, which has no samples yet, and ends with the input. The audio carries no turn, since the pacer times a spoken reply and this music leaves as it is made.
+    reply: ReplyTurn = field(default_factory=ReplyTurn)
 
 
 class MagentaRT3Hooks(BatchedSessionHooks):
@@ -323,15 +321,9 @@ class MagentaRT3Hooks(BatchedSessionHooks):
             else:
                 samples = mono_samples[sample_offset : sample_offset + sample_count]
                 chunk_format = PCM16
-            if not state.is_turn_open:
-                state.is_turn_open = True
-                append.context.emit(
-                    session_control(
-                        TURN_STARTED, start_ms, append.chunk.seq, SESSION_REPLY_TURN
-                    )
-                )
-            else:
-                pass
+            state.reply.open(
+                append.context.emit, SESSION_REPLY_TURN, start_ms, append.chunk.seq
+            )
             append.context.emit(
                 TimedChunk(
                     AUDIO,
@@ -344,15 +336,11 @@ class MagentaRT3Hooks(BatchedSessionHooks):
                 )
             )
             if append.chunk.eos:
-                state.is_turn_open = False
-                append.context.emit(
-                    session_control(
-                        TURN_DONE,
-                        start_ms + duration_ms,
-                        append.chunk.seq,
-                        SESSION_REPLY_TURN,
-                        **{TURN_END_REASON: "input_audio_ended"},
-                    )
+                state.reply.end(
+                    append.context.emit,
+                    start_ms + duration_ms,
+                    append.chunk.seq,
+                    **{TURN_END_REASON: "input_audio_ended"},
                 )
             else:
                 pass
