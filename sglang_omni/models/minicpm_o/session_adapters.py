@@ -20,7 +20,6 @@ from sglang_omni.models.minicpm_o.components.code2wav import OUTPUT_SAMPLE_RATE
 from sglang_omni.models.minicpm_o.components.streaming_perception import (
     SAMPLE_RATE,
     UNIT_MS,
-    UNIT_SAMPLES,
     PerceptionStepPlan,
 )
 from sglang_omni.models.minicpm_o.native_config import (
@@ -44,7 +43,6 @@ from sglang_omni.models.minicpm_o.thinker_state import (
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import (
     DEFAULT_MAX_CHUNK_BYTES,
-    OutputChunk,
     SessionIdentity,
     SessionLimits,
     TimedChunk,
@@ -52,17 +50,11 @@ from sglang_omni.proto.session import (
 from sglang_omni.proto.streams import (
     INTERRUPT,
     PCM16,
-    PCM16_BYTES_PER_SAMPLE,
-    REPLY_TRUNCATED,
     TOOL_RESPONSE,
     TRUNCATE,
-    TURN_DONE,
-    TURN_INTERRUPTED,
-    TURN_STARTED,
     AudioPort,
     SessionPorts,
     control_type,
-    session_control,
 )
 from sglang_omni.proto.tools import tool_responses_of
 from sglang_omni.scheduling.sglang_backend.ar_session import (
@@ -78,8 +70,7 @@ from sglang_omni.serve.realtime.manager import (
 from sglang_omni.serve.realtime.output import ReplyFormat
 from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
-from sglang_omni.serve.realtime.types import Capabilities, Unit, samples_to_ms
-from sglang_omni.serve.realtime.unit_replies import DeliveredUnit, Reply
+from sglang_omni.serve.realtime.types import Capabilities
 
 logger = logging.getLogger(__name__)
 
@@ -671,6 +662,7 @@ PORTS = SessionPorts(
     output=AudioPort(PCM16, OUTPUT_SAMPLE_RATE),
     unit_ms=UNIT_MS,
     answers_units=True,
+    cuts_by_unit=True,
 )
 
 
@@ -696,201 +688,6 @@ def build_session_request(
             "stack_frames": extension.get("stack_frames", 1),
         },
     )
-
-
-class RealtimeAdapter(SessionBridge):
-    """The bridge with what a native duplex reply needs beside its turns: the record of the units the client was given, which a stop and a truncate cut by, and the tail after the input's end."""
-
-    def __init__(
-        self,
-        client: Client,
-        config: MiniCPMODuplexPipelineConfig,
-        limits: SessionLimits,
-    ) -> None:
-        self.reply: Reply | None = None
-        self.tail_cap_reached = False
-        super().__init__(
-            client,
-            PORTS,
-            limits=limits,
-            request_builder=partial(build_session_request, config),
-            reply_format=ReplyFormat(
-                "{session}-response-{reply}", "{response}-message"
-            ),
-        )
-
-    async def emit_output(self, output: OutputChunk) -> None:
-        """Keep the reply's record as its output arrives."""
-        for item in self.record(output):
-            await super().emit_output(item)
-
-    def record(self, output: OutputChunk) -> list[OutputChunk]:
-        """Note what an output adds to the latest reply, or that it ends it; a reply the client had stopped ends interrupted, and one the tail's cap ended is truncated."""
-        reply = self.reply
-        if output.kind == "input_done":
-            return [output]
-        elif control_type(output) == TURN_STARTED:
-            self.reply = Reply(turn=output.turn, start_unit_index=output.input_seq)
-            return [output]
-        elif reply is None or not reply.is_open or output.turn != reply.turn:
-            return [output]
-        elif control_type(output) == TURN_DONE:
-            reply.is_open = False
-            reply.completed_input_unit_index = output.input_seq
-            if reply.is_cancelled:
-                return [replace(output, payload={"type": TURN_INTERRUPTED})]
-            elif self.tail_cap_reached:
-                payload = {"type": TURN_DONE, REPLY_TRUNCATED: True}
-                return [replace(output, payload=payload)]
-            else:
-                return [output]
-        elif reply.is_cancelled:
-            # note (ruoyu): The client stopped this reply, so what the pipeline still produces for its turn is not played.
-            return []
-        else:
-            self.record_unit(reply, output)
-            return [output]
-
-    def record_unit(self, reply: Reply, output: OutputChunk) -> None:
-        """Note that the client was given output of the unit; a unit vocoded in several chunks ends where its last chunk ends, so a position between its chunks still rounds down to the unit before it."""
-        value = output.payload
-        latest = reply.delivered_units[-1] if reply.delivered_units else None
-        is_same_unit = latest is not None and latest.unit_index == output.input_seq
-        is_partial = value["is_partial"]
-        # note (cuzmi): A unit that only hands off a task still reached the client, so a stop keeps it in the history the task's result answers.
-        if value["text"] or value["pcm"] or value["calls"]:
-            reply.audio_samples += len(value["pcm"]) // PCM16_BYTES_PER_SAMPLE
-            delivered_unit = DeliveredUnit(
-                unit_index=output.input_seq,
-                audio_end_ms=samples_to_ms(reply.audio_samples, OUTPUT_SAMPLE_RATE),
-                is_partial=is_partial,
-            )
-            if is_same_unit:
-                reply.delivered_units[-1] = delivered_unit
-            else:
-                reply.delivered_units.append(delivered_unit)
-        elif is_same_unit and latest.is_partial and not is_partial:
-            reply.delivered_units[-1] = replace(latest, is_partial=False)
-        else:
-            pass
-
-    async def finish_tail(self, last_unit: Unit, max_tail_units: int) -> None:
-        """Feed bounded silence so the reply can end without more client audio."""
-        next_unit_index = last_unit.index + (1 if last_unit.real_samples else 0)
-        last_input_unit_index = (
-            last_unit.index
-            if last_unit.real_samples or last_unit.images
-            else last_unit.index - 1
-        )
-        start_sample = (
-            last_unit.start_sample + len(last_unit.pcm) // PCM16_BYTES_PER_SAMPLE
-        )
-        reply = self.reply
-        for tail_unit_index in range(max_tail_units):
-            if reply is not None and (
-                (
-                    reply.is_open
-                    and reply.is_cancelled
-                    and reply.last_delivered_unit >= last_input_unit_index
-                )
-                or (
-                    not reply.is_open
-                    and reply.completed_input_unit_index is not None
-                    and reply.completed_input_unit_index >= last_input_unit_index
-                )
-            ):
-                break
-            else:
-                pass
-            await self.process(
-                Unit(
-                    index=next_unit_index,
-                    start_sample=start_sample,
-                    pcm=b"\0" * (UNIT_SAMPLES * PCM16_BYTES_PER_SAMPLE),
-                    real_samples=UNIT_SAMPLES,
-                    output_modalities=last_unit.output_modalities,
-                    images=(
-                        last_unit.images
-                        if tail_unit_index == 0 and not last_unit.real_samples
-                        else ()
-                    ),
-                )
-            )
-            next_unit_index += 1
-            start_sample += UNIT_SAMPLES
-            reply = self.reply
-        self.tail_cap_reached = (
-            reply is None
-            or reply.completed_input_unit_index is None
-            or reply.completed_input_unit_index < last_input_unit_index
-        )
-        try:
-            await self.process(
-                Unit(
-                    index=next_unit_index,
-                    start_sample=start_sample,
-                    pcm=b"",
-                    real_samples=0,
-                    eos=True,
-                    output_modalities=last_unit.output_modalities,
-                )
-            )
-        finally:
-            self.tail_cap_reached = False
-
-    async def cancel(self) -> None:
-        """Interrupt the open reply's turn: the turn's later audio is dropped, and the thinker forgets the units the client did not receive, then listens until the user speaks again."""
-        assert self.session_identity is not None
-        reply = self.reply
-        if reply is None or not reply.is_open or reply.is_cancelled:
-            pass
-        else:
-            reply.is_cancelled = True
-            reply.keep_through_unit = reply.last_delivered_unit
-            await self.client.control_session(
-                self.session_identity,
-                session_control(
-                    INTERRUPT,
-                    0,
-                    0,
-                    reply.turn,
-                    keep_through_unit=reply.keep_through_unit,
-                ),
-            )
-
-    async def truncate(self, item_id: str, audio_end_ms: float) -> None:
-        """Cut the reply item_id names where the client stopped playing it: the thinker keeps it through the last unit whose audio had ended by then and forgets the rest, never more than the stop already kept."""
-        assert self.session_identity is not None
-        reply = self.reply
-        if (
-            reply is None
-            or item_id not in self.item_turns
-            or self.item_turns[item_id] != reply.turn
-            or (reply.is_open and not reply.is_cancelled)
-        ):
-            # note (luojiaxuan): Only the latest reply's units are still in reach of a cut, and an open reply the client has not stopped goes on past any cut.
-            return
-        else:
-            keep_through_unit = reply.played_through_unit(audio_end_ms)
-        if (
-            reply.keep_through_unit is not None
-            and keep_through_unit >= reply.keep_through_unit
-        ):
-            # The cut never moves forward past a unit already kept.
-            pass
-        else:
-            reply.keep_through_unit = keep_through_unit
-            await self.client.control_session(
-                self.session_identity,
-                session_control(
-                    TRUNCATE,
-                    0,
-                    0,
-                    reply.turn,
-                    t_ms=audio_end_ms,
-                    keep_through_unit=keep_through_unit,
-                ),
-            )
 
 
 def build_realtime_deployment(
@@ -936,7 +733,16 @@ def build_realtime_deployment(
     )
     return RealtimeDeployment(
         capabilities,
-        partial(RealtimeAdapter, client, config, limits),
+        partial(
+            SessionBridge,
+            client,
+            PORTS,
+            limits=limits,
+            request_builder=partial(build_session_request, config),
+            reply_format=ReplyFormat(
+                "{session}-response-{reply}", "{response}-message"
+            ),
+        ),
         limits=runtime_limits_for_pipeline(config),
         max_connections=config.max_sessions,
     )

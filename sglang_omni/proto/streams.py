@@ -284,6 +284,8 @@ class SessionPorts:
     plugin_output: tuple[PluginPort, ...] = ()
     # note (ratish): A native model: every output answers one input unit and carries its seq, and a unit's camera frames ride in its chunk.
     answers_units: bool = False
+    # note (ratish): The model's history is cut by whole units, so a stop and a truncate name the last unit to keep. The connection then records the units of the latest reply, which would grow without end for a model whose session is one reply.
+    cuts_by_unit: bool = False
 
     def __post_init__(self) -> None:
         audio_ports = [port for port in self.input if isinstance(port, AudioPort)]
@@ -297,6 +299,10 @@ class SessionPorts:
     @property
     def audio_input(self) -> AudioPort:
         return next(port for port in self.input if isinstance(port, AudioPort))
+
+    @property
+    def unit_samples(self) -> int:
+        return self.audio_input.sample_rate_hz * self.unit_ms // 1000
 
     @property
     def input_modalities(self) -> tuple[str, ...]:

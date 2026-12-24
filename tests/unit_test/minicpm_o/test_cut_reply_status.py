@@ -318,7 +318,7 @@ async def test_a_cut_reply_reports_why_it_stopped(
     coordinator = VoiceCoordinator()
     adapter, events = await open_adapter(coordinator)
     await run_unit(adapter, coordinator, 0, 1, spoken(" Hello"))
-    adapter.tail_cap_reached = tail_cap_reached
+    adapter.unit_replies.tail_cap_reached = tail_cap_reached
 
     processing = asyncio.create_task(
         adapter.process(replace(unit(1), eos=is_input_end))

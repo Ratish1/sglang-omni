@@ -87,7 +87,7 @@ from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.task_cleanup import cancel_local_tasks
 from sglang_omni.serve.realtime.types import (
     DEFAULT_SAMPLE_RATE_HZ,
-    MS_PER_SECOND,
+    PCM16_BYTES_PER_SAMPLE,
     Capabilities,
     InteractionAdapter,
     OutputSink,
@@ -97,6 +97,7 @@ from sglang_omni.serve.realtime.types import (
     failure_code,
     samples_to_ms,
 )
+from sglang_omni.serve.realtime.unit_replies import UnitReplies
 
 logger = logging.getLogger(__name__)
 
@@ -299,6 +300,9 @@ class SessionBridge(InteractionAdapter):
         self.response_turn: int | None = None
         # note (Haoling Pu): a truncate still cuts the last ended response until the next reply starts.
         self.ended_response: tuple[int | None, str, str, ResponseStatus] | None = None
+        self.unit_replies = (
+            UnitReplies(ports.output.sample_rate_hz) if ports.cuts_by_unit else None
+        )
         # note (luojiaxuan): The turn of every reply item, so a client truncate reaches the reply it names.
         self.item_turns: dict[str, int | None] = {}
         # Note (Junnan Li): Each turn's response id, and the turns whose reply was cancelled, for plugin media that trails its reply's audio past the reply's end.
@@ -417,16 +421,27 @@ class SessionBridge(InteractionAdapter):
             )
 
     async def cancel(self) -> None:
+        """Stop the open reply. A model cut by units is told the last one the client was given: it forgets the later ones and listens until the user speaks again."""
         assert self.session_identity is not None
+        if self.unit_replies is None:
+            event = session_control(INTERRUPT, self.input_end_ms, 0, None)
+        elif (reply := self.unit_replies.stop()) is None:
+            return
+        else:
+            event = session_control(
+                INTERRUPT, 0, 0, reply.turn, keep_through_unit=reply.keep_through_unit
+            )
         await self.client.control_session(
             self.session_identity,
-            session_control(INTERRUPT, self.input_end_ms, 0, None),
+            event,
             # note (ratish): A native model answers every unit, so a stop follows the unit in flight.
             should_preempt=not self.ports.answers_units,
         )
 
     async def truncate(self, item_id: str, audio_end_ms: float) -> None:
-        if item_id in self.item_turns:
+        if self.unit_replies is not None:
+            await self.truncate_units(item_id, audio_end_ms)
+        elif item_id in self.item_turns:
             await self.append_control(
                 TRUNCATE, turn=self.item_turns[item_id], t_ms=audio_end_ms
             )
@@ -435,6 +450,80 @@ class SessionBridge(InteractionAdapter):
             raise ProtocolError(
                 "item_not_found", f"assistant item {item_id!r} was not found", "item_id"
             )
+
+    async def truncate_units(self, item_id: str, audio_end_ms: float) -> None:
+        """Cut the reply item_id names where the client stopped playing it: the model keeps the units whose audio had ended by then."""
+        assert self.session_identity is not None and self.unit_replies is not None
+        reply = (
+            self.unit_replies.cut(self.item_turns[item_id], audio_end_ms)
+            if item_id in self.item_turns
+            else None
+        )
+        if reply is None:
+            pass
+        else:
+            await self.client.control_session(
+                self.session_identity,
+                session_control(
+                    TRUNCATE,
+                    0,
+                    0,
+                    reply.turn,
+                    t_ms=audio_end_ms,
+                    keep_through_unit=reply.keep_through_unit,
+                ),
+            )
+
+    async def finish_tail(self, last_unit: Unit, max_tail_units: int) -> None:
+        """Feed bounded silence so the reply can end without more client audio."""
+        assert self.unit_replies is not None
+        unit_samples = self.ports.unit_samples
+        next_unit_index = last_unit.index + (1 if last_unit.real_samples else 0)
+        last_input_unit_index = (
+            last_unit.index
+            if last_unit.real_samples or last_unit.images
+            else last_unit.index - 1
+        )
+        start_sample = (
+            last_unit.start_sample + len(last_unit.pcm) // PCM16_BYTES_PER_SAMPLE
+        )
+        for tail_unit_index in range(max_tail_units):
+            if self.unit_replies.is_tail_over(last_input_unit_index):
+                break
+            else:
+                pass
+            await self.process(
+                Unit(
+                    index=next_unit_index,
+                    start_sample=start_sample,
+                    pcm=b"\0" * (unit_samples * PCM16_BYTES_PER_SAMPLE),
+                    real_samples=unit_samples,
+                    output_modalities=last_unit.output_modalities,
+                    images=(
+                        last_unit.images
+                        if tail_unit_index == 0 and not last_unit.real_samples
+                        else ()
+                    ),
+                )
+            )
+            next_unit_index += 1
+            start_sample += unit_samples
+        self.unit_replies.tail_cap_reached = not self.unit_replies.has_ended_after(
+            last_input_unit_index
+        )
+        try:
+            await self.process(
+                Unit(
+                    index=next_unit_index,
+                    start_sample=start_sample,
+                    pcm=b"",
+                    real_samples=0,
+                    eos=True,
+                    output_modalities=last_unit.output_modalities,
+                )
+            )
+        finally:
+            self.unit_replies.tail_cap_reached = False
 
     async def answer_call(self, result: ToolResponse) -> None:
         """Hand the model the result of a call it made at once; it reads it at its next idle unit, so a reply it is speaking goes on."""
@@ -465,7 +554,7 @@ class SessionBridge(InteractionAdapter):
             # note (ratish): Audio accepted before the change may still wait in the connection, so the control's time names the first whole unit received after it.
             assert self.session_identity is not None
             rate = self.ports.audio_input.sample_rate_hz
-            unit_samples = rate * self.ports.unit_ms // MS_PER_SECOND
+            unit_samples = self.ports.unit_samples
             first_sample = accepted_samples // unit_samples * unit_samples
             await self.client.control_session(
                 self.session_identity,
@@ -510,6 +599,12 @@ class SessionBridge(InteractionAdapter):
     async def emit_output(self, output: OutputChunk) -> None:
         """Give the connection what one output of the Session says; an input_done ends the process of its unit."""
         assert self.output_sink is not None
+        if self.unit_replies is None:
+            pass
+        elif (recorded := self.unit_replies.record(output)) is None:
+            return
+        else:
+            output = recorded
         if output.kind != "input_done":
             unit = (
                 self.units.get(output.input_seq) if self.ports.answers_units else None
