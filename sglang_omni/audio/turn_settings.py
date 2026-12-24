@@ -120,8 +120,9 @@ class TurnDetectionDefaults:
 
 @dataclass(frozen=True, kw_only=True)
 class TurnSettings:
-    """How the server ends a session's turns: by the detector's silence, or, with a policy, where the end-of-turn model takes a pause for the end."""
+    """How the server ends a session's turns: after the detector's silence, or, for semantic_vad, where a model takes a pause for the end, by a policy if the model scores pauses."""
 
+    type: TurnDetectionKind
     detector: VADConfig
     policy: SemanticVADConfig | None = None
 
@@ -145,7 +146,8 @@ def read_turn_detection(
         for name in DETECTOR_FIELDS
         if (value := getattr(requested, name)) is not None
     }
-    if (requested.type or defaults.untyped_type) == SEMANTIC_VAD:
+    kind = requested.type or defaults.untyped_type
+    if kind == SEMANTIC_VAD:
         # A pause the end-of-turn model scores is not the silence that ends a server_vad turn.
         given.pop("silence_duration_ms", None)
         eagerness = requested.eagerness
@@ -154,4 +156,29 @@ def read_turn_detection(
         )
     else:
         policy = None
-    return TurnSettings(detector=replace(defaults.detector, **given), policy=policy)
+    return TurnSettings(
+        type=kind, detector=replace(defaults.detector, **given), policy=policy
+    )
+
+
+@dataclass(kw_only=True)
+class RequestedTurns:
+    """What a session asked of its turns so far. An update changes the fields it names, as session.update does, and a null forgets them all."""
+
+    defaults: TurnDetectionDefaults
+    # The session's settings as far as they name turn_detection.
+    requested: Mapping[str, object] = field(default_factory=dict)
+
+    def read(self, settings: Mapping[str, object]) -> TurnSettings | None:
+        """The turn settings in force once settings are applied."""
+        if "turn_detection" in settings:
+            current = self.requested.get("turn_detection")
+            update = settings["turn_detection"]
+            if isinstance(current, Mapping) and isinstance(update, Mapping):
+                update = {**current, **update}
+            else:
+                pass
+            self.requested = {"turn_detection": update}
+        else:
+            pass
+        return read_turn_detection(self.requested, self.defaults)

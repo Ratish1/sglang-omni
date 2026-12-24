@@ -241,10 +241,15 @@ def test_configure_changes_the_turn_detection_of_one_session_only():
     assert b.detector.config == VADConfig(threshold=0.9, silence_duration_ms=160)
     a.control(CONFIGURE, instructions="Be terse.")
     assert a.detector.config == VADConfig(silence_duration_ms=800)
-    b.control(CONFIGURE, turn_detection=None)
     b.control(CONFIGURE, turn_detection={"prefix_padding_ms": 200})
+    assert (b.detector.config.threshold, b.detector.config.prefix_padding_ms) == (
+        0.9,
+        200,
+    )
+    b.control(CONFIGURE, turn_detection=None)
+    b.control(CONFIGURE, turn_detection={"min_speech_duration_ms": 96})
     assert b.detector.config == VADConfig(
-        prefix_padding_ms=200, silence_duration_ms=160
+        min_speech_duration_ms=96, silence_duration_ms=160
     )
     a.control(
         CONFIGURE,

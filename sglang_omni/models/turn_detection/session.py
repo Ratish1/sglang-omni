@@ -10,7 +10,13 @@ from typing import Literal
 
 from sglang_omni.audio.semantic_vad import PauseJudge, SemanticEOUModel
 from sglang_omni.audio.smart_turn import SmartTurnEOU
-from sglang_omni.audio.turn_settings import SemanticVADConfig, VADConfig
+from sglang_omni.audio.turn_settings import (
+    RequestedTurns,
+    SemanticVADConfig,
+    TurnDetectionDefaults,
+    TurnSettings,
+    VADConfig,
+)
 from sglang_omni.audio.vad import VAD_FRAME_SAMPLES
 from sglang_omni.models.turn_detection.node import SMART_TURN_MODEL_REPO
 from sglang_omni.models.vad.session import (
@@ -18,7 +24,6 @@ from sglang_omni.models.vad.session import (
     DetectorSession,
     SileroSpeechDetector,
     boundary_chunk,
-    turn_detection_config,
 )
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import (
@@ -62,39 +67,11 @@ def timeline_sample_at_time_ms(time_ms: float, origin_ms: float | None) -> int:
         )
 
 
-def turn_detection_policy(
-    mode: TurnDetectionMode,
-    policy: SemanticVADConfig | None,
-    eagerness: str,
-    settings: Mapping[str, object],
-) -> tuple[TurnDetectionMode, SemanticVADConfig | None]:
-    """Resolve a session's semantic, server, or manual turn mode."""
-    if "turn_detection" not in settings:
-        return mode, policy
-    else:
-        turn_detection = settings["turn_detection"]
-    if turn_detection is None:
-        return None, None
-    elif not isinstance(turn_detection, Mapping):
-        raise ValueError("turn_detection must be an object")
-    elif turn_detection.get("type") == SERVER_VAD:
-        return SERVER_VAD, None
-    elif turn_detection.get("type") == SEMANTIC_VAD:
-        requested = turn_detection.get("eagerness")
-        selected_eagerness = (
-            eagerness if requested in (None, "auto") else str(requested)
-        )
-        return SEMANTIC_VAD, SemanticVADConfig.from_eagerness(selected_eagerness)
-    else:
-        return mode, policy
-
-
 @dataclass(kw_only=True)
 class TurnSession:
     detector_session: DetectorSession
     judge: PauseJudge
-    mode: TurnDetectionMode
-    policy: SemanticVADConfig | None
+    settings: TurnSettings | None
     is_open: bool = False
     pause_start_ms: float | None = None
     turn_start_ms: float = 0.0
@@ -104,13 +81,17 @@ class TurnSession:
     segmentation_mode_announced: bool = False
 
     @property
+    def mode(self) -> TurnDetectionMode:
+        return None if self.settings is None else self.settings.type
+
+    @property
     def required_silence_ms(self) -> int:
         """How long the held pause has to last under the settings in force."""
-        if self.mode == SEMANTIC_VAD:
-            assert self.policy is not None
-            return self.judge.required_silence_ms(self.policy)
+        assert self.settings is not None
+        if self.settings.policy is None:
+            return self.settings.detector.silence_duration_ms
         else:
-            return self.detector_session.detector.config.silence_duration_ms
+            return self.judge.required_silence_ms(self.settings.policy)
 
     def clear_pause(self) -> None:
         self.pause_start_ms = None
@@ -126,30 +107,31 @@ class TurnDetectionHooks(SessionHooks):
         new_detector: DetectorFactory | None = None,
     ) -> None:
         self.eou_model = eou_model
-        self.eagerness = eagerness
-        self.vad_config = vad_config or VADConfig()
+        self.defaults = TurnDetectionDefaults(
+            unset_type=SEMANTIC_VAD,
+            untyped_type=SEMANTIC_VAD,
+            detector=vad_config or VADConfig(),
+            eagerness=eagerness,
+        )
         self.new_detector = new_detector or SileroSpeechDetector
         self.sessions: dict[SessionIdentity, TurnSession] = {}
 
     def open(self, session_identity: SessionIdentity, request: OmniRequest) -> None:
-        mode, policy = turn_detection_policy(
-            SEMANTIC_VAD,
-            SemanticVADConfig.from_eagerness(self.eagerness),
-            self.eagerness,
-            request.params,
-        )
-        detector_config = turn_detection_config(self.vad_config, request.params)
+        turns = RequestedTurns(defaults=self.defaults)
+        settings = turns.read(request.params)
         self.sessions[session_identity] = TurnSession(
             detector_session=DetectorSession(
-                detector=self.new_detector(detector_config),
+                detector=self.new_detector(
+                    self.defaults.detector if settings is None else settings.detector
+                ),
+                turns=turns,
                 tentative_barge_in=(
                     request.metadata.get(TENTATIVE_BARGE_IN_METADATA_KEY) is not None
                 ),
-                is_enabled=mode is not None,
+                is_enabled=settings is not None,
             ),
             judge=PauseJudge(self.eou_model),
-            mode=mode,
-            policy=policy,
+            settings=settings,
         )
 
     def close(self, session_identity: SessionIdentity) -> None:
@@ -459,9 +441,8 @@ class TurnDetectionHooks(SessionHooks):
             event == SPEECH_STOPPED and session.mode == SEMANTIC_VAD and session.is_open
         ):
             session.pause_start_ms = t_ms
-            assert session.policy is not None
             session.judge.score(
-                self.utterance_pcm_at_frame_end(session), session.policy
+                self.utterance_pcm_at_frame_end(session), session.settings.policy
             )
             return None
         else:
@@ -472,30 +453,14 @@ class TurnDetectionHooks(SessionHooks):
             return
         else:
             pass
-        mode, policy = turn_detection_policy(
-            session.mode,
-            session.policy,
-            self.eagerness,
-            settings,
-        )
-        detector_config = turn_detection_config(
-            replace(
-                session.detector_session.detector.config,
-                silence_duration_ms=self.vad_config.silence_duration_ms,
-            ),
-            settings,
-        )
-        session.detector_session.is_enabled = mode is not None
-        if mode is None:
+        session.settings = session.detector_session.turns.read(settings)
+        session.detector_session.is_enabled = session.settings is not None
+        if session.settings is None:
             session.detector_session.reset(preserve_utterance=session.is_open)
             session.audio_received_sample_count = 0
-            session.mode = None
-            session.policy = None
             session.clear_pause()
         else:
-            session.detector_session.detector.config = detector_config
-            session.mode = mode
-            session.policy = policy
+            session.detector_session.detector.config = session.settings.detector
 
     def reset_after_commit(self, session: TurnSession) -> None:
         if session.is_open and (

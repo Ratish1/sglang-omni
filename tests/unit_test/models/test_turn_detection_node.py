@@ -715,10 +715,16 @@ def test_factory_resolution_preserves_omitted_and_null_defaults(
     )
     assert arguments["model_path"] == SMART_TURN_MODEL_REPO
     scheduler = create_turn_scheduler(**arguments)
-    assert scheduler.session_hooks.vad_config.background_margin_db == expected_margin_db
-    assert scheduler.session_hooks.vad_config.silence_duration_ms == expected_silence_ms
     assert (
-        scheduler.session_hooks.vad_config.min_speech_duration_ms
+        scheduler.session_hooks.defaults.detector.background_margin_db
+        == expected_margin_db
+    )
+    assert (
+        scheduler.session_hooks.defaults.detector.silence_duration_ms
+        == expected_silence_ms
+    )
+    assert (
+        scheduler.session_hooks.defaults.detector.min_speech_duration_ms
         == expected_min_speech_ms
     )
 
@@ -947,6 +953,18 @@ def test_switching_a_held_semantic_pause_to_server_vad_waits_for_server_silence(
         assert detector.reference_db == pytest.approx(expected_reference_db)
         assert detector.utterance_frames == 0
     assert len(node.model.scored_seconds) == 2
+
+
+def test_settings_after_a_null_are_read_whole_and_turn_detection_on_again() -> None:
+    """Without a type they left detection off, and what the session had before the null came back."""
+    node = Node([])
+    node.control(CONFIGURE, turn_detection={"threshold": 0.7})
+    node.control(CONFIGURE, turn_detection=None)
+    node.control(CONFIGURE, turn_detection={"prefix_padding_ms": 96})
+    node.frames(0, [False] * 4)
+    node.frames(128, [True] * 3)
+    assert node.boundaries() == [(SPEECH_STARTED, 32)]
+    assert node.session.detector_session.detector.config.threshold == 0.5
 
 
 def test_pauses_end_the_turn_after_a_fixed_silence_once_a_score_failed() -> None:

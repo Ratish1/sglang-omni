@@ -11,9 +11,9 @@ from pydantic import TypeAdapter
 
 from sglang_omni.audio.segmentation import MinimumSpeechDurationMs
 from sglang_omni.audio.turn_settings import (
+    RequestedTurns,
     TurnDetectionDefaults,
     VADConfig,
-    read_turn_detection,
 )
 from sglang_omni.audio.vad import StreamingVAD, VADEvent
 from sglang_omni.models.vad.node import TURN_DETECTION_FIELDS
@@ -140,6 +140,7 @@ def boundary_chunk(
 @dataclass(kw_only=True)
 class DetectorSession:
     detector: SpeechDetector
+    turns: RequestedTurns
     tentative_barge_in: bool = False
     is_enabled: bool = True
     origin_ms: float | None = None
@@ -271,11 +272,13 @@ class VADHooks(SessionHooks):
         self.sessions: dict[SessionIdentity, DetectorSession] = {}
 
     def open(self, session_identity: SessionIdentity, request: OmniRequest) -> None:
-        settings = read_turn_detection(request.params, self.defaults)
+        turns = RequestedTurns(defaults=self.defaults)
+        settings = turns.read(request.params)
         self.sessions[session_identity] = DetectorSession(
             detector=self.new_detector(
                 self.defaults.detector if settings is None else settings.detector
             ),
+            turns=turns,
             tentative_barge_in=(
                 request.metadata.get(TENTATIVE_BARGE_IN_METADATA_KEY) is not None
             ),
@@ -321,7 +324,7 @@ class VADHooks(SessionHooks):
             if "turn_detection" not in chunk.payload:
                 pass
             else:
-                settings = read_turn_detection(chunk.payload, self.defaults)
+                settings = session.turns.read(chunk.payload)
                 session.is_enabled = settings is not None
                 if settings is None:
                     session.reset()
