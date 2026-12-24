@@ -1110,12 +1110,7 @@ class StreamingCascadePipelineConfig(AudioSessionPipelineConfig):
         if node.kind is not None:
             return self.component_graph().ports(self.unit_ms)
         else:
-            # note (ratish): A stage that renders a reply's picture is known by its config's type, so a model that adds one changes no branch here.
-            stage = self.stage_named(node.stages[0])
-            if isinstance(stage, ChunkRendererStageConfig):
-                return stage.session_ports()
-            else:
-                return super().node_ports(name, node)
+            return super().node_ports(name, node)
 
 
 EntryClass = StreamingCascadePipelineConfig

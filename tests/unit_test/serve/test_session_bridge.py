@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from sglang_omni.admission import QueueFullError
+from sglang_omni.audio.turn_settings import TurnDetectionDefaults
 from sglang_omni.config.manager import ConfigManager
 from sglang_omni.models.qwen3_omni.session_node import SESSION_PORTS as QWEN3_OMNI_PORTS
 from sglang_omni.models.streaming_cascade.config import StreamingCascadePipelineConfig
@@ -974,7 +975,7 @@ async def test_qwen3_omni_node_outputs_project_without_a_model_adapter():
         unit_ms=200,
         controls=frozenset({COMMIT, CONFIGURE, INTERRUPT, TRUNCATE}),
         hot_settings=frozenset({"turn_detection"}),
-        turn_detection_types=("server_vad",),
+        turn_detection=TurnDetectionDefaults(),
     )
     ports = vad_only.with_node(QWEN3_OMNI_PORTS)
     assert ports.output == AudioPort(PCM_F32, 24000)

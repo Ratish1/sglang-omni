@@ -520,6 +520,7 @@ def test_the_vad_stage_factory_sets_the_minimum_speech_of_its_sessions():
     )
     hooks = create_scheduler(**resolve_stage_typed_kwargs(stage)).session_hooks
     assert hooks.defaults.detector.min_speech_duration_ms == 96
+    assert stage.session_ports().turn_detection == hooks.defaults
     with pytest.raises(ValidationError):
         VADStageConfig.model_validate(
             {**vad_stage().model_dump(), "factory": {"min_speech_duration_ms": 1001}}

@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Literal
 
 from pydantic import Field
 
 from sglang_omni.audio.segmentation import MinimumSpeechDurationMs
-from sglang_omni.config.schema import FactoryArgs, StageConfig
+from sglang_omni.audio.turn_settings import TurnDetectionDefaults, VADConfig
+from sglang_omni.config.schema import FactoryArgs, SessionStageConfig
 from sglang_omni.proto.streams import (
     COMMIT,
     CONFIGURE,
@@ -31,8 +33,17 @@ SESSION_PORTS = SessionPorts(
     unit_ms=SESSION_UNIT_MS,
     controls=frozenset({COMMIT, CONFIGURE}),
     hot_settings=frozenset({"turn_detection"}),
-    turn_detection_types=(SERVER_VAD, SEMANTIC_VAD),
 )
+
+
+def fused_turn_detection(detector: VADConfig, eagerness: str) -> TurnDetectionDefaults:
+    return TurnDetectionDefaults(
+        types=(SERVER_VAD, SEMANTIC_VAD),
+        unset_type=SEMANTIC_VAD,
+        untyped_type=SEMANTIC_VAD,
+        detector=detector,
+        eagerness=eagerness,
+    )
 
 
 class TurnDetectionFactoryArgs(FactoryArgs):
@@ -50,8 +61,16 @@ class TurnDetectionFactoryArgs(FactoryArgs):
     max_concurrency: int | None = Field(default=None, ge=1)
 
 
-class TurnDetectionStageConfig(StageConfig):
+class TurnDetectionStageConfig(SessionStageConfig):
     factory: TurnDetectionFactoryArgs = Field(default_factory=TurnDetectionFactoryArgs)
+
+    def session_ports(self) -> SessionPorts:
+        return replace(
+            SESSION_PORTS,
+            turn_detection=fused_turn_detection(
+                VADConfig.from_options(self.factory), self.factory.eagerness
+            ),
+        )
 
 
 def turn_detection_stage() -> TurnDetectionStageConfig:

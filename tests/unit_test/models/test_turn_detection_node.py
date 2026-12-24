@@ -727,6 +727,7 @@ def test_factory_resolution_preserves_omitted_and_null_defaults(
         scheduler.session_hooks.defaults.detector.min_speech_duration_ms
         == expected_min_speech_ms
     )
+    assert config.session_ports().turn_detection == scheduler.session_hooks.defaults
 
 
 def test_the_turn_detection_factory_rejects_a_minimum_speech_above_the_cap() -> None:

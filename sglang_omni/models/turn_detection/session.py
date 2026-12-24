@@ -13,12 +13,14 @@ from sglang_omni.audio.smart_turn import SmartTurnEOU
 from sglang_omni.audio.turn_settings import (
     RequestedTurns,
     SemanticVADConfig,
-    TurnDetectionDefaults,
     TurnSettings,
     VADConfig,
 )
 from sglang_omni.audio.vad import VAD_FRAME_SAMPLES
-from sglang_omni.models.turn_detection.node import SMART_TURN_MODEL_REPO
+from sglang_omni.models.turn_detection.node import (
+    SMART_TURN_MODEL_REPO,
+    fused_turn_detection,
+)
 from sglang_omni.models.vad.session import (
     DetectorFactory,
     DetectorSession,
@@ -107,12 +109,7 @@ class TurnDetectionHooks(SessionHooks):
         new_detector: DetectorFactory | None = None,
     ) -> None:
         self.eou_model = eou_model
-        self.defaults = TurnDetectionDefaults(
-            unset_type=SEMANTIC_VAD,
-            untyped_type=SEMANTIC_VAD,
-            detector=vad_config or VADConfig(),
-            eagerness=eagerness,
-        )
+        self.defaults = fused_turn_detection(vad_config or VADConfig(), eagerness)
         self.new_detector = new_detector or SileroSpeechDetector
         self.sessions: dict[SessionIdentity, TurnSession] = {}
 

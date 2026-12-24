@@ -3,15 +3,17 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from pydantic import Field
 
 from sglang_omni.audio.segmentation import MinimumSpeechDurationMs
-from sglang_omni.config.schema import FactoryArgs, StageConfig
+from sglang_omni.audio.turn_settings import TurnDetectionDefaults, VADConfig
+from sglang_omni.config.schema import FactoryArgs, SessionStageConfig
 from sglang_omni.proto.streams import (
     COMMIT,
     CONFIGURE,
     PCM16,
-    SERVER_VAD,
     SESSION_INPUT_SAMPLE_RATE_HZ,
     SESSION_UNIT_MS,
     AudioPort,
@@ -31,7 +33,6 @@ SESSION_PORTS = SessionPorts(
     unit_ms=SESSION_UNIT_MS,
     controls=frozenset({COMMIT, CONFIGURE}),
     hot_settings=frozenset({"turn_detection"}),
-    turn_detection_types=(SERVER_VAD,),
 )
 
 
@@ -51,8 +52,16 @@ class VADFactoryArgs(FactoryArgs):
     max_concurrency: int | None = Field(default=None, ge=1)
 
 
-class VADStageConfig(StageConfig):
+class VADStageConfig(SessionStageConfig):
     factory: VADFactoryArgs = Field(default_factory=VADFactoryArgs)
+
+    def session_ports(self) -> SessionPorts:
+        return replace(
+            SESSION_PORTS,
+            turn_detection=TurnDetectionDefaults(
+                detector=VADConfig.from_options(self.factory)
+            ),
+        )
 
 
 def vad_stage() -> VADStageConfig:

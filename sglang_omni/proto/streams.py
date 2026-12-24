@@ -5,8 +5,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 from sglang_omni.proto.session import OutputChunk, TimedChunk
+
+if TYPE_CHECKING:
+    from sglang_omni.audio.turn_settings import TurnDetectionDefaults
+else:
+    pass
 
 AUDIO = "audio"
 IMAGE = "image"
@@ -264,7 +270,7 @@ class PluginPort:
 
 @dataclass(frozen=True)
 class SessionPorts:
-    """What a pipeline's Session accepts and produces; input is one audio port and the image ports of the nodes that see; hot_settings are the realtime session fields a CONFIGURE control may change while it is open; turn_detection_types are the turn_detection.type values its nodes implement; skips_screen_blocks says its reply audio never speaks what a reply writes between <screen> and </screen>."""
+    """What a pipeline's Session accepts and produces; input is one audio port and the image ports of the nodes that see; hot_settings are the realtime session fields a CONFIGURE control may change while it is open; turn_detection is what the node that detects turns lets a session ask, None where none does; skips_screen_blocks says its reply audio never speaks what a reply writes between <screen> and </screen>."""
 
     input: tuple[AudioPort | ImagePort, ...]
     output: AudioPort | None
@@ -272,7 +278,7 @@ class SessionPorts:
     controls: frozenset[str] = frozenset()
     hot_settings: frozenset[str] = frozenset()
     sampling_parameters: tuple[str, ...] = ()
-    turn_detection_types: tuple[str, ...] = ()
+    turn_detection: TurnDetectionDefaults | None = None
     skips_screen_blocks: bool = False
     # Note (Junnan Li): Ports of the formats a model package defines and publishes, which the realtime protocol forwards as they are beside its audio.
     plugin_output: tuple[PluginPort, ...] = ()
@@ -324,11 +330,15 @@ class SessionPorts:
                 for parameter in node.sampling_parameters
                 if parameter not in self.sampling_parameters
             ),
-            turn_detection_types=self.turn_detection_types
-            + tuple(
-                kind
-                for kind in node.turn_detection_types
-                if kind not in self.turn_detection_types
+            # Of two detectors, the one that takes more types.
+            turn_detection=max(
+                (
+                    detection
+                    for detection in (self.turn_detection, node.turn_detection)
+                    if detection is not None
+                ),
+                key=lambda detection: len(detection.types),
+                default=None,
             ),
             skips_screen_blocks=self.skips_screen_blocks or node.skips_screen_blocks,
         )

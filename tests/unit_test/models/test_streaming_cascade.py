@@ -24,8 +24,10 @@ import yaml
 import sglang_omni.audio.speaker_embedding as speaker_embedding
 from sglang_omni.admission import QueueFullError
 from sglang_omni.audio.segmentation import UtteranceSegmenter
+from sglang_omni.audio.turn_settings import TurnDetectionDefaults, VADConfig
 from sglang_omni.config.manager import ConfigManager
 from sglang_omni.config.runtime import resolve_stage_factory_args
+from sglang_omni.config.schema import StageConfig
 from sglang_omni.config.session_audio import StageGroup
 from sglang_omni.models.fishaudio_drama3.config import Drama3PipelineConfig
 from sglang_omni.models.streaming_cascade.alignment import AlignmentConfig
@@ -79,7 +81,6 @@ from sglang_omni.models.streaming_cascade.speaker_transcription import (
     parse_speaker_segments,
 )
 from sglang_omni.models.streaming_cascade.synthesizers import OpenAISpeechSynthesizer
-from sglang_omni.models.vad.node import vad_stage
 from sglang_omni.models.vad.session import boundary_chunk
 from sglang_omni.proto import StagePayload
 from sglang_omni.proto.request import OmniRequest
@@ -169,7 +170,9 @@ CASCADE_PORTS = SessionPorts(
     controls=frozenset({COMMIT, CONFIGURE, INTERRUPT, TRUNCATE}),
     hot_settings=frozenset({"instructions", "sampling", "turn_detection"}),
     sampling_parameters=("temperature", "max_new_tokens_per_unit"),
-    turn_detection_types=("server_vad",),
+    turn_detection=TurnDetectionDefaults(
+        detector=VADConfig(silence_duration_ms=800, background_margin_db=6.0)
+    ),
 )
 
 
@@ -1516,7 +1519,7 @@ def test_profile_graph_turns_formats_and_ports():
     assert settings.publish["llm"] == [TEXT_DELTA]
     hot_settings = frozenset({"instructions", "sampling"})
     assert settings.ports(200) == replace(
-        CASCADE_PORTS, hot_settings=hot_settings, turn_detection_types=()
+        CASCADE_PORTS, hot_settings=hot_settings, turn_detection=None
     )
     assert declared(unit_ms=100).session_ports().unit_ms == 100
     text_only = ComponentGraphConfig.model_validate(yaml.safe_load(TEXT_ONLY)).ports(
@@ -1537,8 +1540,11 @@ def test_a_stage_group_s_plugin_ports_join_the_graph_and_the_session_once_publis
 ):
     """A stage group's plugin port reaches the graph and the client only once its node publishes its format."""
     motion = PluginPort("motion", "smplh_flame_motion", {"fps": 30})
-    motion_stage = vad_stage().model_copy(
-        update={"name": "motion", "process": "motion"}
+    motion_stage = StageConfig(
+        name="motion",
+        process="motion",
+        terminal=True,
+        factory_path="sglang_omni.models.vad.session.create_scheduler",
     )
     monkeypatch.setattr(
         StreamingCascadePipelineConfig,
@@ -2895,9 +2901,15 @@ def test_profiles_expand_components_into_independent_session_nodes(profile):
         if profile.startswith("qwen3-asr-inkling-2-mini")
         else ()
     )
+    detector = VADConfig(
+        silence_duration_ms=800,
+        background_margin_db=6.0,
+        pause_duration_ms=300 if camera else None,
+    )
     assert config.session_ports() == replace(
         CASCADE_PORTS,
         input=(*CASCADE_PORTS.input, *camera),
+        turn_detection=TurnDetectionDefaults(detector=detector),
         skips_screen_blocks=profile == "qwen3-asr-qwen3.8-27b-vivian-screen",
     )
     assert {

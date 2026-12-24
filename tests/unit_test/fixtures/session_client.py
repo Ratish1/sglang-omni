@@ -7,6 +7,7 @@ import asyncio
 import threading
 from collections.abc import AsyncIterator
 
+from sglang_omni.audio.turn_settings import TurnDetectionDefaults
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import (
     ChunkPayload,
@@ -31,7 +32,7 @@ PORTS = SessionPorts(
     unit_ms=200,
     hot_settings=frozenset({"instructions", "sampling", "turn_detection"}),
     sampling_parameters=("temperature", "max_new_tokens_per_unit"),
-    turn_detection_types=("server_vad",),
+    turn_detection=TurnDetectionDefaults(),
 )
 
 

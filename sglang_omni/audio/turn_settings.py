@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
@@ -41,6 +41,17 @@ class VADConfig:
     pause_duration_ms: int | None = None
     # Speech starts once it has lasted this long without a pause; 0 starts it at its first frame
     min_speech_duration_ms: int = 0
+
+    @classmethod
+    def from_options(cls, options: object) -> VADConfig:
+        """The detector a stage's options describe; an option that is None leaves the detector's own value."""
+        return cls(
+            **{
+                setting.name: value
+                for setting in fields(cls)
+                if (value := getattr(options, setting.name, None)) is not None
+            }
+        )
 
 
 @dataclass(frozen=True)
@@ -110,8 +121,9 @@ class TurnDetectionRequest(BaseModel):
 
 @dataclass(frozen=True, kw_only=True)
 class TurnDetectionDefaults:
-    """What a deployment chooses where a session leaves turn_detection open."""
+    """What a deployment lets a session ask of its turns, and what it chooses where the session leaves that open."""
 
+    types: tuple[TurnDetectionKind, ...] = (SERVER_VAD,)
     # Without turn_detection, and in one that names no type.
     unset_type: TurnDetectionKind = SERVER_VAD
     untyped_type: TurnDetectionKind = SERVER_VAD

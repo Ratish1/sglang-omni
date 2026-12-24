@@ -7,17 +7,20 @@ from typing import ClassVar
 
 from pydantic import Field, model_validator
 
-from sglang_omni.config.schema import PipelineConfig, SessionNodeConfig, StageConfig
+from sglang_omni.config.schema import (
+    PipelineConfig,
+    SessionNodeConfig,
+    SessionStageConfig,
+    StageConfig,
+)
 from sglang_omni.models.ellsa2.node import MOTION_STAGE
 from sglang_omni.models.ellsa2.node import SESSION_PORTS as MOTION_PORTS
 from sglang_omni.models.ellsa2.node import MotionStageConfig, motion_stage
-from sglang_omni.models.turn_detection.node import SESSION_PORTS as TURN_DETECTION_PORTS
 from sglang_omni.models.turn_detection.node import (
     TURN_DETECTION_STAGE,
     TurnDetectionStageConfig,
     turn_detection_stage,
 )
-from sglang_omni.models.vad.node import SESSION_PORTS as VAD_PORTS
 from sglang_omni.models.vad.node import VAD_STAGE, VADStageConfig, vad_stage
 from sglang_omni.proto.session import GRAPH_INPUT, SessionGraph, SessionLimits
 from sglang_omni.proto.streams import (
@@ -86,7 +89,8 @@ class StageGroup:
     pipeline is the config class of the model serving them: its factory
     kwargs for these stages and its pipeline defaults apply here.
     model_path is their checkpoint when it is not the pipeline's
-    model_path; ports is what a node over them accepts and publishes.
+    model_path; ports is what a node over them accepts and publishes, None
+    where nothing reaches the client or the stage's own options decide it.
     """
 
     stages: Callable[[], list[StageConfig]]
@@ -102,8 +106,8 @@ class AudioSessionPipelineConfig(PipelineConfig):
         "sglang_omni.serve.realtime.session_deployment.build_realtime_deployment"
     )
     stage_groups: ClassVar[tuple[StageGroup, ...]] = (
-        StageGroup(lambda: [vad_stage()], None, VAD_PORTS),
-        StageGroup(lambda: [turn_detection_stage()], None, TURN_DETECTION_PORTS),
+        StageGroup(lambda: [vad_stage()], None, None),
+        StageGroup(lambda: [turn_detection_stage()], None, None),
         StageGroup(lambda: [motion_stage()], None, MOTION_PORTS),
     )
     stage_config_types: ClassVar[dict[str, type[StageConfig]]] = {
@@ -227,7 +231,11 @@ class AudioSessionPipelineConfig(PipelineConfig):
             return model.stage_factory_kwargs(stage_name)
 
     def node_ports(self, name: str, node: SessionNodeConfig) -> SessionPorts | None:
-        return self.groups_by_stage()[node.stages[0]].ports
+        stage = self.stage_named(node.stages[0])
+        if isinstance(stage, SessionStageConfig):
+            return stage.session_ports()
+        else:
+            return self.groups_by_stage()[stage.name].ports
 
     def session_ports(self) -> SessionPorts:
         by_node = {

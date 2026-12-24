@@ -31,6 +31,7 @@ FISH_ATD_BACKGROUND_USER_SPEAK = "<|background_user_speak|>"
 # A session without turn_detection has the turn model end its turns, and that model has no eagerness.
 # note (Wenyao Gao): a missing type means server_vad, as in serve/realtime/negotiation.py.
 FISH_TURN_DEFAULTS = TurnDetectionDefaults(
+    types=(SEMANTIC_VAD, SERVER_VAD),
     unset_type=SEMANTIC_VAD,
     untyped_type=SERVER_VAD,
     detector=VADConfig(silence_duration_ms=800),
@@ -42,7 +43,7 @@ FISH_ATD_PORTS = SessionPorts(
     unit_ms=40,
     controls=frozenset({COMMIT, CONFIGURE}),
     hot_settings=frozenset({"turn_detection"}),
-    turn_detection_types=(SEMANTIC_VAD, SERVER_VAD),
+    turn_detection=FISH_TURN_DEFAULTS,
 )
 
 

@@ -22,6 +22,7 @@ from sglang_omni.proto.session import (
     SessionNode,
     TentativeBargeInSourcesResolver,
 )
+from sglang_omni.proto.streams import SessionPorts
 from sglang_omni.speculative.draft_registry import DRAFT_REGISTRY
 
 if TYPE_CHECKING:
@@ -600,6 +601,13 @@ class StageConfig(BaseModel):
 
         A stage type overrides this code-level hook and raises ValueError for a file its factory would refuse, because the factory runs only after every service has booted.
         """
+
+
+class SessionStageConfig(StageConfig):
+    """A stage whose own options decide what its node of a Session graph accepts and publishes."""
+
+    def session_ports(self) -> SessionPorts:
+        raise NotImplementedError
 
 
 class EngineStageConfig(StageConfig):
