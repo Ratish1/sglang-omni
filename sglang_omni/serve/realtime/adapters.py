@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable
 from typing import Protocol
 
 from sglang_omni.admission import ContextExhaustedError, SessionCapacityExhaustedError
@@ -152,10 +152,15 @@ class CoordinatorAdapter(InteractionAdapter):
                 pass
         return audio_prefix_count
 
+    def session_outputs(self) -> AsyncIterator[OutputChunk]:
+        """The pipeline's outputs, each of which the reader takes for the unit in flight."""
+        assert self.session_identity is not None
+        return self.client.session_outputs(self.session_identity)
+
     async def read_session_outputs(self) -> None:
-        assert self.session_identity is not None and self.output_sink is not None
+        assert self.output_sink is not None
         try:
-            async for output in self.client.session_outputs(self.session_identity):
+            async for output in self.session_outputs():
                 if (
                     output.kind == "data"
                     and (output.modality, output.format) in self.plugin_outputs

@@ -40,8 +40,8 @@ The following modules live under `sglang_omni/models/amphionlive/`.
 | `talker_engine.py`, `talker_session.py`, `talker_runner.py` | dots.tts engine construction, reply state and acoustic feedback |
 | `talker_text.py`, `talker_numerals.py` | Stable text prefixes and spoken numbers |
 | `talker_voice.py`, `talker_utils.py` | Voice selection, reference audio and leading silence trimming |
-| `vocoder.py` | Streaming AudioVAE state, PCM16 chunks and reply completion |
-| `realtime.py`, `realtime_events.py`, `realtime_feedback.py` | WebSocket session setup, startup warmup sessions, response events and speaking state |
+| `vocoder.py` | Streaming AudioVAE state, PCM16 chunks, reply completion and the speaking state it reports to the Thinker |
+| `realtime.py`, `realtime_events.py` | WebSocket session setup, startup warmup sessions and response events |
 
 ## Frame processing
 

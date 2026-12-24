@@ -8,6 +8,7 @@ import base64
 import io
 import wave
 from collections import deque
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -23,6 +24,7 @@ from sglang_omni.config.schema import PipelineConfig
 from sglang_omni.models.amphionlive.config import AmphionLivePipelineConfig
 from sglang_omni.models.amphionlive.frame_payloads import (
     AMPHIONLIVE_INSERT_FORMAT,
+    AMPHIONLIVE_OUTPUT_FORMAT,
     FRAME_DURATION_MS,
     FRAME_SAMPLES,
     INPUT_SAMPLE_RATE_HZ,
@@ -36,9 +38,6 @@ from sglang_omni.models.amphionlive.prompt_layout import (
     MAX_SESSION_INSTRUCTION_CHARACTERS,
 )
 from sglang_omni.models.amphionlive.realtime_events import AmphionLiveOutputConverter
-from sglang_omni.models.amphionlive.realtime_feedback import (
-    AmphionLiveControlProxyClient,
-)
 from sglang_omni.models.amphionlive.spec import AmphionLiveSpec
 from sglang_omni.models.amphionlive.talker_utils import (
     VOICE_FILENAME_SUFFIXES,
@@ -196,7 +195,7 @@ class AmphionLiveRealtimeAdapter(CoordinatorAdapter):
 
     def __init__(
         self,
-        client: AmphionLiveControlProxyClient,
+        client: Client,
         pipeline_config: AmphionLivePipelineConfig,
         limits: SessionLimits,
     ) -> None:
@@ -210,11 +209,18 @@ class AmphionLiveRealtimeAdapter(CoordinatorAdapter):
             atomic_consumption=True,
             limits=limits,
         )
-        client.publish = self.publish_speech
         self.input_lock: asyncio.Lock = asyncio.Lock()
         self.next_input_sequence: int = 0
         self.delivery_units: deque[Unit] = deque()
         self.audio_end_ms: float = 0.0
+
+    async def session_outputs(self) -> AsyncIterator[OutputChunk]:
+        async for output in super().session_outputs():
+            if output.kind == "data" and output.format == AMPHIONLIVE_OUTPUT_FORMAT:
+                # note (bianyutong): Speech arrives after its input unit is done, and the adapter drops outputs of finished units.
+                await self.publish_speech(output)
+            else:
+                yield output
 
     async def publish_speech(self, output: OutputChunk) -> None:
         assert self.output_sink is not None
@@ -399,11 +405,7 @@ def create_realtime_deployment(
     def create_adapter(
         limits: SessionLimits = resolved_limits,
     ) -> AmphionLiveRealtimeAdapter:
-        return AmphionLiveRealtimeAdapter(
-            AmphionLiveControlProxyClient(client),
-            pipeline_config,
-            limits,
-        )
+        return AmphionLiveRealtimeAdapter(client, pipeline_config, limits)
 
     return RealtimeDeployment(
         capabilities=Capabilities(
