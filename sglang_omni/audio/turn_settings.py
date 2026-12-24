@@ -3,15 +3,27 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import BaseModel, Field
+
+from sglang_omni.audio.segmentation import MinimumSpeechDurationMs
+from sglang_omni.proto.streams import SEMANTIC_VAD, SERVER_VAD
 
 # What a client may ask of its turns.
 SpeechThreshold = Annotated[float, Field(ge=0, le=1)]
 Milliseconds = Annotated[int, Field(ge=0)]
 Eagerness = Literal["low", "medium", "high", "auto"]
+TurnDetectionKind = Literal["server_vad", "semantic_vad"]
+# The fields of turn_detection a speech detector reads, under the names VADConfig has.
+DETECTOR_FIELDS = (
+    "threshold",
+    "prefix_padding_ms",
+    "silence_duration_ms",
+    "min_speech_duration_ms",
+)
 
 
 @dataclass
@@ -82,3 +94,64 @@ class SemanticVADConfig:
             return max(self.candidate_pause_ms, self.confidence_silence_ms)
         else:
             return self.max_pause_ms
+
+
+class TurnDetectionRequest(BaseModel):
+    """turn_detection as a client writes it; a field that is None or absent is the deployment's to choose."""
+
+    type: TurnDetectionKind | None = None
+    threshold: SpeechThreshold | None = None
+    prefix_padding_ms: Milliseconds | None = None
+    silence_duration_ms: Milliseconds | None = None
+    min_speech_duration_ms: MinimumSpeechDurationMs | None = None
+    eagerness: Eagerness | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class TurnDetectionDefaults:
+    """What a deployment chooses where a session leaves turn_detection open."""
+
+    # Without turn_detection, and in one that names no type.
+    unset_type: TurnDetectionKind = SERVER_VAD
+    untyped_type: TurnDetectionKind = SERVER_VAD
+    detector: VADConfig = field(default_factory=VADConfig)
+    eagerness: str = "medium"
+
+
+@dataclass(frozen=True, kw_only=True)
+class TurnSettings:
+    """How the server ends a session's turns: by the detector's silence, or, with a policy, where the end-of-turn model takes a pause for the end."""
+
+    detector: VADConfig
+    policy: SemanticVADConfig | None = None
+
+
+def read_turn_detection(
+    settings: Mapping[str, object], defaults: TurnDetectionDefaults
+) -> TurnSettings | None:
+    """The turn_detection of a session's settings, read whole against the deployment's defaults; None when the client ends the turns itself."""
+    if "turn_detection" not in settings:
+        requested = TurnDetectionRequest(type=defaults.unset_type)
+    elif settings["turn_detection"] is None:
+        return None
+    elif isinstance(settings["turn_detection"], Mapping):
+        requested = TurnDetectionRequest.model_validate(
+            dict(settings["turn_detection"])
+        )
+    else:
+        raise ValueError("turn_detection must be an object")
+    given = {
+        name: value
+        for name in DETECTOR_FIELDS
+        if (value := getattr(requested, name)) is not None
+    }
+    if (requested.type or defaults.untyped_type) == SEMANTIC_VAD:
+        # A pause the end-of-turn model scores is not the silence that ends a server_vad turn.
+        given.pop("silence_duration_ms", None)
+        eagerness = requested.eagerness
+        policy = SemanticVADConfig.from_eagerness(
+            defaults.eagerness if eagerness in (None, "auto") else eagerness
+        )
+    else:
+        policy = None
+    return TurnSettings(detector=replace(defaults.detector, **given), policy=policy)

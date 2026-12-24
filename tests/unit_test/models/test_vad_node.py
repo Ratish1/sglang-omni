@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from pydantic import ValidationError
 
+from sglang_omni.audio.turn_settings import TurnDetectionDefaults
 from sglang_omni.audio.vad import (
     VAD_FRAME_SAMPLES,
     Emit,
@@ -227,7 +228,7 @@ def test_boundaries_follow_the_input_timeline_and_commit_resets_the_detector():
 
 def test_configure_changes_the_turn_detection_of_one_session_only():
     hooks, _ = scripted([])
-    hooks.config = VADConfig(silence_duration_ms=160)
+    hooks.defaults = TurnDetectionDefaults(detector=VADConfig(silence_duration_ms=160))
     a = Node(hooks, "a")
     b = Node(hooks, "b", params={"turn_detection": {"threshold": 0.9}})
     assert (a.detector.config, b.detector.config.threshold) == (
@@ -240,6 +241,11 @@ def test_configure_changes_the_turn_detection_of_one_session_only():
     assert b.detector.config == VADConfig(threshold=0.9, silence_duration_ms=160)
     a.control(CONFIGURE, instructions="Be terse.")
     assert a.detector.config == VADConfig(silence_duration_ms=800)
+    b.control(CONFIGURE, turn_detection=None)
+    b.control(CONFIGURE, turn_detection={"prefix_padding_ms": 200})
+    assert b.detector.config == VADConfig(
+        prefix_padding_ms=200, silence_duration_ms=160
+    )
     a.control(
         CONFIGURE,
         turn_detection={
@@ -251,6 +257,8 @@ def test_configure_changes_the_turn_detection_of_one_session_only():
     assert a.detector.config == VADConfig(silence_duration_ms=160)
     with pytest.raises(ValidationError):
         a.control(CONFIGURE, turn_detection={"min_speech_duration_ms": 1001})
+    with pytest.raises(ValidationError):
+        a.control(CONFIGURE, turn_detection={"threshold": 7.0})
     with pytest.raises(ValueError, match="turn_detection must be an object"):
         a.control(CONFIGURE, turn_detection=3)
 
@@ -387,7 +395,8 @@ def test_a_short_silence_pauses_the_speech_inside_the_graph_and_the_stop_ends_at
     stage = VADStageConfig.model_validate(
         {**vad_stage().model_dump(), "factory": {"pause_duration_ms": 300}}
     )
-    config = create_scheduler(**resolve_stage_typed_kwargs(stage)).session_hooks.config
+    hooks = create_scheduler(**resolve_stage_typed_kwargs(stage)).session_hooks
+    config = hooks.defaults.detector
     node = Node(
         VADHooks(config, any_sound_is_speech),
         "a",
@@ -505,7 +514,7 @@ def test_the_vad_stage_factory_sets_the_minimum_speech_of_its_sessions():
         {**vad_stage().model_dump(), "factory": {"min_speech_duration_ms": 96}}
     )
     hooks = create_scheduler(**resolve_stage_typed_kwargs(stage)).session_hooks
-    assert hooks.config.min_speech_duration_ms == 96
+    assert hooks.defaults.detector.min_speech_duration_ms == 96
     with pytest.raises(ValidationError):
         VADStageConfig.model_validate(
             {**vad_stage().model_dump(), "factory": {"min_speech_duration_ms": 1001}}
@@ -517,4 +526,4 @@ def test_the_vad_stage_ignores_background_voices_unless_its_factory_sets_null():
     for factory, margin_db in (({}, 6.0), ({"background_margin_db": None}, None)):
         stage = VADStageConfig.model_validate({**declared, "factory": factory})
         hooks = create_scheduler(**resolve_stage_typed_kwargs(stage)).session_hooks
-        assert hooks.config.background_margin_db == margin_db
+        assert hooks.defaults.detector.background_margin_db == margin_db

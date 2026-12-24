@@ -10,7 +10,11 @@ from typing import Protocol
 from pydantic import TypeAdapter
 
 from sglang_omni.audio.segmentation import MinimumSpeechDurationMs
-from sglang_omni.audio.turn_settings import VADConfig
+from sglang_omni.audio.turn_settings import (
+    TurnDetectionDefaults,
+    VADConfig,
+    read_turn_detection,
+)
 from sglang_omni.audio.vad import StreamingVAD, VADEvent
 from sglang_omni.models.vad.node import TURN_DETECTION_FIELDS
 from sglang_omni.proto.request import OmniRequest, StagePayload
@@ -262,21 +266,20 @@ class DetectorSession:
 
 class VADHooks(SessionHooks):
     def __init__(self, config: VADConfig, new_detector: DetectorFactory) -> None:
-        self.config = config
+        self.defaults = TurnDetectionDefaults(detector=config)
         self.new_detector = new_detector
         self.sessions: dict[SessionIdentity, DetectorSession] = {}
 
     def open(self, session_identity: SessionIdentity, request: OmniRequest) -> None:
-        config = turn_detection_config(self.config, request.params)
+        settings = read_turn_detection(request.params, self.defaults)
         self.sessions[session_identity] = DetectorSession(
-            detector=self.new_detector(config),
+            detector=self.new_detector(
+                self.defaults.detector if settings is None else settings.detector
+            ),
             tentative_barge_in=(
                 request.metadata.get(TENTATIVE_BARGE_IN_METADATA_KEY) is not None
             ),
-            is_enabled=not (
-                "turn_detection" in request.params
-                and request.params["turn_detection"] is None
-            ),
+            is_enabled=settings is not None,
         )
 
     def close(self, session_identity: SessionIdentity) -> None:
@@ -317,18 +320,13 @@ class VADHooks(SessionHooks):
         elif chunk_control_type == CONFIGURE:
             if "turn_detection" not in chunk.payload:
                 pass
-            elif chunk.payload["turn_detection"] is None:
-                session.reset()
-                session.is_enabled = False
             else:
-                session.detector.config = turn_detection_config(
-                    replace(
-                        session.detector.config,
-                        silence_duration_ms=self.config.silence_duration_ms,
-                    ),
-                    chunk.payload,
-                )
-                session.is_enabled = True
+                settings = read_turn_detection(chunk.payload, self.defaults)
+                session.is_enabled = settings is not None
+                if settings is None:
+                    session.reset()
+                else:
+                    session.detector.config = settings.detector
         elif chunk.format == SESSION_CONTROL:
             pass
         else:
