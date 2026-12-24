@@ -345,4 +345,4 @@ def test_a_reply_ends_once_haru_has_been_quiet_for_2_s_after_speaking() -> None:
     assert frame(quiet_pcm) == [TURN_STARTED, VOICE_UNIT]
     for _ in range(2 * TURN_END_QUIET_FRAMES):
         assert frame(quiet_pcm) == [VOICE_UNIT]
-    assert state.turn == 2 and state.is_turn_open
+    assert state.reply.turn == 2

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
 import numpy as np
@@ -39,10 +39,9 @@ from sglang_omni.proto.streams import (
     TURN_DONE,
     TURN_END_REASON,
     TURN_INTERRUPTED,
-    TURN_STARTED,
     VOICE_UNIT,
+    ReplyTurn,
     control_type,
-    session_control,
 )
 from sglang_omni.scheduling.session import ChunkEmitter
 from sglang_omni.scheduling.sglang_backend.ar_session import ARSessionAdapter
@@ -82,19 +81,24 @@ class HaruSessionState:
     frame_index: int = 0
     previous_token: torch.Tensor | None = None
     previous_latent: torch.Tensor | None = None
-    # The stream never stops, so a reply is a turn that opens with a frame and ends at a pause, at a cancel or with the input.
+    # The stream never stops, so a reply opens with a frame and ends at a pause, at a cancel or with the input; turn numbers the latest one.
     turn: int = 0
-    is_turn_open: bool = False
+    reply: ReplyTurn = field(default_factory=ReplyTurn)
     has_spoken: bool = False
     quiet_frames: int = 0
     emit: ChunkEmitter | None = None
 
-    def end_turn(self, control: str, t_ms: float, **fields: object) -> TimedChunk:
-        """The end of the open reply at t_ms; the next frame opens another, with a fresh count of quiet frames."""
-        self.is_turn_open = False
+    def end_reply(
+        self,
+        emit: ChunkEmitter,
+        t_ms: float,
+        control: str = TURN_DONE,
+        **fields: object,
+    ) -> None:
+        """End the open reply at t_ms; the next frame opens another, with a fresh count of quiet frames."""
         self.has_spoken = False
         self.quiet_frames = 0
-        return session_control(control, t_ms, self.frame_index, self.turn, **fields)
+        self.reply.end(emit, t_ms, self.frame_index, control, **fields)
 
     def voice_unit(
         self, text: str, pcm: bytes, t_start_ms: float, duration_ms: float
@@ -115,12 +119,9 @@ class HaruSessionState:
         """The chunks of the output frame at frame_index: the start of a reply when none is open, the frame's audio, then its words, and the end of the reply once the audio has been quiet for 2 s after speech."""
         t_start_ms = self.frame_index * frame_duration_ms
         frames: list[TimedChunk] = []
-        if not self.is_turn_open:
+        if self.reply.turn is None:
             self.turn += 1
-            self.is_turn_open = True
-            frames.append(
-                session_control(TURN_STARTED, t_start_ms, self.frame_index, self.turn)
-            )
+            self.reply.open(frames.append, self.turn, t_start_ms, self.frame_index)
         else:
             pass
         frames.append(self.voice_unit("", pcm.tobytes(), t_start_ms, frame_duration_ms))
@@ -140,12 +141,10 @@ class HaruSessionState:
             pass
         if self.quiet_frames == TURN_END_QUIET_FRAMES:
             # note (Haoling Pu): The audio stream goes on in the next reply, so the pause reason tells a client to keep playing what it has buffered.
-            frames.append(
-                self.end_turn(
-                    TURN_DONE,
-                    t_start_ms + frame_duration_ms,
-                    **{TURN_END_REASON: "pause"},
-                )
+            self.end_reply(
+                frames.append,
+                t_start_ms + frame_duration_ms,
+                **{TURN_END_REASON: "pause"},
             )
         else:
             pass
@@ -462,33 +461,35 @@ class HaruSessionAdapter(ARSessionAdapter):
     def control(self, session_identity: SessionIdentity, event: TimedChunk) -> None:
         """A cancel ends the open reply after the frames made so far; the model has no stop, so its next frame opens another."""
         if control_type(event) == INTERRUPT:
-            for chunk in self.end_reply(
-                session_identity, TURN_INTERRUPTED, **{TURN_END_REASON: "cancelled"}
-            ):
-                self.states[session_identity].emit(chunk)
+            self.end_reply(
+                session_identity,
+                self.states[session_identity].emit,
+                TURN_INTERRUPTED,
+                **{TURN_END_REASON: "cancelled"},
+            )
         else:
             pass
 
     def finish_input(
         self, session_identity: SessionIdentity, payload: StagePayload
     ) -> StagePayload:
-        for chunk in self.end_reply(session_identity, TURN_DONE):
-            self.states[session_identity].emit(chunk)
+        self.end_reply(session_identity, self.states[session_identity].emit)
         return payload
 
     def end_reply(
-        self, session_identity: SessionIdentity, control: str, **fields: object
-    ) -> tuple[TimedChunk, ...]:
-        """The end of the open reply after the frames made so far, or nothing when none is open."""
+        self,
+        session_identity: SessionIdentity,
+        emit: ChunkEmitter,
+        control: str = TURN_DONE,
+        **fields: object,
+    ) -> None:
+        """End the open reply after the frames made so far."""
         state = self.states[session_identity]
         config = self.model.config
-        if state.is_turn_open:
-            t_ms = samples_to_ms(
-                state.frame_index * config.frame_samples, config.sample_rate
-            )
-            return (state.end_turn(control, t_ms, **fields),)
-        else:
-            return ()
+        t_ms = samples_to_ms(
+            state.frame_index * config.frame_samples, config.sample_rate
+        )
+        state.end_reply(emit, t_ms, control, **fields)
 
     @torch.no_grad()
     def build(
@@ -583,6 +584,8 @@ class HaruSessionAdapter(ARSessionAdapter):
         assert isinstance(request_data, HaruRequestData)
         assert request_data.frames
         if request_data.ends_input:
-            return (*request_data.frames, *self.end_reply(session_identity, TURN_DONE))
+            frames = list(request_data.frames)
+            self.end_reply(session_identity, frames.append)
+            return frames
         else:
             return request_data.frames
