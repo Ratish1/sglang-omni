@@ -83,12 +83,7 @@ from sglang_omni.serve.realtime.output import (
 )
 from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
-from sglang_omni.serve.realtime.types import (
-    Capabilities,
-    OutputBudgetError,
-    Unit,
-    samples_to_ms,
-)
+from sglang_omni.serve.realtime.types import Capabilities, Unit, samples_to_ms
 
 logger = logging.getLogger(__name__)
 
@@ -752,7 +747,7 @@ def build_session_request(
 
 
 class RealtimeAdapter(SessionBridge):
-    """The bridge with what a native duplex reply needs beside its turns: the record of the units the client was given, which a stop and a truncate cut by, the tail after the input's end, the ids of the model's calls, and the commit of a chunked unit."""
+    """The bridge with what a native duplex reply needs beside its turns: the record of the units the client was given, which a stop and a truncate cut by, the tail after the input's end and the ids of the model's calls."""
 
     def __init__(
         self,
@@ -767,13 +762,6 @@ class RealtimeAdapter(SessionBridge):
         self.call_response_id: str | None = None
         self.call_count = 0
         self.tail_cap_reached = False
-        # note (GitWJW): A buffered chunked unit is not committed to the reply until input_done.
-        self.commits_units = (
-            config.speech.stream_decode_chunks
-            and not config.speech.deliver_partial_audio
-        )
-        self.uncommitted_outputs: list[OutputChunk] = []
-        self.uncommitted_bytes = 0
         super().__init__(
             client,
             PORTS,
@@ -785,30 +773,9 @@ class RealtimeAdapter(SessionBridge):
         )
 
     async def emit_output(self, output: OutputChunk) -> None:
-        """Keep the reply's record as its output arrives. A committed unit waits here for its input_done, so a unit that fails first leaves nothing."""
-        if not self.commits_units:
-            recorded = self.record(output)
-        elif output.kind != "input_done":
-            self.hold_uncommitted(output)
-            recorded = []
-        else:
-            committed = self.uncommitted_outputs
-            self.uncommitted_outputs, self.uncommitted_bytes = [], 0
-            recorded = [item for held in committed for item in self.record(held)]
-            recorded.append(output)
-        for item in recorded:
+        """Keep the reply's record as its output arrives."""
+        for item in self.record(output):
             await super().emit_output(item)
-
-    def hold_uncommitted(self, output: OutputChunk) -> None:
-        size_bytes = len(repr(output.payload).encode())
-        if (
-            len(self.uncommitted_outputs) >= self.limits.max_output_chunks
-            or self.uncommitted_bytes + size_bytes > self.limits.max_output_bytes
-        ):
-            raise OutputBudgetError("native unit output budget exhausted")
-        else:
-            self.uncommitted_outputs.append(output)
-            self.uncommitted_bytes += size_bytes
 
     def record(self, output: OutputChunk) -> list[OutputChunk]:
         """Note what an output adds to the latest reply, or that it ends it; a reply the client had stopped ends interrupted, and one the tail's cap ended is truncated."""

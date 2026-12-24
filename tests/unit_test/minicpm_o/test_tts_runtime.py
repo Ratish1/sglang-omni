@@ -27,7 +27,7 @@ from sglang_omni.proto.streams import (
     TURN_STARTED,
     VOICE_UNIT,
 )
-from sglang_omni.scheduling.session import SessionAppend, SessionContext
+from sglang_omni.scheduling.session import ChunkEmitter, SessionAppend, SessionContext
 from sglang_omni.scheduling.speaker_cache import estimate_cache_bytes
 
 PRE_LOOKAHEAD = 3
@@ -177,10 +177,9 @@ def test_turn_reset_restores_untouched_prompt_caches() -> None:
     assert state.caches[0]["estimator_attention_cache"].sum() == 0
 
 
-@pytest.mark.parametrize("stream_decode_chunks", [False, True])
-def test_speech_unit_pcm_and_final_markers(
-    stream_decode_chunks: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def open_speech_hooks(
+    *, stream_decode_chunks: bool, deliver_partial_audio: bool
+) -> SpeechHooks:
     runtime = MiniCPMOVocoderRuntime(
         FakeCode2Wav(), max_state_bytes_per_session=1 << 30, max_open_sessions=2
     )
@@ -189,21 +188,17 @@ def test_speech_unit_pcm_and_final_markers(
         b"voice",
         gather_window_ms=0,
         stream_decode_chunks=stream_decode_chunks,
+        deliver_partial_audio=deliver_partial_audio,
     )
-    session_identity = SessionIdentity("session")
-    request = OmniRequest(inputs=None)
-    hooks.open(session_identity, request)
+    hooks.open(SessionIdentity("session"), OmniRequest(inputs=None))
+    return hooks
 
-    stream_batch = Mock(wraps=runtime.token2wav.stream_batch)
-    monkeypatch.setattr(runtime.token2wav, "stream_batch", stream_batch)
-    outputs: list[tuple[TimedChunk, int]] = []
 
-    def emit(chunk: TimedChunk) -> None:
-        outputs.append((chunk, stream_batch.call_count))
-
+def final_speech_unit(emit: ChunkEmitter) -> SessionAppend:
+    """The last unit of a reply, whose speech takes three decode rounds."""
     payload = StagePayload(
         request_id="unit",
-        request=request,
+        request=OmniRequest(inputs=None),
         data={
             "ends_previous_turn": False,
             "end_of_turn": True,
@@ -215,19 +210,72 @@ def test_speech_unit_pcm_and_final_markers(
             "is_listen": False,
         },
     )
-    append = SessionAppend(
+    return SessionAppend(
         chunk=TimedChunk("audio", 0, 1000, 1, None, eos=True),
         payload=payload,
         context=SessionContext(
-            session_identity=session_identity, cancelled=Event(), emit=emit
+            session_identity=SessionIdentity("session"), cancelled=Event(), emit=emit
         ),
     )
+
+
+@pytest.mark.parametrize("deliver_partial_audio", [False, True])
+def test_a_unit_that_fails_between_its_chunks_leaves_only_chunks_delivered_as_made(
+    deliver_partial_audio: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hooks = open_speech_hooks(
+        stream_decode_chunks=True, deliver_partial_audio=deliver_partial_audio
+    )
+    decode = hooks.runtime.token2wav.stream_batch
+    outputs: list[TimedChunk] = []
+
+    def fail_second_round(chunks: list[StreamChunk]) -> list[tuple[bytes, tuple]]:
+        monkeypatch.setattr(
+            hooks.runtime.token2wav,
+            "stream_batch",
+            Mock(side_effect=torch.OutOfMemoryError("decode failed")),
+        )
+        return decode(chunks)
+
+    monkeypatch.setattr(hooks.runtime.token2wav, "stream_batch", fail_second_round)
+
+    with pytest.raises(torch.OutOfMemoryError, match="decode failed"):
+        hooks.append_batch([final_speech_unit(outputs.append)])
+
+    is_heard = any(chunk.format == VOICE_UNIT for chunk in outputs)
+    assert is_heard is deliver_partial_audio
+
+
+@pytest.mark.parametrize(
+    ("stream_decode_chunks", "deliver_partial_audio", "rounds_before_each_chunk"),
+    [(False, False, [3]), (True, True, [1, 2, 3]), (True, False, [3, 3, 3])],
+)
+def test_speech_unit_pcm_and_final_markers(
+    stream_decode_chunks: bool,
+    deliver_partial_audio: bool,
+    rounds_before_each_chunk: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hooks = open_speech_hooks(
+        stream_decode_chunks=stream_decode_chunks,
+        deliver_partial_audio=deliver_partial_audio,
+    )
+    runtime = hooks.runtime
+    stream_batch = Mock(wraps=runtime.token2wav.stream_batch)
+    monkeypatch.setattr(runtime.token2wav, "stream_batch", stream_batch)
+    outputs: list[tuple[TimedChunk, int]] = []
+
+    def emit(chunk: TimedChunk) -> None:
+        outputs.append((chunk, stream_batch.call_count))
+
+    append = final_speech_unit(emit)
+    payload = append.payload
 
     assert hooks.append_batch([append]) == [payload]
     assert payload.data is None
     assert [
         round_count for chunk, round_count in outputs if chunk.format == VOICE_UNIT
-    ] == ([1, 2, 3] if stream_decode_chunks else [3])
+    ] == rounds_before_each_chunk
     emitted = [chunk for chunk, _ in outputs]
     chunks = [chunk for chunk in emitted if chunk.format == VOICE_UNIT]
     assert [

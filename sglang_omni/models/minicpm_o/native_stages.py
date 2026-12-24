@@ -4,7 +4,7 @@
 import logging
 import threading
 from collections import OrderedDict, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -73,7 +73,9 @@ from sglang_omni.proto.streams import (
 from sglang_omni.scheduling.omni_scheduler import OmniScheduler
 from sglang_omni.scheduling.session import (
     BatchedSessionHooks,
+    ChunkEmitter,
     SessionAppend,
+    SessionContext,
     SessionScheduler,
 )
 from sglang_omni.scheduling.stage_cache import StageCacheStats, register_stage_cache
@@ -344,10 +346,12 @@ class SpeechHooks(BatchedSessionHooks):
         *,
         gather_window_ms: float,
         stream_decode_chunks: bool = False,
+        deliver_partial_audio: bool = False,
     ) -> None:
         self.runtime, self.reference_audio = runtime, reference_audio
         self.gather_window_ms = gather_window_ms
         self.stream_decode_chunks = stream_decode_chunks
+        self.holds_units = stream_decode_chunks and not deliver_partial_audio
         self.states: dict[SessionIdentity, SpeechState] = {}
 
     def open(self, session_identity: SessionIdentity, request: OmniRequest) -> None:
@@ -428,6 +432,25 @@ class SpeechHooks(BatchedSessionHooks):
         state.turn += 1
 
     def append_batch(self, appends: list[SessionAppend]) -> list[StagePayload]:
+        """Speak the units; one vocoded in chunks leaves whole once all of them are done, so a unit that fails leaves nothing, unless its chunks are to be delivered as they are made."""
+        if not self.holds_units:
+            return self.speak(appends)
+        else:
+            held: list[tuple[ChunkEmitter, TimedChunk]] = []
+
+        def hold(context: SessionContext) -> SessionContext:
+            return replace(
+                context, emit=lambda chunk: held.append((context.emit, chunk))
+            )
+
+        payloads = self.speak(
+            [replace(append, context=hold(append.context)) for append in appends]
+        )
+        for emit, chunk in held:
+            emit(chunk)
+        return payloads
+
+    def speak(self, appends: list[SessionAppend]) -> list[StagePayload]:
         for append in appends:
             if append.payload.data["ends_previous_turn"]:
                 ((_, waveform),) = self.runtime.synthesize_batch(
@@ -674,6 +697,7 @@ def create_speech_scheduler(
     enable_fused_qkv: bool = DEFAULT_SPEECH_SETTINGS.enable_fused_qkv,
     gather_window_ms: float = DEFAULT_SPEECH_SETTINGS.gather_window_ms,
     stream_decode_chunks: bool = DEFAULT_SPEECH_SETTINGS.stream_decode_chunks,
+    deliver_partial_audio: bool = DEFAULT_SPEECH_SETTINGS.deliver_partial_audio,
 ) -> SessionScheduler:
     resolved_device = resolve_concrete_device(device, gpu_id)
     device = str(resolved_device)
@@ -735,6 +759,7 @@ def create_speech_scheduler(
             reference_audio_bytes,
             gather_window_ms=gather_window_ms,
             stream_decode_chunks=stream_decode_chunks,
+            deliver_partial_audio=deliver_partial_audio,
         ),
         max_open_sessions=max_open_sessions,
         max_state_bytes_per_session=max_state_bytes_per_session,

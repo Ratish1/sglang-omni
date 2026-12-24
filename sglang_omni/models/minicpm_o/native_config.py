@@ -231,6 +231,7 @@ class MiniCPMODuplexPipelineConfig(PipelineConfig):
                 )
                 kwargs["gather_window_ms"] = self.speech.gather_window_ms
                 kwargs["stream_decode_chunks"] = self.speech.stream_decode_chunks
+                kwargs["deliver_partial_audio"] = self.speech.deliver_partial_audio
             else:
                 pass
             return kwargs
