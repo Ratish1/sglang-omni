@@ -14,10 +14,8 @@ from sglang_omni.proto.streams import (
     RUNNING_TEXT,
     SESSION_REPLY_TURN,
     TEXT,
-    TURN_DONE,
     TURN_END_REASON,
-    TURN_STARTED,
-    session_control,
+    ReplyTurn,
 )
 from sglang_omni.scheduling.session import (
     SessionContext,
@@ -29,9 +27,12 @@ from sglang_omni.scheduling.session import (
 class NemotronSessionHooks(SessionHooks):
     def __init__(self, engine: NemotronBatchEngine) -> None:
         self.engine = engine
+        # The session is one reply, which opens with the first text, or with the input's end when nothing was heard, and ends with the input.
+        self.replies: dict[SessionIdentity, ReplyTurn] = {}
 
     def open(self, session_identity: SessionIdentity, request: OmniRequest) -> None:
         self.engine.open(session_identity, request).result()
+        self.replies[session_identity] = ReplyTurn()
 
     def append(
         self, chunk: TimedChunk, payload: StagePayload, context: SessionContext
@@ -44,18 +45,10 @@ class NemotronSessionHooks(SessionHooks):
             if context.cancelled.is_set():
                 raise RuntimeError("Nemotron append cancelled")
             elif result.text or result.is_final:
-                # The session is one reply: its turn opens with the first text, or with the input's end when nothing was heard, and ends with the input.
-                if result.is_first_output:
-                    context.emit(
-                        session_control(
-                            TURN_STARTED,
-                            chunk.t_start_ms,
-                            chunk.seq,
-                            SESSION_REPLY_TURN,
-                        )
-                    )
-                else:
-                    pass
+                reply = self.replies[context.session_identity]
+                reply.open(
+                    context.emit, SESSION_REPLY_TURN, chunk.t_start_ms, chunk.seq
+                )
                 context.emit(
                     TimedChunk(
                         modality=TEXT,
@@ -69,18 +62,15 @@ class NemotronSessionHooks(SessionHooks):
                             "full_text": result.full_text,
                             "is_first_output": result.is_first_output,
                         },
-                        turn=SESSION_REPLY_TURN,
+                        turn=reply.turn,
                     )
                 )
                 if result.is_final:
-                    context.emit(
-                        session_control(
-                            TURN_DONE,
-                            chunk.t_start_ms + chunk.duration_ms,
-                            chunk.seq,
-                            SESSION_REPLY_TURN,
-                            **{TURN_END_REASON: "audio_end"},
-                        )
+                    reply.end(
+                        context.emit,
+                        chunk.t_start_ms + chunk.duration_ms,
+                        chunk.seq,
+                        **{TURN_END_REASON: "audio_end"},
                     )
                 else:
                     pass
@@ -96,6 +86,7 @@ class NemotronSessionHooks(SessionHooks):
             raise
 
     def close(self, session_identity: SessionIdentity) -> None:
+        self.replies.pop(session_identity, None)
         self.engine.close(session_identity).result()
 
     def usage(self, session_identity: SessionIdentity) -> ResourceUsage:
