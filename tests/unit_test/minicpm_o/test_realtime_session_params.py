@@ -33,6 +33,7 @@ from sglang_omni.models.minicpm_o.session_adapters import (
     DELEGATE_FUNCTION_NAME,
     build_realtime_deployment,
 )
+from sglang_omni.pipeline.sessions import admit_input
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import (
     OutputChunk,
@@ -44,6 +45,7 @@ from sglang_omni.proto.streams import (
     AUDIO,
     CONTROL,
     INTERRUPT,
+    PCM16,
     SESSION_CONTROL,
     TRUNCATE,
 )
@@ -923,6 +925,26 @@ async def test_an_answer_goes_to_the_thinker_under_the_call_the_client_was_given
         event.call_id for event in events if isinstance(event, FunctionCallFinished)
     ] == [CALL_ID]
     assert coordinator.controlled == [answer_of(CALL_ID, "Sunny.")]
+
+
+def test_a_unit_holds_every_frame_the_client_is_granted_at_its_largest() -> None:
+    deployment = build_realtime_deployment(
+        Client(VoiceCoordinator()), MiniCPMODuplexPipelineConfig(model_path="unused")
+    )
+    image_format = deployment.capabilities.to_granted_capabilities()[
+        "input_image_format"
+    ]
+    frame_count = max(
+        image_format["max_frames_per_unit"], image_format["max_stack_frames"]
+    )
+    images = [bytes(image_format["max_bytes"])] * frame_count
+    unit_audio = bytes(deployment.capabilities.native_unit_bytes)
+    chunk = TimedChunk(
+        "audio", 0, 1000, 0, {"pcm": unit_audio, "images": images}, format=PCM16
+    )
+    adapter = deployment.adapter_factory()
+    admitted, _ = admit_input(chunk, adapter.limits, {}, set())
+    assert admitted == chunk
 
 
 def test_the_deployment_grants_the_client_stop() -> None:

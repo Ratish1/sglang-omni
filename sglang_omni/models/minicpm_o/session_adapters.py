@@ -43,7 +43,13 @@ from sglang_omni.models.minicpm_o.thinker_state import (
     ReplyUnit,
 )
 from sglang_omni.proto.request import OmniRequest, StagePayload
-from sglang_omni.proto.session import OutputChunk, SessionIdentity, TimedChunk
+from sglang_omni.proto.session import (
+    DEFAULT_MAX_CHUNK_BYTES,
+    OutputChunk,
+    SessionIdentity,
+    SessionLimits,
+    TimedChunk,
+)
 from sglang_omni.proto.streams import (
     INTERRUPT,
     PCM16,
@@ -748,7 +754,12 @@ def build_session_request(
 class RealtimeAdapter(SessionBridge):
     """The bridge with what a native duplex reply needs beside its turns: the record of the units the client was given, which a stop and a truncate cut by, the tail after the input's end, the ids of the model's calls, and the commit of a chunked unit."""
 
-    def __init__(self, client: Client, config: MiniCPMODuplexPipelineConfig) -> None:
+    def __init__(
+        self,
+        client: Client,
+        config: MiniCPMODuplexPipelineConfig,
+        limits: SessionLimits,
+    ) -> None:
         self.reply: Reply | None = None
         # The calls the client was given in this session.
         self.call_serial = 0
@@ -766,6 +777,7 @@ class RealtimeAdapter(SessionBridge):
         super().__init__(
             client,
             PORTS,
+            limits=limits,
             request_builder=partial(build_session_request, config),
             reply_format=ReplyFormat(
                 "{session}-response-{reply}", "{response}-message"
@@ -1024,28 +1036,35 @@ def build_realtime_deployment(
         for slice_count, frame_count in enumerate(image_frames_per_unit, start=1)
         if frame_count >= STACKED_UNIT_IMAGES
     ]
-    return RealtimeDeployment(
-        Capabilities(
-            native_unit_ms=UNIT_MS,
-            output_sample_rate_hz=OUTPUT_SAMPLE_RATE,
-            output_modalities=("audio", "text"),
-            input_modalities=("audio", "image"),
-            image_frames_per_unit=image_frames_per_unit,
-            default_max_slice_nums=config.vision.max_slice_nums,
-            # note (CuzMi): A deployment without room for two frames per unit cannot carry a stacked frame.
-            max_stack_frames=(
-                config.vision.stack_frames_limit if stacking_slice_counts else 1
-            ),
-            max_stack_slice_nums=max(stacking_slice_counts, default=1),
-            tail_policy="pad",
-            supports_natural_finish=True,
-            supports_reference_audio=True,
-            supports_truncate=True,
-            supports_cancel=True,
-            sampling_parameters=tuple(MiniCPMODuplexSampling.model_fields),
-            function_names=(DELEGATE_FUNCTION_NAME,),
+    capabilities = Capabilities(
+        native_unit_ms=UNIT_MS,
+        output_sample_rate_hz=OUTPUT_SAMPLE_RATE,
+        output_modalities=("audio", "text"),
+        input_modalities=("audio", "image"),
+        image_frames_per_unit=image_frames_per_unit,
+        default_max_slice_nums=config.vision.max_slice_nums,
+        # note (CuzMi): A deployment without room for two frames per unit cannot carry a stacked frame.
+        max_stack_frames=(
+            config.vision.stack_frames_limit if stacking_slice_counts else 1
         ),
-        partial(RealtimeAdapter, client, config),
+        max_stack_slice_nums=max(stacking_slice_counts, default=1),
+        tail_policy="pad",
+        supports_natural_finish=True,
+        supports_reference_audio=True,
+        supports_truncate=True,
+        supports_cancel=True,
+        sampling_parameters=tuple(MiniCPMODuplexSampling.model_fields),
+        function_names=(DELEGATE_FUNCTION_NAME,),
+    )
+    # A unit's frames ride in the chunk of its audio, so the chunk has room for as many as a client is granted, each at its largest.
+    frame_count = max(*image_frames_per_unit, capabilities.max_stack_frames)
+    limits = SessionLimits(
+        max_chunk_bytes=DEFAULT_MAX_CHUNK_BYTES
+        + frame_count * capabilities.max_image_bytes
+    )
+    return RealtimeDeployment(
+        capabilities,
+        partial(RealtimeAdapter, client, config, limits),
         limits=runtime_limits_for_pipeline(config),
         max_connections=config.max_sessions,
     )
