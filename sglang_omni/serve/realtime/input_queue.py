@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+"""What the client sent and the session has not taken yet, in one order."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from dataclasses import dataclass
+
+
+@dataclass(kw_only=True)
+class CallAnswer:
+    """The client's result of a function call; completion says whether the session took it."""
+
+    call_id: str
+    output: str
+    completion: asyncio.Future[None]
+
+    def finish(self, error: Exception | None = None) -> None:
+        if self.completion.cancelled():
+            return
+        elif error is not None:
+            self.completion.set_exception(error)
+        else:
+            self.completion.set_result(None)
+
+
+InputItem = bytearray | CallAnswer
+
+
+class InputQueue:
+    """Spans of audio and the answers between them."""
+
+    def __init__(self) -> None:
+        self.items: deque[InputItem] = deque()
+
+    @property
+    def audio_bytes(self) -> int:
+        return sum(len(item) for item in self.items if isinstance(item, bytearray))
+
+    @property
+    def answers(self) -> list[CallAnswer]:
+        return [item for item in self.items if isinstance(item, CallAnswer)]
+
+    def append_audio(self, pcm: bytes) -> None:
+        if self.items and isinstance(self.items[-1], bytearray):
+            self.items[-1].extend(pcm)
+        else:
+            self.items.append(bytearray(pcm))
+
+    def append_answer(self, answer: CallAnswer, unit_bytes: int) -> None:
+        """Queue an answer behind the whole units; a unit still filling up is not split, so the answer goes before it."""
+        filling = self.audio_bytes % unit_bytes
+        if filling:
+            span = self.items.pop()
+            whole, partial = span[:-filling], span[-filling:]
+            self.items.extend(item for item in (whole, answer, partial) if item)
+        else:
+            self.items.append(answer)
+
+    def front(self) -> InputItem | None:
+        """The next item; an answer whose sender has gone is passed over."""
+        while self.items and (
+            isinstance(self.items[0], CallAnswer)
+            and self.items[0].completion.cancelled()
+        ):
+            self.items.popleft()
+        return self.items[0] if self.items else None
+
+    def pop(self) -> InputItem:
+        return self.items.popleft()
+
+    def take_audio(self, byte_count: int) -> bytes:
+        """The audio at the front, at most byte_count of it and none past an answer."""
+        if not self.items or not isinstance(self.items[0], bytearray):
+            return b""
+        else:
+            span = self.items[0]
+        pcm = bytes(span[:byte_count])
+        del span[:byte_count]
+        if span:
+            pass
+        else:
+            self.items.popleft()
+        return pcm
+
+    def drop_audio(self) -> None:
+        self.items = deque(self.answers)

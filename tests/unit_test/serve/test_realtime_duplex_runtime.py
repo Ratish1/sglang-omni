@@ -2818,6 +2818,53 @@ async def test_ordered_tool_input_skips_cancelled_result_without_separate_eos(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("clears", [False, True])
+async def test_an_ordered_answer_goes_before_the_unit_still_filling_up(
+    clears: bool,
+) -> None:
+    taken: list[str] = []
+
+    class OrderedAdapter(GatedAdapter):
+        async def process(self, unit: Unit) -> int:
+            taken.append(
+                f"{unit.start_sample} to {unit.start_sample + unit.real_samples}"
+            )
+            return await super().process(unit)
+
+        async def answer_call(self, call_id: str, output: str) -> None:
+            taken.append(output)
+
+    adapter = OrderedAdapter([])
+    async with open_runtime(
+        adapter, capabilities=Capabilities(ordered_tool_inputs=True)
+    ) as runtime:
+        unit_samples, half = UNIT_BYTES // 2, bytes(UNIT_BYTES // 2)
+        await runtime.append(bytes(UNIT_BYTES), 0, None, "in flight")
+        await asyncio.wait_for(adapter.has_started.wait(), TEST_WAIT_TIMEOUT_SECONDS)
+        await runtime.append(bytes(UNIT_BYTES) + half, 1, None, "one and a half")
+        answer = asyncio.create_task(runtime.answer_call("call", "answer"))
+        await asyncio.sleep(0)
+        if clears:
+            await runtime.clear("clear")
+            await runtime.append(bytes(UNIT_BYTES), 2, None, "after")
+        else:
+            await runtime.append(half, 2, None, "the other half")
+        adapter.release.set()
+        await asyncio.wait_for(answer, TEST_WAIT_TIMEOUT_SECONDS)
+        await runtime.end("end")
+        await receive_until(runtime, Drained)
+    half_samples = unit_samples // 2
+    first = f"0 to {unit_samples}"
+    if clears:
+        start = 2 * unit_samples + half_samples
+        assert taken[:3] == [first, "answer", f"{start} to {start + unit_samples}"]
+    else:
+        second = f"{unit_samples} to {2 * unit_samples}"
+        third = f"{2 * unit_samples} to {3 * unit_samples}"
+        assert taken[:4] == [first, second, "answer", third]
+
+
+@pytest.mark.asyncio
 async def test_unordered_tool_result_after_input_end() -> None:
     """Ending audio input must not block a direct tool response."""
     answers: list[tuple[str, str]] = []
