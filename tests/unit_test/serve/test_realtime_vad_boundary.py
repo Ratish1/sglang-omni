@@ -349,3 +349,21 @@ async def test_an_utterance_after_long_silence_commits_its_own_audio(
     assert speech in committed
     assert len(committed) <= len(speech) + len(make_pcm(16))
     await stop(adapter)
+
+
+@pytest.mark.asyncio
+async def test_an_utterance_keeps_the_speech_its_minimum_duration_waited_for(
+    deterministic_vad_frames,
+):
+    speech = speechish(20, seed=0)
+    adapter, commits = make_adapter()
+    turn_detection = {"prefix_padding_ms": 0, "min_speech_duration_ms": 480}
+    await adapter.update({"audio": {"input": {"turn_detection": turn_detection}}})
+    await append(adapter, make_pcm(25))
+    frame_bytes = len(make_pcm(1))
+    for start in range(0, len(speech), frame_bytes):
+        await append(adapter, speech[start : start + frame_bytes])
+    await append(adapter, make_pcm(16))
+    assert len(commits) == 1
+    assert wav_pcm(commits[0][1]).startswith(speech)
+    await stop(adapter)

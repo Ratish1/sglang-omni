@@ -5,12 +5,14 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from sglang_omni.audio.turn_settings import read_turn_detection
 from sglang_omni.audio.vad import Emit, VADEvent
 from sglang_omni.serve.realtime import completion_turns
-from sglang_omni.serve.realtime.completion_turns import CompletionTurnAdapter
-from sglang_omni.serve.realtime.events import TurnDetection
+from sglang_omni.serve.realtime.completion_turns import (
+    TURN_DEFAULTS,
+    CompletionTurnAdapter,
+)
 from sglang_omni.serve.realtime.negotiation import merge_config
-from sglang_omni.serve.realtime.turn_detector import TurnDetectorBuild
 from tests.unit_test.fixtures.realtime_fakes import read_at_once
 
 
@@ -46,10 +48,13 @@ async def test_speech_start_honors_interrupt_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     adapter = make_adapter(monkeypatch)
-    adapter.output_modalities = ("text", "audio")
-    adapter.turn_detection = TurnDetection(
-        type="server_vad",
-        interrupt_response=interrupt_response,
+    await adapter.update(
+        {
+            "output_modalities": ["text", "audio"],
+            **turn_detection_config(
+                {"type": "server_vad", "interrupt_response": interrupt_response}
+            ),
+        }
     )
     adapter.active_response_has_audio = True
     adapter.cancel_active_response = AsyncMock()  # type: ignore[method-assign]
@@ -71,10 +76,8 @@ async def test_partial_turn_detection_update_preserves_interrupt_opt_out(
     await adapter.update(first)
     await adapter.update(merge_config(first, turn_detection_config({"threshold": 0.7})))
 
-    turn_detection = adapter.turn_detection
-    assert turn_detection is not None
-    assert turn_detection.threshold == 0.7
-    assert turn_detection.interrupt_response is False
+    assert adapter.turns.detector.threshold == 0.7
+    assert adapter.interrupts_reply is False
 
     adapter.active_response_has_audio = True
     adapter.cancel_active_response = AsyncMock()  # type: ignore[method-assign]
@@ -93,9 +96,7 @@ async def test_interrupt_only_update_does_not_rebuild_semantic_detector(
     current = turn_detection_config(
         {"type": "semantic_vad", "eagerness": "high", "interrupt_response": True}
     )
-    adapter.turn_detection = TurnDetection.model_validate(
-        current["audio"]["input"]["turn_detection"]
-    )
+    adapter.turns = read_turn_detection(current["audio"]["input"], TURN_DEFAULTS)
 
     await adapter.update(
         merge_config(current, turn_detection_config({"interrupt_response": False}))
@@ -103,8 +104,8 @@ async def test_interrupt_only_update_does_not_rebuild_semantic_detector(
 
     assert adapter.vad is active_detector
     builder.assert_not_called()
-    assert adapter.turn_detection.eagerness == "high"
-    assert adapter.turn_detection.interrupt_response is False
+    assert adapter.turns.policy.eagerness == "high"
+    assert adapter.interrupts_reply is False
 
 
 @pytest.mark.asyncio
@@ -113,29 +114,17 @@ async def test_type_switch_preserves_interrupt_opt_out(
 ) -> None:
     adapter = make_adapter(monkeypatch)
     semantic_detector = FakeVAD()
-    builder = Mock(
-        return_value=TurnDetectorBuild(
-            semantic_detector,
-            {
-                "type": "semantic_vad",
-                "eagerness": "medium",
-                "interrupt_response": False,
-            },
-        )
-    )
+    builder = Mock(return_value=semantic_detector)
     monkeypatch.setattr(completion_turns, "build_turn_detector", builder)
     current = turn_detection_config(
         {"type": "server_vad", "silence_duration_ms": 800, "interrupt_response": False}
     )
-    adapter.turn_detection = TurnDetection.model_validate(
-        current["audio"]["input"]["turn_detection"]
-    )
+    adapter.turns = read_turn_detection(current["audio"]["input"], TURN_DEFAULTS)
 
     await adapter.update(
         merge_config(current, turn_detection_config({"type": "semantic_vad"}))
     )
 
-    assert builder.call_args.args[0]["type"] == "semantic_vad"
-    assert builder.call_args.args[0]["interrupt_response"] is False
+    assert builder.call_args.args[0].type == "semantic_vad"
     assert adapter.vad is semantic_detector
-    assert adapter.turn_detection.interrupt_response is False
+    assert adapter.interrupts_reply is False

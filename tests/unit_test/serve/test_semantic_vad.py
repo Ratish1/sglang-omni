@@ -17,6 +17,7 @@ from sglang_omni.audio.smart_turn import (
     load_smart_turn,
     resolve_model_path,
 )
+from sglang_omni.audio.turn_settings import TurnDetectionDefaults, read_turn_detection
 from sglang_omni.audio.vad import VAD_FRAME_SAMPLES, Emit, VADEvent
 from sglang_omni.models.turn_detection.node import SMART_TURN_MODEL_REPO
 from sglang_omni.serve.realtime.turn_detector import build_turn_detector
@@ -124,40 +125,27 @@ def test_inference_failure_uses_fixed_silence_fallback(caplog):
     assert eou.calls == 1
 
 
-def test_detector_factory_normalizes_missing_semantic_model():
-    fake_server = object()
-    with patch(
-        "sglang_omni.serve.realtime.turn_detector.StreamingVAD",
-        return_value=fake_server,
-    ):
-        build = build_turn_detector(
-            {"type": "semantic_vad", "eagerness": "high"},
-            smart_turn_model=None,
-        )
-
-    assert build.detector is fake_server
-    assert build.effective_config["type"] == "server_vad"
-    assert build.effective_config["eagerness"] is None
-
-
 def test_semantic_factory_applies_silero_options():
     fake_detector = object()
     with patch(
         "sglang_omni.serve.realtime.turn_detector.SemanticTurnDetector",
         return_value=fake_detector,
     ) as detector_type:
-        build = build_turn_detector(
-            {
-                "type": "semantic_vad",
-                "eagerness": "high",
-                "threshold": 0.7,
-                "prefix_padding_ms": 120,
-            },
+        turn_detection = {
+            "type": "semantic_vad",
+            "eagerness": "high",
+            "threshold": 0.7,
+            "prefix_padding_ms": 120,
+        }
+        detector = build_turn_detector(
+            read_turn_detection(
+                {"turn_detection": turn_detection}, TurnDetectionDefaults()
+            ),
             smart_turn_model=FakeEOU([0.9]),
         )
 
     config = detector_type.call_args.args[1]
-    assert build.detector is fake_detector
+    assert detector is fake_detector
     assert config.speech_threshold == 0.7
     assert config.prefix_padding_ms == 120
 

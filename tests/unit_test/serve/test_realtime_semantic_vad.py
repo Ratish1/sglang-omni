@@ -7,12 +7,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from sglang_omni.audio.turn_settings import SemanticVADConfig, read_turn_detection
 from sglang_omni.serve.realtime.completion_turns import (
+    TURN_DEFAULTS,
     CompletionTurnAdapter,
     completion_turn_capabilities,
 )
-from sglang_omni.serve.realtime.events import TurnDetection
-from sglang_omni.serve.realtime.turn_detector import TurnDetectorBuild
 from sglang_omni.serve.realtime.types import ProtocolError
 from tests.unit_test.fixtures.realtime_fakes import read_at_once
 
@@ -53,34 +53,16 @@ async def test_semantic_update_replaces_detector_and_clears_pending_audio():
     initial, semantic = FakeDetector(), FakeDetector()
     adapter = make_adapter(initial)
     adapter.audio_buffer.buf.extend(b"\x01\x00" * 32)
-    build = TurnDetectorBuild(semantic, {"type": "semantic_vad", "eagerness": "medium"})
     with patch(
         "sglang_omni.serve.realtime.completion_turns.build_turn_detector",
-        return_value=build,
+        return_value=semantic,
     ):
         await adapter.update(config({"type": "semantic_vad", "eagerness": "medium"}))
 
     assert adapter.vad is semantic and initial.reset_calls == 1
     assert adapter.audio_buffer.is_empty()
     assert adapter.buffer_origin_samples == 32
-    assert adapter.turn_detection.type == "semantic_vad"
-
-
-@pytest.mark.asyncio
-async def test_unavailable_semantic_model_reports_effective_server_vad():
-    initial, unused = FakeDetector(), FakeDetector()
-    adapter = make_adapter(initial, smart_turn_model=None)
-    adapter.audio_buffer.buf.extend(b"\x01\x00")
-    build = TurnDetectorBuild(unused, {"type": "server_vad", "eagerness": None})
-    with patch(
-        "sglang_omni.serve.realtime.completion_turns.build_turn_detector",
-        return_value=build,
-    ):
-        await adapter.update(config({"type": "semantic_vad", "eagerness": "high"}))
-
-    assert adapter.vad is initial and initial.reset_calls == 0
-    assert not adapter.audio_buffer.is_empty()
-    assert adapter.turn_detection.type == "server_vad"
+    assert adapter.turns.type == "semantic_vad"
 
 
 @pytest.mark.asyncio
@@ -92,8 +74,25 @@ async def test_semantic_update_ignores_a_silence_duration():
             {"type": "semantic_vad", "eagerness": "medium", "silence_duration_ms": 500}
         )
     )
-    assert adapter.turn_detection.type == "semantic_vad"
-    assert adapter.turn_detection.silence_duration_ms is None
+    assert adapter.turns.type == "semantic_vad"
+    assert adapter.turns == read_turn_detection(
+        {"turn_detection": {"type": "semantic_vad"}}, TURN_DEFAULTS
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_setting_the_semantic_detector_does_not_read_keeps_its_audio():
+    adapter = make_adapter(FakeDetector())
+    await adapter.update(config({"type": "semantic_vad"}))
+    active_detector = adapter.vad
+    adapter.audio_buffer.buf.extend(b"\x01\x00")
+
+    has_dropped_audio = await adapter.update(
+        config({"type": "semantic_vad", "min_speech_duration_ms": 96})
+    )
+    assert not has_dropped_audio
+    assert adapter.vad is active_detector
+    assert not adapter.audio_buffer.is_empty()
 
 
 @pytest.mark.asyncio
@@ -102,27 +101,26 @@ async def test_invalid_threshold_preserves_live_state():
     adapter = make_adapter(initial)
     adapter.audio_buffer.buf.extend(b"\x01\x00")
 
-    with pytest.raises(ProtocolError):
+    with pytest.raises(ValueError):
         await adapter.update(config({"type": "server_vad", "threshold": 2.0}))
     assert adapter.vad is initial and initial.reset_calls == 0
     assert not adapter.audio_buffer.is_empty()
-    assert adapter.turn_detection is None
+    assert adapter.turns.detector.threshold == 0.5
 
 
 @pytest.mark.asyncio
 async def test_same_type_partial_update_preserves_semantic_type():
     initial, replacement = FakeDetector(), FakeDetector()
     adapter = make_adapter(initial)
-    adapter.turn_detection = TurnDetection(type="semantic_vad", eagerness="low")
-    build = TurnDetectorBuild(
-        replacement, {"type": "semantic_vad", "eagerness": "high"}
+    adapter.turns = read_turn_detection(
+        {"turn_detection": {"type": "semantic_vad", "eagerness": "low"}}, TURN_DEFAULTS
     )
     with patch(
         "sglang_omni.serve.realtime.completion_turns.build_turn_detector",
-        return_value=build,
+        return_value=replacement,
     ) as builder:
         await adapter.update(config({"type": "semantic_vad", "eagerness": "high"}))
-    assert builder.call_args.args[0] == {"type": "semantic_vad", "eagerness": "high"}
+    assert builder.call_args.args[0].policy == SemanticVADConfig.from_eagerness("high")
     assert adapter.vad is replacement
 
 
@@ -144,7 +142,7 @@ async def test_detector_build_failure_preserves_audio_and_state():
     assert error.value.code == "turn_detection_initialization_failed"
     assert adapter.vad is initial and initial.reset_calls == 0
     assert not adapter.audio_buffer.is_empty()
-    assert adapter.turn_detection is None
+    assert adapter.turns.type == "server_vad"
 
 
 def test_capabilities_offer_semantic_vad_only_with_smart_turn():

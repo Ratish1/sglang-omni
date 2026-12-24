@@ -11,7 +11,11 @@ import uuid
 from dataclasses import dataclass, field
 
 from sglang_omni.audio.semantic_vad import SemanticEOUModel
-from sglang_omni.audio.turn_settings import SemanticVADConfig, VADConfig
+from sglang_omni.audio.turn_settings import (
+    TurnDetectionDefaults,
+    TurnSettings,
+    read_turn_detection,
+)
 from sglang_omni.audio.vad import (
     VAD_FRAME_SAMPLES,
     Emit,
@@ -23,7 +27,7 @@ from sglang_omni.client import Client, GenerateRequest, Message, SamplingParams
 from sglang_omni.client.audio import DEFAULT_SAMPLE_RATE
 from sglang_omni.proto.streams import SESSION_UNIT_MS
 from sglang_omni.serve.realtime.audio_buffer import RealtimeAudioBuffer
-from sglang_omni.serve.realtime.events import TurnDetection, TurnDetectionType
+from sglang_omni.serve.realtime.events import TurnDetectionType
 from sglang_omni.serve.realtime.manager import RealtimeDeployment
 from sglang_omni.serve.realtime.output import (
     AudioCommitted,
@@ -42,7 +46,11 @@ from sglang_omni.serve.realtime.output import (
     TurnFailure,
 )
 from sglang_omni.serve.realtime.schema import SessionConfiguration
-from sglang_omni.serve.realtime.turn_detector import TurnDetector, build_turn_detector
+from sglang_omni.serve.realtime.turn_detector import (
+    TurnDetector,
+    build_turn_detector,
+    detector_config,
+)
 from sglang_omni.serve.realtime.types import (
     Capabilities,
     ContextLimitError,
@@ -71,6 +79,7 @@ TRANSCRIPTION_MAX_NEW_TOKENS = 600
 LENGTH_FINISH_REASON = "length"
 DEFAULT_TEMPERATURE = 0.8
 INPUT_SAMPLE_RATE_HZ = 16000
+TURN_DEFAULTS = TurnDetectionDefaults()
 
 logger = logging.getLogger(__name__)
 
@@ -107,55 +116,6 @@ class OpenResponse:
     usage: dict[str, int | float | None] | None = None
 
 
-def detector_config(value: TurnDetection | None) -> dict[str, str | float | int]:
-    """The detector settings value resolves to under the defaults build_turn_detector applies, so restating a default is no change."""
-    effective = value or TurnDetection()
-    detection_type = effective.type.value
-    if detection_type == TurnDetectionType.SEMANTIC_VAD.value:
-        eagerness = str(
-            effective.eagerness.value if effective.eagerness is not None else "medium"
-        )
-        if eagerness == "auto":
-            eagerness = "medium"
-        else:
-            pass
-        semantic_defaults = SemanticVADConfig.from_eagerness(eagerness)
-        return {
-            "type": detection_type,
-            "eagerness": eagerness,
-            "threshold": (
-                semantic_defaults.speech_threshold
-                if effective.threshold is None
-                else effective.threshold
-            ),
-            "prefix_padding_ms": (
-                semantic_defaults.prefix_padding_ms
-                if effective.prefix_padding_ms is None
-                else effective.prefix_padding_ms
-            ),
-        }
-    else:
-        vad_defaults = VADConfig()
-        return {
-            "type": detection_type,
-            "threshold": (
-                vad_defaults.threshold
-                if effective.threshold is None
-                else effective.threshold
-            ),
-            "prefix_padding_ms": (
-                vad_defaults.prefix_padding_ms
-                if effective.prefix_padding_ms is None
-                else effective.prefix_padding_ms
-            ),
-            "silence_duration_ms": (
-                vad_defaults.silence_duration_ms
-                if effective.silence_duration_ms is None
-                else effective.silence_duration_ms
-            ),
-        }
-
-
 class CompletionTurnAdapter(InteractionAdapter):
     """One reply per user turn, one reply at a time.
 
@@ -183,8 +143,9 @@ class CompletionTurnAdapter(InteractionAdapter):
         self.output_modalities: tuple[str, ...] = ("text",)
         self.temperature = DEFAULT_TEMPERATURE
         self.max_new_tokens: int | None = None
-        self.turn_detection: TurnDetection | None = None
-        self.vad: TurnDetector = StreamingVAD(VADConfig())
+        self.turns: TurnSettings = read_turn_detection({}, TURN_DEFAULTS)
+        self.interrupts_reply = True
+        self.vad: TurnDetector = StreamingVAD(self.turns.detector)
         # note (ratish): The detector reads in a thread, so a clear or a new detector waits until the audio before it is placed.
         self.input_lock = asyncio.Lock()
         self.audio_buffer = RealtimeAudioBuffer(
@@ -232,39 +193,23 @@ class CompletionTurnAdapter(InteractionAdapter):
     async def update(self, config: SessionConfiguration) -> bool:
         """Apply the negotiated settings; a turn detector that cannot be built rejects the update before any setting changes, and one that replaces another starts without the audio no turn took."""
         input_config = config.get("audio", {}).get("input", {})
-        turn_detection_config = input_config.get("turn_detection")
-        candidate = self.turn_detection
-        replacement_vad: TurnDetector | None = None
-        if "turn_detection" in input_config and turn_detection_config is None:
+        turn_detection = input_config.get("turn_detection", {})
+        if turn_detection is None:
             raise ProtocolError(
                 "not_applicable",
                 "this session ends turns by its detector, and manual turns are not granted",
                 "session.audio.input.turn_detection",
             )
-        elif turn_detection_config is None:
+        else:
             pass
+        settings = read_turn_detection(input_config, TURN_DEFAULTS)
+        if detector_config(settings) == detector_config(self.turns):
+            replacement_vad: TurnDetector | None = None
         else:
             try:
-                requested = TurnDetection.model_validate(dict(turn_detection_config))
-                if detector_config(requested) != detector_config(self.turn_detection):
-                    build = await asyncio.to_thread(
-                        build_turn_detector,
-                        requested.model_dump(exclude_none=True, mode="json"),
-                        self.smart_turn_model,
-                    )
-                    candidate = TurnDetection.model_validate(build.effective_config)
-                    if detector_config(candidate) != detector_config(
-                        self.turn_detection
-                    ):
-                        replacement_vad = build.detector
-                    else:
-                        pass
-                else:
-                    candidate = requested
-            except ValueError as exc:
-                raise ProtocolError(
-                    "invalid_request", str(exc), "session.audio.input.turn_detection"
-                ) from exc
+                replacement_vad = await asyncio.to_thread(
+                    build_turn_detector, settings, self.smart_turn_model
+                )
             except Exception as exc:
                 asyncio.get_running_loop().call_exception_handler(
                     {
@@ -293,7 +238,10 @@ class CompletionTurnAdapter(InteractionAdapter):
                 self.vad = replacement_vad
             else:
                 pass
-            self.turn_detection = candidate
+            self.turns = settings
+            self.interrupts_reply = (
+                turn_detection.get("interrupt_response") is not False
+            )
         return has_dropped_audio
 
     async def process(self, unit: Unit) -> int:
@@ -330,17 +278,14 @@ class CompletionTurnAdapter(InteractionAdapter):
         await self.response_queue.join()
 
     def trim_idle_audio(self) -> None:
-        """While no utterance is open, keep only the audio a later one can start in: the detector's prefix padding and two frames it may not have read yet."""
+        """While no utterance is open, keep only the audio a later one can start in: the detector's prefix padding, the speech it waits for before it reports a start, and two frames it may not have read yet."""
         if self.utterance_start_byte is not None or not self.speech_idle.is_set():
             return
         else:
             pass
-        prefix_padding_ms = int(
-            detector_config(self.turn_detection)["prefix_padding_ms"]
-        )
-        keep_samples = (
-            prefix_padding_ms * INPUT_SAMPLE_RATE_HZ // 1000 + 2 * VAD_FRAME_SAMPLES
-        )
+        detector = self.turns.detector
+        keep_ms = detector.prefix_padding_ms + detector.min_speech_duration_ms
+        keep_samples = keep_ms * INPUT_SAMPLE_RATE_HZ // 1000 + 2 * VAD_FRAME_SAMPLES
         drop_samples = self.audio_buffer.num_samples - keep_samples
         if drop_samples > 0:
             self.audio_buffer.drop_prefix(drop_samples * 2)
@@ -374,14 +319,10 @@ class CompletionTurnAdapter(InteractionAdapter):
             self.utterance_start_byte = min(vad_byte, self.audio_buffer.num_bytes)
             self.utterance_item_id = new_id("item")
             await self.put([SpeechStarted(self.utterance_item_id, timestamp_ms)])
-            interrupt_response = (
-                self.turn_detection is None
-                or self.turn_detection.interrupt_response is not False
-            )
             response_has_audio = self.active_response_has_audio or (
                 self.response_start_pending and "audio" in self.output_modalities
             )
-            if response_has_audio and interrupt_response:
+            if response_has_audio and self.interrupts_reply:
                 await self.cancel_active_response("interrupted")
             else:
                 pass
