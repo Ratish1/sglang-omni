@@ -9,9 +9,9 @@ from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from sglang_omni.audio.semantic_vad import (
+    PauseJudge,
     SemanticEOUModel,
     SemanticVADConfig,
-    end_of_turn_probability,
 )
 from sglang_omni.audio.smart_turn import SmartTurnEOU
 from sglang_omni.audio.vad import VAD_FRAME_SAMPLES, VADConfig
@@ -95,22 +95,29 @@ def turn_detection_policy(
 @dataclass(kw_only=True)
 class TurnSession:
     detector_session: DetectorSession
+    judge: PauseJudge
     mode: TurnDetectionMode
     policy: SemanticVADConfig | None
     is_open: bool = False
     pause_start_ms: float | None = None
-    pause_probability: float | None = None
-    required_silence_ms: int = 0
     turn_start_ms: float = 0.0
     audio_received_end_ms: float = 0.0
     audio_received_sample_count: int = 0
     audio_history: deque[TimedChunk] = field(default_factory=deque)
     segmentation_mode_announced: bool = False
 
+    @property
+    def required_silence_ms(self) -> int:
+        """How long the held pause has to last under the settings in force."""
+        if self.mode == SEMANTIC_VAD:
+            assert self.policy is not None
+            return self.judge.required_silence_ms(self.policy)
+        else:
+            return self.detector_session.detector.config.silence_duration_ms
+
     def clear_pause(self) -> None:
         self.pause_start_ms = None
-        self.pause_probability = None
-        self.required_silence_ms = 0
+        self.judge.forget_pause()
 
 
 class TurnDetectionHooks(SessionHooks):
@@ -143,6 +150,7 @@ class TurnDetectionHooks(SessionHooks):
                 ),
                 is_enabled=mode is not None,
             ),
+            judge=PauseJudge(self.eou_model),
             mode=mode,
             policy=policy,
         )
@@ -455,13 +463,8 @@ class TurnDetectionHooks(SessionHooks):
         ):
             session.pause_start_ms = t_ms
             assert session.policy is not None
-            session.pause_probability = end_of_turn_probability(
-                self.eou_model,
-                self.utterance_pcm_at_frame_end(session),
-                session.policy.max_utterance_seconds,
-            )
-            session.required_silence_ms = session.policy.required_silence_ms(
-                session.pause_probability
+            session.judge.score(
+                self.utterance_pcm_at_frame_end(session), session.policy
             )
             return None
         else:
@@ -496,17 +499,6 @@ class TurnDetectionHooks(SessionHooks):
             session.detector_session.detector.config = detector_config
             session.mode = mode
             session.policy = policy
-            if session.pause_start_ms is None:
-                session.clear_pause()
-            elif mode == SEMANTIC_VAD:
-                assert policy is not None
-                session.required_silence_ms = policy.required_silence_ms(
-                    session.pause_probability
-                )
-            elif mode == SERVER_VAD:
-                session.required_silence_ms = detector_config.silence_duration_ms
-            else:
-                pass
 
     def reset_after_commit(self, session: TurnSession) -> None:
         if session.is_open and (
@@ -520,6 +512,7 @@ class TurnDetectionHooks(SessionHooks):
         session.audio_received_end_ms = 0.0
         session.is_open = False
         session.clear_pause()
+        session.judge.reset()
         session.audio_history.clear()
 
     def end_turn(self, session: TurnSession) -> TimedChunk:

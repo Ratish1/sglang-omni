@@ -949,6 +949,21 @@ def test_switching_a_held_semantic_pause_to_server_vad_waits_for_server_silence(
     assert len(node.model.scored_seconds) == 2
 
 
+def test_pauses_end_the_turn_after_a_fixed_silence_once_a_score_failed() -> None:
+    """The stage raised, which ended the session."""
+    node = Node([], eagerness="medium")
+    node.frames(0, [True] * 10)
+    node.frames(320, [False] * 19)
+    assert node.boundaries() == [(SPEECH_STARTED, 0)]
+    node.frames(928, [False])
+    assert node.boundaries() == [(SPEECH_STARTED, 0), (SPEECH_STOPPED, 320)]
+
+    node.frames(960, [True] * 10)
+    node.frames(1280, [False] * 20)
+    assert node.boundaries()[2:] == [(SPEECH_STARTED, 960), (SPEECH_STOPPED, 1280)]
+    assert len(node.model.scored_seconds) == 1
+
+
 def test_eagerness_update_reuses_a_held_pause_score_until_the_next_audio() -> None:
     node = Node([0.85], eagerness="high")
     node.frames(0, [True] * 29)
