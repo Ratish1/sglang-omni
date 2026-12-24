@@ -5,7 +5,7 @@ first unit, the streaming Mimi encoder and the streaming Mimi decoder."""
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 import numpy as np
@@ -27,11 +27,9 @@ from sglang_omni.proto.streams import (
     PCM16,
     PCM16_BYTES_PER_SAMPLE,
     SESSION_REPLY_TURN,
-    TURN_DONE,
     TURN_END_REASON,
-    TURN_STARTED,
     VOICE_UNIT,
-    session_control,
+    ReplyTurn,
 )
 from sglang_omni.scheduling.session import (
     BatchedSessionHooks,
@@ -168,8 +166,8 @@ class MimiEncodeHooks(SessionHooks):
 class Code2WavState:
     slot_index: int
     num_samples: int = 0
-    # note (ratish): The session is one reply: its turn opens at the first unit that says something and ends with the input.
-    is_turn_open: bool = False
+    # note (ratish): The session is one reply, which opens at the first unit that says something and ends with the input.
+    reply: ReplyTurn = field(default_factory=ReplyTurn)
 
 
 class Code2WavHooks(BatchedSessionHooks):
@@ -244,12 +242,12 @@ class Code2WavHooks(BatchedSessionHooks):
             num_samples = len(unit_pcm) // PCM16_BYTES_PER_SAMPLE
             t_start_ms = samples_to_ms(session.num_samples, SAMPLE_RATE)
             duration_ms = samples_to_ms(num_samples, SAMPLE_RATE)
-            if not session.is_turn_open and (unit.text or unit_pcm):
-                session.is_turn_open = True
-                append.context.emit(
-                    session_control(
-                        TURN_STARTED, t_start_ms, append.chunk.seq, SESSION_REPLY_TURN
-                    )
+            if unit.text or unit_pcm:
+                session.reply.open(
+                    append.context.emit,
+                    SESSION_REPLY_TURN,
+                    t_start_ms,
+                    append.chunk.seq,
                 )
             else:
                 pass
@@ -262,7 +260,7 @@ class Code2WavHooks(BatchedSessionHooks):
                     {"text": unit.text, "pcm": unit_pcm},
                     format=VOICE_UNIT,
                     eos=append.chunk.eos,
-                    turn=SESSION_REPLY_TURN if session.is_turn_open else None,
+                    turn=session.reply.turn,
                 )
             )
             if self.relays_agent_frames:
@@ -283,16 +281,12 @@ class Code2WavHooks(BatchedSessionHooks):
                 )
             else:
                 pass
-            if append.chunk.eos and session.is_turn_open:
-                session.is_turn_open = False
-                append.context.emit(
-                    session_control(
-                        TURN_DONE,
-                        t_start_ms + duration_ms,
-                        append.chunk.seq,
-                        SESSION_REPLY_TURN,
-                        **{TURN_END_REASON: "input_audio_ended"},
-                    )
+            if append.chunk.eos:
+                session.reply.end(
+                    append.context.emit,
+                    t_start_ms + duration_ms,
+                    append.chunk.seq,
+                    **{TURN_END_REASON: "input_audio_ended"},
                 )
             else:
                 pass

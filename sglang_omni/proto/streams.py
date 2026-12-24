@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 
 from sglang_omni.proto.session import OutputChunk, TimedChunk
@@ -181,6 +181,36 @@ def session_control(
         format=SESSION_CONTROL,
         turn=turn,
     )
+
+
+@dataclass
+class ReplyTurn:
+    """The reply a native model's stage has open, or none. A reply ends once, under the turn it opened with."""
+
+    turn: int | None = None
+
+    def open(
+        self, emit: Callable[[TimedChunk], None], turn: int, t_ms: float, seq: int
+    ) -> None:
+        if self.turn is None:
+            self.turn = turn
+            emit(session_control(TURN_STARTED, t_ms, seq, turn))
+        else:
+            pass
+
+    def end(
+        self,
+        emit: Callable[[TimedChunk], None],
+        t_ms: float,
+        seq: int,
+        control: str = TURN_DONE,
+        **fields: object,
+    ) -> None:
+        turn, self.turn = self.turn, None
+        if turn is None:
+            pass
+        else:
+            emit(session_control(control, t_ms, seq, turn, **fields))
 
 
 def holds_turn_end(
