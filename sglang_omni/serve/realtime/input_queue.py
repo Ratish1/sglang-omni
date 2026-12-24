@@ -7,6 +7,10 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass
 
+from sglang_omni.serve.realtime.types import ProtocolError
+
+MAX_CALL_OUTPUT_CHARACTERS = 3000
+
 
 @dataclass(kw_only=True)
 class CallAnswer:
@@ -23,6 +27,22 @@ class CallAnswer:
             self.completion.set_exception(error)
         else:
             self.completion.set_result(None)
+
+
+def check_call_output(output: str) -> None:
+    """Refuse a result no model can take."""
+    if not output.strip():
+        raise ProtocolError(
+            "invalid_request", "function call output is blank", "item.output"
+        )
+    elif len(output) > MAX_CALL_OUTPUT_CHARACTERS:
+        raise ProtocolError(
+            "invalid_request",
+            f"function call output exceeds {MAX_CALL_OUTPUT_CHARACTERS} characters",
+            "item.output",
+        )
+    else:
+        pass
 
 
 class Commit:

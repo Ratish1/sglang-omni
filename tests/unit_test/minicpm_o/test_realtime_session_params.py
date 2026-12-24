@@ -31,7 +31,6 @@ from sglang_omni.models.minicpm_o.native_stages import (
 )
 from sglang_omni.models.minicpm_o.session_adapters import (
     DELEGATE_FUNCTION_NAME,
-    MAX_CALL_OUTPUT_CHARS,
     build_realtime_deployment,
 )
 from sglang_omni.proto.request import OmniRequest
@@ -62,12 +61,7 @@ from sglang_omni.serve.realtime.output import (
 )
 from sglang_omni.serve.realtime.runtime import SessionRuntime
 from sglang_omni.serve.realtime.schema import JsonObject, SessionConfiguration
-from sglang_omni.serve.realtime.types import (
-    InteractionAdapter,
-    OutputBudgetError,
-    ProtocolError,
-    Unit,
-)
+from sglang_omni.serve.realtime.types import InteractionAdapter, OutputBudgetError, Unit
 from tests.unit_test.fixtures.session_client import FakeSessionClient
 from tests.unit_test.fixtures.session_pipeline import wait_until
 from tests.unit_test.serve.test_realtime_duplex_runtime import (
@@ -916,38 +910,18 @@ def answer_of(call_id: str, output: str) -> tuple[TimedChunk, list[str], bool]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("call_id", "output", "param"),
-    [
-        ("session-call-1", "Sunny.", "item.call_id"),
-        (CALL_ID, " \n", "item.output"),
-        (CALL_ID, "x" * (MAX_CALL_OUTPUT_CHARS + 1), "item.output"),
-    ],
-    ids=["a_call_the_model_never_made", "a_blank_output", "an_output_past_the_bound"],
-)
-async def test_the_client_answers_a_call_once_with_an_output_the_model_can_take(
-    call_id: str, output: str, param: str
-) -> None:
-    """The session kept the call from the client, passed on an output the model cannot take or used up the call on it, or let the model read an answer twice."""
+async def test_an_answer_goes_to_the_thinker_under_the_call_the_client_was_given() -> (
+    None
+):
     coordinator = VoiceCoordinator()
     adapter, events = await open_adapter(coordinator)
     await run_unit(adapter, coordinator, 0, 1, voice(HEARD_PCM, delegates=(TASK,)))
-
-    with pytest.raises(ProtocolError) as refusal:
-        await adapter.answer_call(call_id, output)
     await adapter.answer_call(CALL_ID, "Sunny.")
-    with pytest.raises(ProtocolError) as repeat_refusal:
-        await adapter.answer_call(CALL_ID, "Sunny.")
     await adapter.close()
 
     assert [
         event.call_id for event in events if isinstance(event, FunctionCallFinished)
     ] == [CALL_ID]
-    assert (refusal.value.code, refusal.value.param) == ("invalid_request", param)
-    assert (repeat_refusal.value.code, repeat_refusal.value.param) == (
-        "invalid_request",
-        "item.call_id",
-    )
     assert coordinator.controlled == [answer_of(CALL_ID, "Sunny.")]
 
 

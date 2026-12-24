@@ -41,9 +41,15 @@ from sglang_omni.serve.realtime.control import (
     UnitCompleted,
     Updated,
 )
-from sglang_omni.serve.realtime.input_queue import CallAnswer, Commit, InputQueue
+from sglang_omni.serve.realtime.input_queue import (
+    CallAnswer,
+    Commit,
+    InputQueue,
+    check_call_output,
+)
 from sglang_omni.serve.realtime.negotiation import SessionNegotiation
 from sglang_omni.serve.realtime.output import (
+    FunctionCallFinished,
     OutputEvent,
     PlaybackControl,
     ResponseStatus,
@@ -106,6 +112,8 @@ class SessionRuntime:
         self.bytes_per_sample = PCM16_BYTES_PER_SAMPLE
         self.unit_bytes = capabilities.native_unit_bytes
         self.input_queue = InputQueue()
+        # The function calls the client was given and has not answered.
+        self.open_call_ids: set[str] = set()
         self.pending_frames: dict[int, list[tuple[float, bytes]]] = {}
         self.ready_observations: dict[int, SessionUnitReadyObservation] | None = None
         self.next_unit_index = 0
@@ -245,12 +253,26 @@ class SessionRuntime:
                     "output_modalities", self.capabilities.output_modalities
                 )
             )
+            if isinstance(event, FunctionCallFinished):
+                self.open_call_ids.add(event.call_id)
+            else:
+                pass
             self.output_buffer.emit(event, unit, modalities)
             self.mark_activity()
 
     def require_open(self) -> None:
         if self.state != "OPEN":
             raise ProtocolError("invalid_state", "session is not OPEN")
+        else:
+            pass
+
+    def require_open_call(self, call_id: str) -> None:
+        if call_id not in self.open_call_ids:
+            raise ProtocolError(
+                "invalid_request",
+                "call_id names no function call awaiting output",
+                "item.call_id",
+            )
         else:
             pass
 
@@ -564,13 +586,10 @@ class SessionRuntime:
         async with self.command_lock:
             self.require_open()
             assert self.adapter is not None
-            if not self.capabilities.ordered_tool_inputs:
-                await self.adapter.answer_call(call_id, output)
-                self.mark_activity()
-                return
-            elif self.is_input_ended:
+            if self.capabilities.ordered_tool_inputs and self.is_input_ended:
                 raise ProtocolError("invalid_state", "audio input has ended")
-            else:
+            elif self.capabilities.ordered_tool_inputs:
+                # The call is looked up when the answer's turn comes, so of two answers to one call the second is refused.
                 answer = CallAnswer(
                     call_id=call_id,
                     output=output,
@@ -578,6 +597,17 @@ class SessionRuntime:
                 )
                 self.input_queue.append_answer(answer, self.unit_bytes)
                 self.input_ready.set()
+            elif not self.capabilities.function_names:
+                raise ProtocolError(
+                    "not_supported", "this session makes no function calls"
+                )
+            else:
+                check_call_output(output)
+                self.require_open_call(call_id)
+                self.open_call_ids.remove(call_id)
+                await self.adapter.answer_call(call_id, output)
+                self.mark_activity()
+                return
         await answer.completion
 
     async def commit(self) -> None:
@@ -815,12 +845,15 @@ class SessionRuntime:
                             await self.adapter.commit()
                         else:
                             try:
+                                self.require_open_call(answer.call_id)
+                                check_call_output(answer.output)
                                 await self.adapter.answer_call(
                                     answer.call_id, answer.output
                                 )
                             except ProtocolError as exc:
                                 answer.finish(exc)
                             else:
+                                self.open_call_ids.remove(answer.call_id)
                                 answer.finish()
                             self.input_queue.pop()
                     finally:

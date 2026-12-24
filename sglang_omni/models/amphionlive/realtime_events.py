@@ -51,7 +51,6 @@ class AmphionLiveOutputConverter:
         self.has_audio: bool = False
         self.response_serial: int = 0
         self.response_call_count: int = 0
-        self.unanswered_call_ids: set[str] = set()
         self.tool_output_rejected: bool = False
 
     def open_response(
@@ -118,7 +117,6 @@ class AmphionLiveOutputConverter:
         assert self.response_id is not None
         self.response_call_count += 1
         call_id = f"{self.response_id}-call-{self.response_call_count}"
-        self.unanswered_call_ids.add(call_id)
         events.append(
             FunctionCallFinished(
                 response_id=self.response_id,
@@ -148,7 +146,6 @@ class AmphionLiveOutputConverter:
             self.session_identity is not None
             and self.session_identity != session_identity
         ):
-            self.unanswered_call_ids.clear()
             self.response_id = None
             self.item_id = None
             self.transcript = ""

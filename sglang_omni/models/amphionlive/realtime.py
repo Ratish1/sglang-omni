@@ -63,7 +63,6 @@ from sglang_omni.serve.realtime.types import (
     samples_to_ms,
 )
 
-MAX_CALL_OUTPUT_CHARACTERS = 3000
 AMPHIONLIVE_MAX_OUTPUT_CHUNKS = 1024
 AMPHIONLIVE_MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 WARMUP_UNITS_PER_SESSION = 4
@@ -216,7 +215,6 @@ class AmphionLiveRealtimeAdapter(CoordinatorAdapter):
         self.next_input_sequence: int = 0
         self.delivery_units: deque[Unit] = deque()
         self.audio_end_ms: float = 0.0
-        self.input_ended: bool = False
 
     async def publish_speech(self, output: OutputChunk) -> None:
         assert self.output_sink is not None
@@ -248,7 +246,6 @@ class AmphionLiveRealtimeAdapter(CoordinatorAdapter):
             self.audio_end_ms = samples_to_ms(
                 unit.start_sample + consumed, INPUT_SAMPLE_RATE_HZ
             )
-            self.input_ended = unit.eos
             return consumed
 
     async def insert_message(self, message: InsertPayload) -> None:
@@ -266,39 +263,17 @@ class AmphionLiveRealtimeAdapter(CoordinatorAdapter):
         self.next_input_sequence += 1
 
     async def answer_call(self, call_id: str, output: str) -> None:
-        assert self.session_identity is not None
         async with self.input_lock:
-            if self.input_ended:
-                raise ProtocolError("invalid_request", "session input has ended")
-            elif call_id not in self.output_converter.unanswered_call_ids:
+            self.output_converter.tool_output_rejected = False
+            await self.insert_message({"role": "tool", "text": output, "spoken": None})
+            if self.output_converter.tool_output_rejected:
                 raise ProtocolError(
                     "invalid_request",
-                    "call_id names no function call awaiting output",
-                    "item.call_id",
-                )
-            elif not output.strip():
-                raise ProtocolError(
-                    "invalid_request", "function call output is blank", "item.output"
-                )
-            elif len(output) > MAX_CALL_OUTPUT_CHARACTERS:
-                raise ProtocolError(
-                    "invalid_request",
-                    f"function call output exceeds {MAX_CALL_OUTPUT_CHARACTERS} characters",
+                    "function call output exceeds remaining context",
                     "item.output",
                 )
             else:
-                self.output_converter.tool_output_rejected = False
-                await self.insert_message(
-                    {"role": "tool", "text": output, "spoken": None}
-                )
-                if self.output_converter.tool_output_rejected:
-                    raise ProtocolError(
-                        "invalid_request",
-                        "function call output exceeds remaining context",
-                        "item.output",
-                    )
-                else:
-                    self.output_converter.unanswered_call_ids.remove(call_id)
+                pass
 
 
 class WarmupAdapterFactory(Protocol):

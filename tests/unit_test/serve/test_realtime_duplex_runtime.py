@@ -54,6 +54,7 @@ from sglang_omni.serve.realtime.manager import (
 from sglang_omni.serve.realtime.output import (
     AudioDelta,
     AudioFinished,
+    FunctionCallFinished,
     InputTranscription,
     OutputEvent,
     PlaybackControl,
@@ -146,6 +147,14 @@ class GatedAdapter(InteractionAdapter):
 
     async def close(self) -> None:
         self.close_call_count += 1
+
+
+async def hand_out_call(runtime: SessionRuntime) -> None:
+    """The session asks its client to run a function."""
+    await runtime.emit(ResponseStarted("resp_call"))
+    await runtime.emit(
+        FunctionCallFinished("resp_call", "item_call", 1, "call", "lookup", "{}")
+    )
 
 
 class GatedAdmissionAdapter(GatedAdapter):
@@ -2800,6 +2809,7 @@ async def test_ordered_tool_input_skips_cancelled_result_without_separate_eos(
     ) as runtime:
         await runtime.append(bytes(UNIT_BYTES * channels), 0, None, "audio")
         await asyncio.wait_for(adapter.has_started.wait(), TEST_WAIT_TIMEOUT_SECONDS)
+        await hand_out_call(runtime)
         await runtime.append(bytes(UNIT_BYTES * channels), 1, None, "queued")
         cancelled = asyncio.create_task(runtime.answer_call("call", "cancelled"))
         await asyncio.sleep(0)
@@ -2841,6 +2851,7 @@ async def test_an_ordered_answer_goes_before_the_unit_still_filling_up(
         unit_samples, half = UNIT_BYTES // 2, bytes(UNIT_BYTES // 2)
         await runtime.append(bytes(UNIT_BYTES), 0, None, "in flight")
         await asyncio.wait_for(adapter.has_started.wait(), TEST_WAIT_TIMEOUT_SECONDS)
+        await hand_out_call(runtime)
         await runtime.append(bytes(UNIT_BYTES) + half, 1, None, "one and a half")
         answer = asyncio.create_task(runtime.answer_call("call", "answer"))
         await asyncio.sleep(0)
@@ -2865,6 +2876,44 @@ async def test_an_ordered_answer_goes_before_the_unit_still_filling_up(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("is_ordered", [False, True])
+async def test_a_call_is_answered_once_with_an_output_a_model_can_take(
+    is_ordered: bool,
+) -> None:
+    """A refused answer leaves its call open; where answers are ordered the call is looked at first."""
+    answers: list[tuple[str, str]] = []
+
+    class CallingAdapter(GatedAdapter):
+        async def answer_call(self, call_id: str, output: str) -> None:
+            answers.append((call_id, output))
+
+    capabilities = Capabilities(
+        ordered_tool_inputs=is_ordered, function_names=("lookup",)
+    )
+    refused = []
+    async with open_runtime(CallingAdapter([]), capabilities=capabilities) as runtime:
+        await hand_out_call(runtime)
+        for call_id, output in (
+            ("other", "Sunny."),
+            ("call", " \n"),
+            ("call", "x" * 3001),
+            ("other", " "),
+        ):
+            with pytest.raises(ProtocolError) as refusal:
+                await runtime.answer_call(call_id, output)
+            refused.append((refusal.value.code, refusal.value.param))
+        await runtime.answer_call("call", "Sunny.")
+        with pytest.raises(ProtocolError, match="names no function call"):
+            await runtime.answer_call("call", "Sunny.")
+    twice_wrong = "item.call_id" if is_ordered else "item.output"
+    assert refused == [
+        ("invalid_request", param)
+        for param in ("item.call_id", "item.output", "item.output", twice_wrong)
+    ]
+    assert answers == [("call", "Sunny.")]
+
+
+@pytest.mark.asyncio
 async def test_unordered_tool_result_after_input_end() -> None:
     """Ending audio input must not block a direct tool response."""
     answers: list[tuple[str, str]] = []
@@ -2874,7 +2923,9 @@ async def test_unordered_tool_result_after_input_end() -> None:
             answers.append((call_id, output))
 
     adapter = DirectAdapter([])
-    async with open_runtime(adapter) as runtime:
+    capabilities = Capabilities(function_names=("lookup",))
+    async with open_runtime(adapter, capabilities=capabilities) as runtime:
+        await hand_out_call(runtime)
         await runtime.end("end")
         await runtime.answer_call("call", "answer")
         assert answers == [("call", "answer")]

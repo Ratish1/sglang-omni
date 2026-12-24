@@ -249,8 +249,6 @@ async def test_a_result_the_thinker_has_no_room_for_leaves_its_call_open(tmp_pat
 
         session.pipeline.has_room = True
         await session.adapter.answer_call(call_id, "18 degrees")
-        with pytest.raises(ProtocolError, match="names no function call"):
-            await session.adapter.answer_call(call_id, "18 degrees")
 
 
 @pytest.mark.asyncio

@@ -80,7 +80,6 @@ from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import (
     Capabilities,
     OutputBudgetError,
-    ProtocolError,
     Unit,
     samples_to_ms,
 )
@@ -92,7 +91,6 @@ TRUNCATE_WINDOW_UNITS = 10
 # note (CuzMi): A stacked unit carries its first frame and one stacked frame of the rest.
 STACKED_UNIT_IMAGES = 2
 # note (cuzmi): The checkpoint's own task runner hands the model no longer result than this.
-MAX_CALL_OUTPUT_CHARS = 3000
 PROTOCOL_TOKENS = (*REQUIRED_SPECIAL_TOKENS, *DELEGATE_SPECIAL_TOKENS)
 # note (bianyutong): Eight digest bytes give the sampler a 64-bit seed per session, drawn from the server seed and the session's identity.
 NOISE_SEED_BYTES = 8
@@ -749,11 +747,10 @@ def build_session_request(
 
 
 class RealtimeAdapter(SessionBridge):
-    """The bridge with what a native duplex reply needs beside its turns: the record of the units the client was given, which a stop and a truncate cut by, the tail after the input's end, the client's answers to the model's calls, and the commit of a chunked unit."""
+    """The bridge with what a native duplex reply needs beside its turns: the record of the units the client was given, which a stop and a truncate cut by, the tail after the input's end, the ids of the model's calls, and the commit of a chunked unit."""
 
     def __init__(self, client: Client, config: MiniCPMODuplexPipelineConfig) -> None:
         self.reply: Reply | None = None
-        self.unanswered_call_ids: set[str] = set()
         # The calls the client was given in this session.
         self.call_serial = 0
         # The response the latest call belongs to, and its calls so far.
@@ -865,7 +862,6 @@ class RealtimeAdapter(SessionBridge):
             call_id = f"{output.session_identity.id}-call-{self.call_serial}"
             self.call_serial += 1
             self.call_count += 1
-            self.unanswered_call_ids.add(call_id)
             events.append(
                 FunctionCallFinished(
                     response_id,
@@ -1000,24 +996,6 @@ class RealtimeAdapter(SessionBridge):
     async def answer_call(self, call_id: str, output: str) -> None:
         """Hand the thinker the result of a call the model made; the model reads it at its next idle unit, so a reply it is speaking goes on."""
         assert self.session_identity is not None
-        if not output.strip():
-            raise ProtocolError(
-                "invalid_request", "function call output is blank", "item.output"
-            )
-        elif len(output) > MAX_CALL_OUTPUT_CHARS:
-            raise ProtocolError(
-                "invalid_request",
-                f"function call output exceeds {MAX_CALL_OUTPUT_CHARS} characters",
-                "item.output",
-            )
-        elif call_id not in self.unanswered_call_ids:
-            raise ProtocolError(
-                "invalid_request",
-                "call_id names no function call awaiting output",
-                "item.call_id",
-            )
-        else:
-            self.unanswered_call_ids.remove(call_id)
         await self.client.control_session(
             self.session_identity,
             tool_response_chunk(

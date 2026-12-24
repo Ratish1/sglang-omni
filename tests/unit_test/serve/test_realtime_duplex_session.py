@@ -21,6 +21,7 @@ from sglang_omni.serve.realtime.manager import RealtimeDeployment
 from sglang_omni.serve.realtime.output import (
     AudioDelta,
     AudioFinished,
+    FunctionCallFinished,
     OutputEvent,
     ResponseFinished,
     ResponseStarted,
@@ -537,10 +538,20 @@ def test_malformed_or_unsupported_frames_are_non_fatal(
 
 def test_a_function_call_output_reaches_the_adapter_as_the_answer_to_its_call() -> None:
     """The client answered a function call the session made, and the session refused the answer, so the model never heard the result."""
-    adapter = ScriptedAdapter()
+    adapter = ScriptedAdapter(
+        reply=[
+            ResponseStarted("resp"),
+            FunctionCallFinished("resp", "item", 1, "call", "lookup", "{}"),
+        ]
+    )
     adapter.answer_call = AsyncMock()  # type: ignore[method-assign]
-    with build_test_client(adapter).websocket_connect("/v1/realtime") as websocket:
+    capabilities = Capabilities(function_names=("lookup",))
+    with build_test_client(adapter, capabilities=capabilities).websocket_connect(
+        "/v1/realtime"
+    ) as websocket:
         open_session(websocket)
+        append_audio(websocket, b"\0" * UNIT_BYTES, 0)
+        receive_until(websocket, "sglang.unit.done")
         send_event(
             websocket,
             "conversation.item.create",
