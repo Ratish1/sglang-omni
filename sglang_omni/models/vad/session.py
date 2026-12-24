@@ -3,20 +3,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Protocol
 
-from pydantic import TypeAdapter
-
-from sglang_omni.audio.segmentation import MinimumSpeechDurationMs
 from sglang_omni.audio.turn_settings import (
     RequestedTurns,
     TurnDetectionDefaults,
     VADConfig,
 )
 from sglang_omni.audio.vad import StreamingVAD, VADEvent
-from sglang_omni.models.vad.node import TURN_DETECTION_FIELDS
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import (
     TENTATIVE_BARGE_IN_METADATA_KEY,
@@ -29,7 +25,6 @@ from sglang_omni.proto.streams import (
     CONFIGURE,
     PAUSE_COMPLETE,
     PCM16,
-    SEMANTIC_VAD,
     SESSION_CONTROL,
     SESSION_CONTROL_INTERNAL,
     SESSION_INPUT_SAMPLE_RATE_HZ,
@@ -55,8 +50,6 @@ SPEECH_EVENTS = {
     VADEvent.SPEECH_PAUSED: SPEECH_PAUSED,
     VADEvent.SPEECH_RESUMED: SPEECH_RESUMED,
 }
-
-MINIMUM_SPEECH_DURATION_MS = TypeAdapter(MinimumSpeechDurationMs)
 
 
 class SpeechDetector(Protocol):
@@ -91,34 +84,6 @@ class SileroSpeechDetector(StreamingVAD):
 
 
 DetectorFactory = Callable[[VADConfig], SpeechDetector]
-
-
-def turn_detection_config(
-    config: VADConfig, settings: Mapping[str, object]
-) -> VADConfig:
-    """Apply VAD options from a realtime turn_detection setting."""
-    turn_detection = settings.get("turn_detection")
-    if turn_detection is None:
-        return config
-    elif not isinstance(turn_detection, Mapping):
-        raise ValueError("turn_detection must be an object")
-    else:
-        return replace(
-            config,
-            **{
-                field: (
-                    MINIMUM_SPEECH_DURATION_MS.validate_python(turn_detection[field])
-                    if field == "min_speech_duration_ms"
-                    else turn_detection[field]
-                )
-                for field in TURN_DETECTION_FIELDS
-                if turn_detection.get(field) is not None
-                and not (
-                    field == "silence_duration_ms"
-                    and turn_detection.get("type") == SEMANTIC_VAD
-                )
-            },
-        )
 
 
 def boundary_chunk(

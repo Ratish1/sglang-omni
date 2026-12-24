@@ -162,26 +162,25 @@ class SessionNegotiation:
         turn_detection = audio.get("input", {}).get("turn_detection")
         if turn_detection is None:
             pass
-        elif not any(self.capabilities.turn_control):
+        elif self.capabilities.turn_detection is None:
             raise ProtocolError(
                 "not_applicable", "VAD is only available for turn-based sessions"
             )
-        elif (
-            turn_detection.get("type", "server_vad")
-            not in self.capabilities.turn_control
-        ):
-            raise ProtocolError(
-                "not_applicable",
-                "turn detection type is unavailable",
-                "session.audio.input.turn_detection.type",
-            )
         else:
             try:
-                self.turn_detection_in_effect(candidate)
+                in_effect = self.turn_detection_in_effect(candidate)
             except ValueError as exc:
                 raise ProtocolError(
                     "not_applicable", str(exc), "session.audio.input.turn_detection"
                 ) from exc
+            if in_effect["type"] not in self.capabilities.turn_detection.types:
+                raise ProtocolError(
+                    "not_applicable",
+                    "turn detection type is unavailable",
+                    "session.audio.input.turn_detection.type",
+                )
+            else:
+                pass
 
     def turn_detection_in_effect(
         self, candidate: SessionConfiguration
