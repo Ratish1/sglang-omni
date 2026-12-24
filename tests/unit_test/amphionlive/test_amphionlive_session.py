@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""AmphionLive's speech is made beside its input, so a session places it, asks for results and tells the thinker of it after the fact."""
+"""AmphionLive's speech is made beside its input, so a session places it and asks for results after the fact."""
 
 import asyncio
 import base64
@@ -70,7 +70,6 @@ SILENT_FRAME = {
     "previous_reply_done_reason": None,
     "yield_fired": False,
     "tool_calls": [],
-    "talker_speaking": False,
     "pcm_patches": [],
 }
 WEATHER_CALL = {"name": "delegate_task", "arguments": {"task": "the weather"}}
@@ -82,9 +81,6 @@ class ScriptedPipeline:
     def __init__(self) -> None:
         self.outputs: asyncio.Queue[OutputChunk] = asyncio.Queue()
         self.has_room = True
-        self.speaking: tuple[bool, int | None] = (False, None)
-        self.speaking_updates: list[tuple[bool, int | None]] = []
-        self.speaking_at_input: dict[int, tuple[bool, int | None]] = {}
 
     async def open_session(
         self,
@@ -117,19 +113,12 @@ class ScriptedPipeline:
     async def append_session(
         self, session_identity: SessionIdentity, chunk: TimedChunk, **timing: object
     ) -> int:
-        self.speaking_at_input[chunk.seq] = self.speaking
         if chunk.format == AMPHIONLIVE_INSERT_FORMAT and not self.has_room:
             self.put(chunk.seq, {"tool_output_rejected": True}, TOOL_REJECTION_FORMAT)
         else:
             pass
         self.put(chunk.seq, None, str(chunk.format), kind="input_done")
         return chunk.seq
-
-    async def control_session(
-        self, session_identity: SessionIdentity, event: TimedChunk, **options: object
-    ) -> None:
-        self.speaking = (event.payload["talker_speaking"], event.payload["reply_id"])
-        self.speaking_updates.append(self.speaking)
 
     async def session_outputs(
         self, session_identity: SessionIdentity
@@ -249,27 +238,3 @@ async def test_a_result_the_thinker_has_no_room_for_leaves_its_call_open(tmp_pat
 
         session.pipeline.has_room = True
         await session.adapter.answer_call(call_id, "18 degrees")
-
-
-@pytest.mark.asyncio
-async def test_the_thinker_hears_before_each_unit_what_changed_in_the_speech(tmp_path):
-    async with live_session(tmp_path) as session:
-        pipeline = session.pipeline
-        await session.hear()
-        await pipeline.speak(0, reply_id=1, talker_speaking=True)
-        await pipeline.speak(0, reply_id=1)
-        await session.hear()
-        await pipeline.speak(1, reply_id=2, talker_speaking=True)
-        await session.hear()
-        await pipeline.speak(2, reply_id=2)
-        await pipeline.speak(2, reply_id=3, talker_speaking=True)
-        await session.hear(2)
-
-        assert pipeline.speaking_at_input == {
-            0: (False, None),
-            1: (False, None),
-            2: (True, 2),
-            3: (True, 3),
-            4: (True, 3),
-        }
-        assert pipeline.speaking_updates == [(True, 2), (True, 3)]

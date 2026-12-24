@@ -209,7 +209,7 @@ class AmphionLivePipelineConfig(PipelineConfig):
             inputs=[
                 "input",
                 SessionControlEdgeConfig(
-                    kind="control", source="input", event=TALKER_SPEAKING_CONTROL_TYPE
+                    kind="control", source="speech", event=TALKER_SPEAKING_CONTROL_TYPE
                 ),
             ],
         ),

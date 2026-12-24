@@ -13,6 +13,7 @@ from sglang_omni.models.amphionlive.frame_payloads import (
     AMPHIONLIVE_OUTPUT_FORMAT,
     FRAME_DURATION_MS,
     PCM16_BYTES_PER_SAMPLE,
+    TALKER_SPEAKING_CONTROL_TYPE,
     ReplyDoneReason,
     ThinkerFramePayload,
 )
@@ -35,7 +36,7 @@ from sglang_omni.proto.session import (
     TimedChunk,
     find_session_operation,
 )
-from sglang_omni.proto.streams import INTERRUPT, control_type
+from sglang_omni.proto.streams import INTERRUPT, control_type, session_control
 from sglang_omni.scheduling.message import IncomingMessage, OutgoingMessage
 from sglang_omni.utils.device import resolve_concrete_device
 
@@ -64,6 +65,7 @@ class SpeechVocoder(DotsTTSStreamingVocoder):
     parked: dict[SessionIdentity, ReplyAudio]
     playout: dict[SessionIdentity, int]
     capped_reply_ids: dict[SessionIdentity, int]
+    reported_speaking: dict[SessionIdentity, tuple[bool, int | None]]
 
     def discard(self, identity: SessionIdentity) -> None:
         self.playout.pop(identity, None)
@@ -81,14 +83,18 @@ class SpeechVocoder(DotsTTSStreamingVocoder):
         state = self.parked.get(identity)
         if operation.operation == "close":
             self.capped_reply_ids.pop(identity, None)
+            self.reported_speaking.pop(identity, None)
             self.discard(identity)
         elif (
             operation.operation == "control"
             and control_type(operation.chunk) == INTERRUPT
-            and state is not None
-            and operation.chunk.turn in (None, state.reply_id)
         ):
-            self.discard(identity)
+            # note (ratish): A unit the interrupt aborts may take its report with it, so the next packet reports anew.
+            self.reported_speaking.pop(identity, None)
+            if state is not None and operation.chunk.turn in (None, state.reply_id):
+                self.discard(identity)
+            else:
+                pass
         else:
             pass
         super().answer_session_operation(message, data)
@@ -98,6 +104,7 @@ class SpeechVocoder(DotsTTSStreamingVocoder):
             self.discard(identity)
         self.playout.clear()
         self.capped_reply_ids.clear()
+        self.reported_speaking.clear()
         super().on_serving_stop()
 
     def create_stream_state(self, request_id: str) -> ReplyAudio:
@@ -208,6 +215,7 @@ class SpeechVocoder(DotsTTSStreamingVocoder):
                 or (index >= 0 and index < self.playout.get(identity, 0))
             )
         )
+        self.report_speaking(request_id, speaking, state.reply_id)
         offset = self.session_unit_audio_ms[request_id]
         duration = (
             len(pcm) * 1000 / (PCM16_BYTES_PER_SAMPLE * self.output_sample_rate_hz)
@@ -219,7 +227,6 @@ class SpeechVocoder(DotsTTSStreamingVocoder):
             reply_text=state.text,
             reply_finished=reason is not None,
             reply_done_reason=reason,
-            talker_speaking=speaking,
             pcm_patches=[pcm] if pcm else [],
         )
         if offset or state.reply_id is None:
@@ -246,6 +253,33 @@ class SpeechVocoder(DotsTTSStreamingVocoder):
             data=output.to_dict(),
             metadata={"modality": "audio"},
         )
+
+    def report_speaking(
+        self, request_id: str, speaking: bool, reply_id: int | None
+    ) -> None:
+        """Tell the thinker, over the graph's control edge, when the speech starts, moves to another reply or stops."""
+        operation = self.session_appends[request_id]
+        report = (speaking, reply_id)
+        if report == self.reported_speaking.get(operation.session_identity):
+            pass
+        else:
+            self.reported_speaking[operation.session_identity] = report
+            control = session_control(
+                TALKER_SPEAKING_CONTROL_TYPE,
+                operation.chunk.t_start_ms,
+                operation.chunk.seq,
+                None,
+                talker_speaking=speaking,
+                reply_id=reply_id,
+            )
+            self.outbox.put(
+                OutgoingMessage(
+                    request_id=request_id,
+                    type="stream",
+                    data=control.to_dict(),
+                    metadata={"modality": control.modality},
+                )
+            )
 
     def finish_stream(self, request_id: str) -> list[OutgoingMessage]:
         operation = self.session_appends[request_id]
@@ -309,4 +343,5 @@ def create_speech_vocoder(
     vocoder.parked = {}
     vocoder.playout = {}
     vocoder.capped_reply_ids = {}
+    vocoder.reported_speaking = {}
     return vocoder

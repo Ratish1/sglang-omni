@@ -34,10 +34,13 @@ from sglang_omni.models.amphionlive.session_requests import (
 from sglang_omni.models.amphionlive.session_results import SessionResultsMixin
 from sglang_omni.models.amphionlive.spec import AmphionLiveSpec
 from sglang_omni.models.amphionlive.thinker_backbone import AmphionLiveBackboneModel
-from sglang_omni.models.amphionlive.thinker_state import AmphionLiveSessionState
+from sglang_omni.models.amphionlive.thinker_state import (
+    AmphionLiveSessionState,
+    TalkerReport,
+)
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import SESSION_CONTROL
+from sglang_omni.proto.streams import control_type
 from sglang_omni.scheduling.omni_scheduler import OmniScheduler
 from sglang_omni.scheduling.sglang_backend.ar_session import ARSessionAdapter
 from sglang_omni.utils.json import JsonValue
@@ -76,6 +79,8 @@ class AmphionLiveThinkerAdapter(
         self.placeholder_token_id: int = 1 if tokenizer.bos_token_id == 0 else 0
         self.states: dict[SessionIdentity, AmphionLiveSessionState] = {}
         self.checkpoints: dict[SessionIdentity, FrameCheckpoint] = {}
+        # note (ratish): Beside the state, since an aborted unit restores the state and a report may arrive while the unit runs.
+        self.talker_reports: dict[SessionIdentity, TalkerReport] = {}
 
     def bind_scheduler(
         self, scheduler: OmniScheduler[AmphionLiveUnitRequestData]
@@ -137,6 +142,7 @@ class AmphionLiveThinkerAdapter(
         self.checkpoints[session_identity] = FrameCheckpoint(
             saved=copy(self.states[session_identity])
         )
+        self.talker_reports[session_identity] = TalkerReport()
         self.sync_coalesce_target()
         if system_ids and self.spec.is_hybrid_backbone:
             chunk = TimedChunk("text", 0.0, 0.0, -1, b"")
@@ -149,28 +155,16 @@ class AmphionLiveThinkerAdapter(
     def close(self, session_identity: SessionIdentity) -> None:
         self.checkpoints.pop(session_identity, None)
         self.states.pop(session_identity, None)
+        self.talker_reports.pop(session_identity, None)
         self.sync_coalesce_target()
 
     def control(self, session_identity: SessionIdentity, event: TimedChunk) -> None:
-        """Apply session control events such as Stage 2 Talker speaking transitions."""
-        state = self.states.get(session_identity)
-        if state is None:
-            return
-        elif (
-            event.format == SESSION_CONTROL
-            and isinstance(event.payload, Mapping)
-            and event.payload.get("type") == TALKER_SPEAKING_CONTROL_TYPE
-        ):
-            raw_speaking = event.payload.get("talker_speaking")
-            if isinstance(raw_speaking, bool):
-                raw_reply_id = event.payload.get("reply_id")
-                if isinstance(raw_reply_id, int) and not isinstance(raw_reply_id, bool):
-                    reply_id: int | None = raw_reply_id
-                else:
-                    reply_id = None
-                state.update_talker_speaking(raw_speaking, reply_id=reply_id)
-            else:
-                pass
+        """Keep the talker's latest report for the next unit."""
+        if control_type(event) == TALKER_SPEAKING_CONTROL_TYPE:
+            self.talker_reports[session_identity] = TalkerReport(
+                speaking=event.payload["talker_speaking"],
+                reply_id=event.payload["reply_id"],
+            )
         else:
             pass
 

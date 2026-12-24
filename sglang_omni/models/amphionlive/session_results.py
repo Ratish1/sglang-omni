@@ -21,6 +21,7 @@ from sglang_omni.models.amphionlive.spec import AmphionLiveSpec
 from sglang_omni.models.amphionlive.thinker_state import (
     AmphionLiveSessionState,
     DeferredOpening,
+    TalkerReport,
 )
 from sglang_omni.proto.request import StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
@@ -38,6 +39,7 @@ class SessionResultsMixin:
     checkpoints: dict[SessionIdentity, FrameCheckpoint]
     spec: AmphionLiveSpec
     states: dict[SessionIdentity, AmphionLiveSessionState]
+    talker_reports: dict[SessionIdentity, TalkerReport]
     tokenizer: PreTrainedTokenizerBase
 
     def empty_frame_output(
@@ -142,6 +144,7 @@ class SessionResultsMixin:
         payload: StagePayload,
     ) -> ARSessionPreparation:
         state = self.states[session_identity]
+        state.apply_talker_report(self.talker_reports[session_identity])
         payload_mapping = self.extract_payload_mapping(payload)
         if "encoder_frame" not in payload_mapping:
             raise ValueError("Thinker stage payload missing 'encoder_frame'")

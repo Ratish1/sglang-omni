@@ -78,5 +78,4 @@ class ThinkerFramePayload(AmphionLiveFramePayload):
 
 class TalkerStepPayload(AmphionLiveFramePayload):
     source_seq: int
-    talker_speaking: bool
     pcm_patches: list[bytes]

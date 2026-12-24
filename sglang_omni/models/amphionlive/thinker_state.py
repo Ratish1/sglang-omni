@@ -30,6 +30,14 @@ class DeferredOpening:
     tool_call_error: str | None
 
 
+@dataclass(frozen=True, kw_only=True)
+class TalkerReport:
+    """What the talker last said of itself: whether it speaks, and which reply."""
+
+    speaking: bool = False
+    reply_id: int | None = None
+
+
 @dataclass(kw_only=True)
 class AmphionLiveSessionState:
     """Per-session 80 ms full-duplex state retained across streaming units."""
@@ -67,7 +75,19 @@ class AmphionLiveSessionState:
     is_idle_paused: bool = False
     quiet_frames_since_reply: int = 0
     talker_speaking: bool = False
+    applied_report: TalkerReport = TalkerReport()
     yielded_reply_ids: set[int] = field(default_factory=set)
+
+    def apply_talker_report(self, report: TalkerReport) -> None:
+        """Take the talker's latest report before a unit. A stop and a start between two units count as the start alone: the stop would retire a reply whose speech goes on."""
+        applied = self.applied_report
+        if report.speaking != applied.speaking or (
+            report.speaking and report.reply_id != applied.reply_id
+        ):
+            self.applied_report = report
+            self.update_talker_speaking(report.speaking, reply_id=report.reply_id)
+        else:
+            pass
 
     def update_talker_speaking(
         self,
