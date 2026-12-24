@@ -93,6 +93,7 @@ class SemanticTurnDetector:
         self.samples_consumed = 0
         self.is_speech = False
         self.last_speech_offset = 0
+        self.speech_run_samples = 0
         self.silence_run_samples = 0
         self.utterance_audio = bytearray()
 
@@ -100,7 +101,6 @@ class SemanticTurnDetector:
         emits: list[Emit] = []
 
         for frame_bytes in take_frames(self.leftover_pcm, pcm_bytes):
-            frame_start = self.samples_consumed
             self.samples_consumed += VAD_FRAME_SAMPLES
             speech = (
                 self.speech_model.predict(frame_samples(frame_bytes), VAD_SAMPLE_RATE)
@@ -111,24 +111,27 @@ class SemanticTurnDetector:
                 self.last_speech_offset = self.samples_consumed
                 self.silence_run_samples = 0
                 self.judge.forget_pause()
-                if not self.is_speech:
+                self.utterance_audio.extend(frame_bytes)
+                self.speech_run_samples += VAD_FRAME_SAMPLES
+                speech_run_ms = self.speech_run_samples * 1000 // VAD_SAMPLE_RATE
+                if (
+                    not self.is_speech
+                    and speech_run_ms >= self.config.min_speech_duration_ms
+                ):
                     self.is_speech = True
-                    self.utterance_audio.clear()
+                    run_start = self.samples_consumed - self.speech_run_samples
                     padding = self.config.prefix_padding_ms * VAD_SAMPLE_RATE // 1000
                     emits.append(
-                        Emit(
-                            VADEvent.SPEECH_STARTED,
-                            max(0, frame_start - padding),
-                        )
+                        Emit(VADEvent.SPEECH_STARTED, max(0, run_start - padding))
                     )
                 else:
                     pass
-                self.utterance_audio.extend(frame_bytes)
                 continue
             else:
-                pass
+                self.speech_run_samples = 0
 
             if not self.is_speech:
+                self.utterance_audio.clear()
                 continue
             else:
                 pass
@@ -163,6 +166,7 @@ class SemanticTurnDetector:
         self.samples_consumed = 0
         self.is_speech = False
         self.last_speech_offset = 0
+        self.speech_run_samples = 0
         self.silence_run_samples = 0
         self.judge.reset()
         self.utterance_audio.clear()

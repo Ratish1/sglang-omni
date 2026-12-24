@@ -25,6 +25,7 @@ def detector_config(settings: TurnSettings) -> VADConfig | SemanticVADConfig:
             settings.policy,
             speech_threshold=settings.detector.threshold,
             prefix_padding_ms=settings.detector.prefix_padding_ms,
+            min_speech_duration_ms=settings.detector.min_speech_duration_ms,
         )
 
 

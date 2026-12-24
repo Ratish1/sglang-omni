@@ -136,6 +136,7 @@ def test_semantic_factory_applies_silero_options():
             "eagerness": "high",
             "threshold": 0.7,
             "prefix_padding_ms": 120,
+            "min_speech_duration_ms": 96,
         }
         detector = build_turn_detector(
             read_turn_detection(
@@ -146,8 +147,23 @@ def test_semantic_factory_applies_silero_options():
 
     config = detector_type.call_args.args[1]
     assert detector is fake_detector
+    assert config.min_speech_duration_ms == 96
     assert config.speech_threshold == 0.7
     assert config.prefix_padding_ms == 120
+
+
+def test_a_semantic_turn_starts_once_speech_has_lasted_the_minimum():
+    eou = FakeEOU([0.99])
+    short, long = [True] * 2, [True] * 4
+    detector = SemanticTurnDetector(
+        eou,
+        SemanticVADConfig(prefix_padding_ms=0, min_speech_duration_ms=96),
+        speech_model=FakeSpeechModel([*short, False, *long, *[False] * 10]),
+    )
+    assert detector.process(pcm_frames(17)) == [
+        Emit(VADEvent.SPEECH_STARTED, 3 * VAD_FRAME_SAMPLES),
+        Emit(VADEvent.SPEECH_STOPPED, 7 * VAD_FRAME_SAMPLES),
+    ]
 
 
 def test_smart_turn_uses_normalized_whisper_features():

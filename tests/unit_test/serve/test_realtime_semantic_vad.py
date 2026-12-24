@@ -81,21 +81,6 @@ async def test_semantic_update_ignores_a_silence_duration():
 
 
 @pytest.mark.asyncio
-async def test_a_setting_the_semantic_detector_does_not_read_keeps_its_audio():
-    adapter = make_adapter(FakeDetector())
-    await adapter.update(config({"type": "semantic_vad"}))
-    active_detector = adapter.vad
-    adapter.audio_buffer.buf.extend(b"\x01\x00")
-
-    has_dropped_audio = await adapter.update(
-        config({"type": "semantic_vad", "min_speech_duration_ms": 96})
-    )
-    assert not has_dropped_audio
-    assert adapter.vad is active_detector
-    assert not adapter.audio_buffer.is_empty()
-
-
-@pytest.mark.asyncio
 async def test_invalid_threshold_preserves_live_state():
     initial = FakeDetector()
     adapter = make_adapter(initial)

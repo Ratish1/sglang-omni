@@ -48,6 +48,7 @@ class SemanticVADConfig:
     eagerness: str = "medium"
     speech_threshold: float = 0.5
     prefix_padding_ms: int = 300
+    min_speech_duration_ms: int = 0
     candidate_pause_ms: int = 160
     max_utterance_seconds: int = 8
     confidence_threshold: float = 0.88
