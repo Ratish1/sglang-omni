@@ -4,6 +4,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Annotated, Literal
+
+from pydantic import Field
+
+# What a client may ask of its turns.
+SpeechThreshold = Annotated[float, Field(ge=0, le=1)]
+Milliseconds = Annotated[int, Field(ge=0)]
+Eagerness = Literal["low", "medium", "high", "auto"]
 
 
 @dataclass

@@ -110,6 +110,25 @@ def test_turn_based_grants_server_vad_and_native_keeps_its_contract():
         Capabilities(interaction="pipelined")  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("threshold", 7.0),
+        ("threshold", -0.1),
+        ("prefix_padding_ms", -1),
+        ("silence_duration_ms", -1),
+        ("min_speech_duration_ms", 1001),
+        ("eagerness", "eager"),
+    ],
+)
+def test_a_turn_setting_out_of_range_is_refused_by_name(field, value):
+    """A threshold of 7 reached the detector, which then heard no speech."""
+    with pytest.raises(ProtocolError) as info:
+        negotiate(TURN_BASED, {"audio": {"input": {"turn_detection": {field: value}}}})
+    assert info.value.code == "invalid_request"
+    assert info.value.param == f"session.audio.input.turn_detection.{field}"
+
+
 def test_the_granted_capabilities_say_whether_the_reply_audio_skips_screen_blocks():
     _, granted = negotiate(TURN_BASED, {})
     assert granted["skips_screen_blocks"] is False
