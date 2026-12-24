@@ -8,7 +8,8 @@ from typing import Literal, Protocol
 
 import numpy as np
 
-from sglang_omni.audio.vad import VAD_FRAME_SAMPLES, StreamingVAD, VADConfig, VADEvent
+from sglang_omni.audio.turn_settings import VADConfig
+from sglang_omni.audio.vad import VAD_FRAME_SAMPLES, StreamingVAD, VADEvent
 from sglang_omni.models.fish_realtime.atd_node import (
     FISH_ATD_DECISION,
     FISH_ATD_USER_TURN_END,

@@ -10,7 +10,8 @@ from typing import Protocol
 from pydantic import TypeAdapter
 
 from sglang_omni.audio.segmentation import MinimumSpeechDurationMs
-from sglang_omni.audio.vad import StreamingVAD, VADConfig, VADEvent
+from sglang_omni.audio.turn_settings import VADConfig
+from sglang_omni.audio.vad import StreamingVAD, VADEvent
 from sglang_omni.models.vad.node import TURN_DETECTION_FIELDS
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import (

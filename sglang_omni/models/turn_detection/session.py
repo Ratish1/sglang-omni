@@ -8,13 +8,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
-from sglang_omni.audio.semantic_vad import (
-    PauseJudge,
-    SemanticEOUModel,
-    SemanticVADConfig,
-)
+from sglang_omni.audio.semantic_vad import PauseJudge, SemanticEOUModel
 from sglang_omni.audio.smart_turn import SmartTurnEOU
-from sglang_omni.audio.vad import VAD_FRAME_SAMPLES, VADConfig
+from sglang_omni.audio.turn_settings import SemanticVADConfig, VADConfig
+from sglang_omni.audio.vad import VAD_FRAME_SAMPLES
 from sglang_omni.models.turn_detection.node import SMART_TURN_MODEL_REPO
 from sglang_omni.models.vad.session import (
     DetectorFactory,

@@ -6,12 +6,9 @@ import math
 from dataclasses import dataclass, replace
 from typing import Mapping, Protocol
 
-from sglang_omni.audio.semantic_vad import (
-    SemanticEOUModel,
-    SemanticTurnDetector,
-    SemanticVADConfig,
-)
-from sglang_omni.audio.vad import Emit, StreamingVAD, VADConfig
+from sglang_omni.audio.semantic_vad import SemanticEOUModel, SemanticTurnDetector
+from sglang_omni.audio.turn_settings import SemanticVADConfig, VADConfig
+from sglang_omni.audio.vad import Emit, StreamingVAD
 
 
 class TurnDetector(Protocol):

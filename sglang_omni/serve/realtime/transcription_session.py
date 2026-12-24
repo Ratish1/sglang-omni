@@ -16,12 +16,8 @@ from fastapi import WebSocket
 from pydantic import ValidationError
 from starlette.websockets import WebSocketState
 
-from sglang_omni.audio.vad import (
-    VAD_FRAME_SAMPLES,
-    StatelessVAD,
-    VADConfig,
-    offsets_to_ms,
-)
+from sglang_omni.audio.turn_settings import VADConfig
+from sglang_omni.audio.vad import VAD_FRAME_SAMPLES, StatelessVAD, offsets_to_ms
 from sglang_omni.client import Client, GenerateRequest
 from sglang_omni.config import RealtimeTranscriptionConfig
 from sglang_omni.serve.realtime.audio_buffer import (

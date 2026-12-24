@@ -11,29 +11,14 @@ from typing import Protocol
 import numpy as np
 import torch
 
+from sglang_omni.audio.turn_settings import VADConfig
+
 logger = logging.getLogger(__name__)
 
 # silero-vad operates on 512-sample windows @ 16 kHz (32 ms each).
 VAD_FRAME_SAMPLES = 512
 VAD_FRAME_BYTES = VAD_FRAME_SAMPLES * 2
 VAD_SAMPLE_RATE = 16000
-
-
-@dataclass
-class VADConfig:
-    """Mirrors OpenAI Realtime turn_detection (server_vad mode)."""
-
-    # Probs greater than threshold are considered speech
-    threshold: float = 0.5
-    # Prefix padding in milliseconds
-    prefix_padding_ms: int = 300
-    # Silence duration in milliseconds
-    silence_duration_ms: int = 500
-    # Voices this many dB below the last utterance start no speech; None turns this off
-    background_margin_db: float | None = None
-    pause_duration_ms: int | None = None
-    # Speech starts once it has lasted this long without a pause; 0 starts it at its first frame
-    min_speech_duration_ms: int = 0
 
 
 @dataclass

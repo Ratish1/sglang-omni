@@ -10,12 +10,12 @@ import logging
 import uuid
 from dataclasses import dataclass, field
 
-from sglang_omni.audio.semantic_vad import SemanticEOUModel, SemanticVADConfig
+from sglang_omni.audio.semantic_vad import SemanticEOUModel
+from sglang_omni.audio.turn_settings import SemanticVADConfig, VADConfig
 from sglang_omni.audio.vad import (
     VAD_FRAME_SAMPLES,
     Emit,
     StreamingVAD,
-    VADConfig,
     VADEvent,
     offsets_to_ms,
 )
