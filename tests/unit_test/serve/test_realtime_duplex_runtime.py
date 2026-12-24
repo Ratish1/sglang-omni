@@ -178,7 +178,7 @@ class GatedClearAdapter(GatedAdapter):
 class GatedUpdateAdapter(GatedAdapter):
     should_reject_update: bool = False
 
-    async def update(self, config: SessionConfiguration) -> None:
+    async def update(self, config: SessionConfiguration, accepted_samples: int) -> None:
         self.has_started.set()
         await self.release.wait()
         if self.should_reject_update:

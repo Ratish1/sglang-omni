@@ -86,6 +86,7 @@ from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.task_cleanup import cancel_local_tasks
 from sglang_omni.serve.realtime.types import (
     DEFAULT_SAMPLE_RATE_HZ,
+    MS_PER_SECOND,
     Capabilities,
     InteractionAdapter,
     OutputSink,
@@ -321,13 +322,10 @@ class SessionBridge(InteractionAdapter):
             self.input_format = PCM16_STEREO
         else:
             pass
-        self.params = session_params(config)
+        request = self.build_request(config)
+        self.params = request.params
         self.session_identity = await self.client.open_session(
-            (
-                OmniRequest(None, params=self.params)
-                if self.request_builder is None
-                else self.request_builder(config)
-            ),
+            request,
             limits=self.limits,
             session_id=session_id,
             notifies_output_control=config.get("sglang", {}).get(
@@ -336,6 +334,13 @@ class SessionBridge(InteractionAdapter):
         )
         self.output_sink = emit
         self.output_reader_task = asyncio.create_task(self.read_session_outputs())
+
+    def build_request(self, config: SessionConfiguration) -> OmniRequest:
+        """The request config opens the session with; settings the model cannot take are refused here."""
+        if self.request_builder is None:
+            return OmniRequest(None, params=session_params(config))
+        else:
+            return self.request_builder(config)
 
     async def append_chunk(self, chunk: TimedChunk, unit: Unit | None = None) -> None:
         """Append the next input; a unit's audio carries the unit's readiness for the profiler."""
@@ -434,18 +439,33 @@ class SessionBridge(InteractionAdapter):
         self.has_audio_to_commit = False
         await self.append_control(COMMIT)
 
-    async def update(self, config: SessionConfiguration) -> bool:
-        params = session_params(config)
+    async def update(self, config: SessionConfiguration, accepted_samples: int) -> bool:
+        if not self.ports.hot_settings:
+            return False
+        else:
+            params = self.build_request(config).params
         changed = {
             name: params.get(name)
             for name in sorted(self.ports.hot_settings)
             if (name in params, params.get(name))
             != (name in self.params, self.params.get(name))
         }
-        if changed:
-            await self.append_control(CONFIGURE, **changed)
-        else:
+        if not changed:
             pass
+        elif self.ports.answers_units:
+            # note (ratish): Audio accepted before the change may still wait in the connection, so the control's time names the first whole unit received after it.
+            assert self.session_identity is not None
+            rate = self.ports.audio_input.sample_rate_hz
+            unit_samples = rate * self.ports.unit_ms // MS_PER_SECOND
+            first_sample = accepted_samples // unit_samples * unit_samples
+            await self.client.control_session(
+                self.session_identity,
+                session_control(
+                    CONFIGURE, samples_to_ms(first_sample, rate), 0, None, **changed
+                ),
+            )
+        else:
+            await self.append_control(CONFIGURE, **changed)
         self.params = params
         return False
 

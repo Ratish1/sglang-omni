@@ -52,7 +52,6 @@ logger = logging.getLogger(__name__)
 
 PCM16_SCALE = 32768.0
 PCM16_BYTES_PER_FRAME = SAMPLES_PER_FRAME * PCM16_BYTES_PER_SAMPLE
-APPLY_FROM_SAMPLE = "apply_from_sample"
 
 
 def session_control_request(params: dict[str, object]) -> ControlRequest:
@@ -68,6 +67,8 @@ def session_control_request(params: dict[str, object]) -> ControlRequest:
 
 @dataclass(kw_only=True)
 class IngestState:
+    # The settings the latest CONFIGURE left in force; one carries only what it changes.
+    params: dict[str, object]
     controls: MagentaRT3Controls
     audio_style_embedding: torch.Tensor | None
     has_new_controls: bool = True
@@ -107,6 +108,7 @@ class IngestHooks(SessionHooks):
             )
         )
         self.states[session_identity] = IngestState(
+            params=request.params,
             controls=self.resolve(request.params, audio_style_embedding),
             audio_style_embedding=audio_style_embedding,
         )
@@ -126,9 +128,10 @@ class IngestHooks(SessionHooks):
         assert isinstance(payload, dict)
         if payload.get("type") == CONFIGURE:
             state = self.states[session_identity]
-            controls = self.resolve(payload, state.audio_style_embedding)
-            apply_from_sample = payload[APPLY_FROM_SAMPLE]
-            assert isinstance(apply_from_sample, int)
+            params = {**state.params, **payload}
+            controls = self.resolve(params, state.audio_style_embedding)
+            state.params = params
+            apply_from_sample = round(event.t_start_ms * SAMPLE_RATE_HZ / MS_PER_SECOND)
             if (
                 state.pending_controls
                 and state.pending_controls[-1][0] == apply_from_sample
@@ -357,7 +360,6 @@ class MagentaRT3Hooks(BatchedSessionHooks):
 
 
 __all__ = [
-    "APPLY_FROM_SAMPLE",
     "IngestHooks",
     "MagentaRT3Hooks",
     "session_control_request",

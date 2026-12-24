@@ -188,9 +188,9 @@ class CompletionTurnAdapter(InteractionAdapter):
     ) -> None:
         self.session_id = session_id
         self.output_sink = emit
-        await self.update(config)
+        await self.update(config, 0)
 
-    async def update(self, config: SessionConfiguration) -> bool:
+    async def update(self, config: SessionConfiguration, accepted_samples: int) -> bool:
         """Apply the negotiated settings; a turn detector that cannot be built rejects the update before any setting changes, and one that replaces another starts without the audio no turn took."""
         input_config = config.get("audio", {}).get("input", {})
         settings = read_turn_detection(input_config, TURN_DEFAULTS)

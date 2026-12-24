@@ -14,22 +14,12 @@ from sglang_omni.models.magenta_rt3.components.spectrostream import (
 )
 from sglang_omni.models.magenta_rt3.config import (
     FRAMES_PER_UNIT,
-    INGEST_STAGE,
     MagentaRT3SessionPipelineConfig,
 )
-from sglang_omni.models.magenta_rt3.session_hooks import (
-    APPLY_FROM_SAMPLE,
-    session_control_request,
-)
+from sglang_omni.models.magenta_rt3.session_hooks import session_control_request
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import SessionLimits
-from sglang_omni.proto.streams import (
-    CONFIGURE,
-    PCM16,
-    AudioPort,
-    SessionPorts,
-    session_control,
-)
+from sglang_omni.proto.streams import PCM16, AudioPort, SessionPorts
 from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
@@ -88,79 +78,39 @@ PORTS = SessionPorts(
     output=AudioPort(PCM16, SAMPLE_RATE_HZ),
     unit_ms=UNIT_SAMPLES * MS_PER_SECOND // SAMPLE_RATE_HZ,
     answers_units=True,
+    hot_settings=frozenset({"instructions", "sampling"}),
 )
 
 
-class MagentaRT3RealtimeAdapter(SessionBridge):
-    """Sends hot updates to the ingest stage, which applies each from the first unit received after it."""
+def build_session_request(session: SessionConfiguration) -> OmniRequest:
+    """The session's controls and output channel count, plus its reference audio as an audio style prompt."""
+    params = session_params(session)
+    check_style_sources(session, params)
+    # Note (Junnan Li): Fixed at admission, so it rides on the open request and never in the controls a hot update compares.
+    params["output_channels"] = session["audio"]["output"]["format"].get("channels", 1)
+    reference_audio = session.get("sglang", {}).get("reference_audio")
+    if reference_audio is None:
+        pass
+    else:
+        params["style_audio"] = reference_audio.data
+    return OmniRequest(inputs=None, params=params)
 
-    def __init__(
-        self, client: Client, *, session_limits: SessionLimits | None = None
-    ) -> None:
-        self.style_params: dict[str, object] | None = None
-        super().__init__(
-            client,
-            PORTS,
-            limits=session_limits,
-            request_builder=self.build_session_request,
-            reply_format=ReplyFormat(
-                "{session}-o{open}",
-                "{response}-message",
-                has_text=False,
-                has_audio=True,
-            ),
-        )
 
-    def build_session_request(self, session: SessionConfiguration) -> OmniRequest:
-        """The session's controls and output channel count, plus its reference audio as an audio style prompt."""
-        self.style_params = session_params(session)
-        # Note (Junnan Li): Fixed at admission, so it rides on the open request and never in the controls a hot update compares.
-        request_params = {
-            **self.style_params,
-            "output_channels": session["audio"]["output"]["format"].get("channels", 1),
-        }
-        check_style_sources(session, self.style_params)
-        reference_audio = session.get("sglang", {}).get("reference_audio")
-        if reference_audio is None:
-            return OmniRequest(inputs=None, params=request_params)
-        else:
-            return OmniRequest(
-                inputs=None,
-                params={**request_params, "style_audio": reference_audio.data},
-            )
-
-    async def update_at_input(
-        self, config: SessionConfiguration, accepted_samples: int
-    ) -> bool:
-        """Sends a changed configuration to ingest, applied from the first unit with input received after it.
-
-        Audio the runtime accepted before the update may still wait in its
-        buffer, so the control names the unit it starts at.
-        """
-        assert self.session_identity is not None
-        params = session_params(config)
-        check_style_sources(config, params)
-        if params != self.style_params:
-            await self.client.control_session(
-                self.session_identity,
-                session_control(
-                    CONFIGURE,
-                    0,
-                    0,
-                    None,
-                    **params,
-                    **{
-                        APPLY_FROM_SAMPLE: accepted_samples
-                        // UNIT_SAMPLES
-                        * UNIT_SAMPLES
-                    },
-                ),
-                stages=[INGEST_STAGE],
-            )
-            self.style_params = params
-        else:
-            pass
-        return False
+def create_adapter(
+    client: Client, *, session_limits: SessionLimits | None = None
+) -> SessionBridge:
+    return SessionBridge(
+        client,
+        PORTS,
+        limits=session_limits,
+        request_builder=build_session_request,
+        reply_format=ReplyFormat(
+            "{session}-o{open}",
+            "{response}-message",
+            has_text=False,
+            has_audio=True,
+        ),
+    )
 
 
 async def warm_up(
@@ -185,7 +135,7 @@ async def warm_up(
     }
     pcm = bytes(UNIT_SAMPLES * PCM16_BYTES_PER_SAMPLE)
     adapters = [
-        MagentaRT3RealtimeAdapter(
+        create_adapter(
             client, session_limits=SessionLimits(operation_timeout_s=timeout_seconds)
         )
         for _ in range(max_sessions)
@@ -232,7 +182,7 @@ def create_realtime_deployment(
             input_channels=(1, AUDIO_CHANNELS),
             output_channels=(1, AUDIO_CHANNELS),
         ),
-        adapter_factory=partial(MagentaRT3RealtimeAdapter, client),
+        adapter_factory=partial(create_adapter, client),
         limits=runtime_limits_for_pipeline(
             pipeline_config,
             RuntimeLimits(
@@ -248,7 +198,8 @@ def create_realtime_deployment(
 
 
 __all__ = [
-    "MagentaRT3RealtimeAdapter",
+    "build_session_request",
+    "create_adapter",
     "create_realtime_deployment",
     "session_params",
 ]

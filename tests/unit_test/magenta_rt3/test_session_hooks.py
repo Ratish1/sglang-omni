@@ -6,22 +6,18 @@ import pytest
 import torch
 
 from sglang_omni.models.magenta_rt3.controls import StyleResolver
-from sglang_omni.models.magenta_rt3.session_hooks import (
-    APPLY_FROM_SAMPLE,
-    IngestHooks,
-    MagentaRT3Hooks,
-)
+from sglang_omni.models.magenta_rt3.session_hooks import IngestHooks, MagentaRT3Hooks
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import (
     CONFIGURE,
-    CONTROL,
     PCM16,
     PCM16_STEREO,
     SESSION_CONTROL,
     TURN_DONE,
     TURN_END_REASON,
     TURN_STARTED,
+    session_control,
 )
 from sglang_omni.scheduling.session import SessionAppend, SessionContext
 from tests.unit_test.magenta_rt3.conftest import (
@@ -93,30 +89,10 @@ class Session:
         self.seq += 1
         return SessionAppend(chunk=chunk, payload=payload, context=context)
 
-    def configure(
-        self,
-        sampling: dict,
-        instructions: str | None = None,
-        apply_from_unit: int | None = None,
-    ) -> None:
-        apply_from_sample = (
-            self.seq if apply_from_unit is None else apply_from_unit
-        ) * FRAME_SAMPLES
+    def configure(self, *, apply_from_unit: int | None = None, **changed) -> None:
+        unit = self.seq if apply_from_unit is None else apply_from_unit
         self.ingest.control(
-            self.identity,
-            TimedChunk(
-                CONTROL,
-                0,
-                0,
-                0,
-                {
-                    "type": CONFIGURE,
-                    "sampling": sampling,
-                    "instructions": instructions,
-                    APPLY_FROM_SAMPLE: apply_from_sample,
-                },
-                format=SESSION_CONTROL,
-            ),
+            self.identity, session_control(CONFIGURE, unit * 40.0, 0, None, **changed)
         )
 
     def output(self, chunk_format: str) -> list[np.ndarray]:
@@ -226,7 +202,7 @@ def test_a_control_change_takes_effect_on_the_next_unit(hooks):
     for frame in range(7):
         if frame == 4:
             changed.configure(
-                {
+                sampling={
                     "seed": 1234,
                     "magenta_rt3": {"role": "drums", "style_tokens": [3] * 12},
                 }
@@ -255,10 +231,10 @@ def test_controls_ride_only_on_the_unit_after_a_change(hooks):
     silence = bytes(FRAME_SAMPLES * 2)
     assert session.ingest_unit(silence).payload.data["controls"]["seed"] == 3
     assert session.ingest_unit(silence).payload.data["controls"] is None
-    session.configure({"seed": 3})
+    session.configure(sampling={"seed": 3})
     assert session.ingest_unit(silence).payload.data["controls"] is None
     assert session.ingest_unit(silence).payload.data["controls"] is None
-    session.configure({"seed": 4})
+    session.configure(sampling={"seed": 4})
     assert session.ingest_unit(silence).payload.data["controls"] is None
     assert session.ingest_unit(silence).payload.data["controls"]["seed"] == 4
 
@@ -270,7 +246,7 @@ def test_bad_audio_or_controls_fail_only_their_session(hooks):
     with pytest.raises(ValueError, match="whole 40 ms frames"):
         broken.ingest_unit(bytes(FRAME_SAMPLES))
     with pytest.raises(ValueError):
-        broken.configure({"top_k": 0})
+        broken.configure(sampling={"top_k": 0})
     generate.append_batch([healthy.ingest_unit(bytes(FRAME_SAMPLES * 2))])
     generate.append_batch([healthy.ingest_unit(bytes(FRAME_SAMPLES * 2))])
     assert [len(unit) for unit in healthy.output(PCM16)] == [FRAME_SAMPLES]
@@ -309,7 +285,7 @@ def test_a_text_style_update_rides_on_the_next_unit(hooks):
     session = Session(ingest, generate, "a", {})
     silence = bytes(FRAME_SAMPLES * 2)
     session.ingest_unit(silence)
-    session.configure({}, instructions="warm jazz")
+    session.configure(instructions="warm jazz")
     session.ingest_unit(silence)
     controls = session.ingest_unit(silence).payload.data["controls"]
     assert controls["style_tokens"][6:] == [-1] * 6
@@ -322,8 +298,21 @@ def test_an_update_applies_from_its_input_position_not_on_arrival(hooks):
     silence = bytes(FRAME_SAMPLES * 2)
     session.ingest_unit(silence)
     # Units 1 and 2 were accepted before the update and still wait in the runtime's buffer; unit 4 answers frame 3.
-    session.configure({"seed": 2}, apply_from_unit=3)
-    session.configure({"seed": 3}, apply_from_unit=3)
+    session.configure(sampling={"seed": 2}, apply_from_unit=3)
+    session.configure(sampling={"seed": 3}, apply_from_unit=3)
     for _ in range(3):
         assert session.ingest_unit(silence).payload.data["controls"] is None
     assert session.ingest_unit(silence).payload.data["controls"]["seed"] == 3
+
+
+def test_a_change_leaves_the_settings_it_does_not_name(hooks):
+    ingest, generate = hooks
+    session = Session(ingest, generate, "a", {"seed": 1})
+    silence = bytes(FRAME_SAMPLES * 2)
+    session.ingest_unit(silence)
+    session.configure(instructions="warm jazz")
+    session.configure(sampling={"seed": 2})
+    session.ingest_unit(silence)
+    controls = session.ingest_unit(silence).payload.data["controls"]
+    assert controls["seed"] == 2
+    assert controls["style_tokens"][:6] != [-1] * 6

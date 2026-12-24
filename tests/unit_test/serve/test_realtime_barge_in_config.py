@@ -52,7 +52,8 @@ async def test_speech_start_honors_interrupt_response(
         {
             "output_modalities": ["text", "audio"],
             **turn_detection_config({"type": "server_vad", **choice}),
-        }
+        },
+        0,
     )
     adapter.active_response_has_audio = True
     adapter.cancel_active_response = AsyncMock()  # type: ignore[method-assign]
@@ -71,8 +72,10 @@ async def test_partial_turn_detection_update_preserves_interrupt_opt_out(
         "output_modalities": ["text", "audio"],
         **turn_detection_config({"type": "server_vad", "interrupt_response": False}),
     }
-    await adapter.update(first)
-    await adapter.update(merge_config(first, turn_detection_config({"threshold": 0.7})))
+    await adapter.update(first, 0)
+    await adapter.update(
+        merge_config(first, turn_detection_config({"threshold": 0.7})), 0
+    )
 
     assert adapter.turns.detector.threshold == 0.7
     assert adapter.turns.interrupts_reply is False
@@ -97,7 +100,7 @@ async def test_interrupt_only_update_does_not_rebuild_semantic_detector(
     adapter.turns = read_turn_detection(current["audio"]["input"], TURN_DEFAULTS)
 
     await adapter.update(
-        merge_config(current, turn_detection_config({"interrupt_response": False}))
+        merge_config(current, turn_detection_config({"interrupt_response": False})), 0
     )
 
     assert adapter.vad is active_detector
@@ -120,7 +123,7 @@ async def test_type_switch_preserves_interrupt_opt_out(
     adapter.turns = read_turn_detection(current["audio"]["input"], TURN_DEFAULTS)
 
     await adapter.update(
-        merge_config(current, turn_detection_config({"type": "semantic_vad"}))
+        merge_config(current, turn_detection_config({"type": "semantic_vad"})), 0
     )
 
     assert builder.call_args.args[0].type == "semantic_vad"

@@ -700,7 +700,7 @@ async def test_a_waiting_update_changes_no_setting_before_it_is_granted(
     adapter = await open_adapter(monkeypatch, [])
     async with adapter.input_lock:
         updating = asyncio.create_task(
-            adapter.update({"output_modalities": ["text", "audio"]})
+            adapter.update({"output_modalities": ["text", "audio"]}, 0)
         )
         await asyncio.sleep(0.01)
         assert adapter.output_modalities == ("text",)

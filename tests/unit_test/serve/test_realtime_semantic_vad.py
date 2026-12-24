@@ -57,7 +57,7 @@ async def test_semantic_update_replaces_detector_and_clears_pending_audio():
         "sglang_omni.serve.realtime.completion_turns.build_turn_detector",
         return_value=semantic,
     ):
-        await adapter.update(config({"type": "semantic_vad", "eagerness": "medium"}))
+        await adapter.update(config({"type": "semantic_vad", "eagerness": "medium"}), 0)
 
     assert adapter.vad is semantic and initial.reset_calls == 1
     assert adapter.audio_buffer.is_empty()
@@ -72,7 +72,8 @@ async def test_semantic_update_ignores_a_silence_duration():
     await adapter.update(
         config(
             {"type": "semantic_vad", "eagerness": "medium", "silence_duration_ms": 500}
-        )
+        ),
+        0,
     )
     assert adapter.turns.type == "semantic_vad"
     assert adapter.turns == read_turn_detection(
@@ -87,7 +88,7 @@ async def test_invalid_threshold_preserves_live_state():
     adapter.audio_buffer.buf.extend(b"\x01\x00")
 
     with pytest.raises(ValueError):
-        await adapter.update(config({"type": "server_vad", "threshold": 2.0}))
+        await adapter.update(config({"type": "server_vad", "threshold": 2.0}), 0)
     assert adapter.vad is initial and initial.reset_calls == 0
     assert not adapter.audio_buffer.is_empty()
     assert adapter.turns.detector.threshold == 0.5
@@ -104,7 +105,7 @@ async def test_same_type_partial_update_preserves_semantic_type():
         "sglang_omni.serve.realtime.completion_turns.build_turn_detector",
         return_value=replacement,
     ) as builder:
-        await adapter.update(config({"type": "semantic_vad", "eagerness": "high"}))
+        await adapter.update(config({"type": "semantic_vad", "eagerness": "high"}), 0)
     assert builder.call_args.args[0].policy == SemanticVADConfig.from_eagerness("high")
     assert adapter.vad is replacement
 
@@ -123,7 +124,7 @@ async def test_detector_build_failure_preserves_audio_and_state():
         patch.object(loop, "call_exception_handler"),
         pytest.raises(ProtocolError) as error,
     ):
-        await adapter.update(config({"type": "semantic_vad"}))
+        await adapter.update(config({"type": "semantic_vad"}), 0)
     assert error.value.code == "turn_detection_initialization_failed"
     assert adapter.vad is initial and initial.reset_calls == 0
     assert not adapter.audio_buffer.is_empty()

@@ -853,9 +853,9 @@ async def test_a_rejected_configure_is_sent_again_when_the_update_is_retried():
     h.client.append_session = reject_once
     updated = {**CONFIG, "instructions": "Be verbose."}
     with pytest.raises(QueueFullError):
-        await h.bridge.update(updated)
+        await h.bridge.update(updated, 0)
     assert h.client.appended == []
-    await h.bridge.update(updated)
+    await h.bridge.update(updated, 0)
     assert [chunk.payload for chunk in h.client.appended] == [
         {"type": CONFIGURE, "instructions": "Be verbose."}
     ]
@@ -903,7 +903,7 @@ async def test_a_null_turn_detection_reaches_the_session_as_manual_turns():
     h = Harness()
     await h.open()
     assert "turn_detection" not in h.client.opened[0][0].params
-    await h.bridge.update(manual)
+    await h.bridge.update(manual, 0)
     assert [chunk.payload for chunk in h.client.appended] == [
         {"type": CONFIGURE, "turn_detection": None}
     ]

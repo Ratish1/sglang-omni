@@ -6,17 +6,15 @@ import wave
 
 import pytest
 
-from sglang_omni.models.magenta_rt3.config import (
-    INGEST_STAGE,
-    MagentaRT3SessionPipelineConfig,
-)
+from sglang_omni.models.magenta_rt3.config import MagentaRT3SessionPipelineConfig
 from sglang_omni.models.magenta_rt3.controls import StyleResolver
 from sglang_omni.models.magenta_rt3.realtime import (
-    MagentaRT3RealtimeAdapter,
+    build_session_request,
+    create_adapter,
     create_realtime_deployment,
 )
 from sglang_omni.models.magenta_rt3.session_hooks import IngestHooks, MagentaRT3Hooks
-from sglang_omni.proto.session import OutputChunk, SessionIdentity, TimedChunk
+from sglang_omni.proto.session import OutputChunk, TimedChunk
 from sglang_omni.proto.streams import CONFIGURE
 from sglang_omni.serve.realtime.negotiation import SessionNegotiation
 from sglang_omni.serve.realtime.output import (
@@ -26,6 +24,7 @@ from sglang_omni.serve.realtime.output import (
     ResponseStarted,
 )
 from sglang_omni.serve.realtime.schema import AudioReference
+from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import ProtocolError, Unit
 from tests.unit_test.fixtures.session_client import FakeSessionClient
 from tests.unit_test.magenta_rt3.conftest import FakeMusicCoCa, create_engine
@@ -37,19 +36,9 @@ MONO_AUDIO = {
 }
 
 
-class RecordingClient:
-    def __init__(self) -> None:
-        self.controls: list[tuple[TimedChunk, list[str] | None]] = []
-
-    async def control_session(
-        self, session_identity, event, *, stages=None, should_preempt=False
-    ):
-        self.controls.append((event, stages))
-
-
 def test_capabilities_advertise_48_khz_mono_or_stereo_frames():
     deployment = create_realtime_deployment(
-        RecordingClient(),
+        FakeSessionClient(),
         MagentaRT3SessionPipelineConfig(model_path="model", max_sessions=2),
     )
     capabilities = deployment.capabilities
@@ -70,7 +59,7 @@ def test_capabilities_advertise_48_khz_mono_or_stereo_frames():
 
 def test_negotiation_takes_model_controls_and_rejects_other_rates():
     deployment = create_realtime_deployment(
-        RecordingClient(), MagentaRT3SessionPipelineConfig(model_path="model")
+        FakeSessionClient(), MagentaRT3SessionPipelineConfig(model_path="model")
     )
     negotiation = SessionNegotiation(
         model="mrt3", capabilities=deployment.capabilities, limits=deployment.limits
@@ -99,62 +88,60 @@ def test_negotiation_takes_model_controls_and_rejects_other_rates():
         )
 
 
-def test_update_sends_one_ordered_configure_to_ingest():
-    client = RecordingClient()
-    adapter = MagentaRT3RealtimeAdapter(client)
-    adapter.session_identity = SessionIdentity("s")
-    adapter.build_session_request(
-        {"audio": MONO_AUDIO, "sglang": {"sampling": {"seed": 1}}}
-    )
-    asyncio.run(adapter.update_at_input({"sglang": {"sampling": {"seed": 1}}}, 0))
-    assert client.controls == []
-    asyncio.run(
-        adapter.update_at_input({"sglang": {"sampling": {"seed": 2}}}, 100 * 1920 + 7)
-    )
-    ((event, stages),) = client.controls
-    assert stages == [INGEST_STAGE]
-    assert event.payload == {
-        "type": CONFIGURE,
-        "sampling": {"seed": 2},
-        "instructions": None,
-        "apply_from_sample": 100 * 1920,
-    }
+async def open_adapter(
+    client: FakeSessionClient, session: dict[str, object]
+) -> SessionBridge:
+    async def ignore(event, unit=None):
+        pass
+
+    adapter = create_adapter(client)
+    await adapter.open("rt", {"audio": MONO_AUDIO, **session}, ignore)
+    return adapter
 
 
-def test_invalid_updates_are_rejected_before_they_apply():
-    client = RecordingClient()
-    adapter = MagentaRT3RealtimeAdapter(client)
-    adapter.session_identity = SessionIdentity("s")
-    adapter.build_session_request(
-        {"audio": MONO_AUDIO, "instructions": "warm jazz piano"}
-    )
+@pytest.mark.asyncio
+async def test_a_change_names_the_first_whole_unit_after_it_and_what_changed():
+    client = FakeSessionClient()
+    warm_seed_1 = {"instructions": "warm", "sglang": {"sampling": {"seed": 1}}}
+    adapter = await open_adapter(client, warm_seed_1)
+    await adapter.update({"audio": MONO_AUDIO, **warm_seed_1}, 0)
+    assert client.controlled == []
+
+    warm_seed_2 = {**warm_seed_1, "sglang": {"sampling": {"seed": 2}}}
+    await adapter.update({"audio": MONO_AUDIO, **warm_seed_2}, 100 * 1920 + 7)
+    ((event, _, _),) = client.controlled
+    assert event.payload == {"type": CONFIGURE, "sampling": {"seed": 2}}
+    assert event.t_start_ms == 100 * 40
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_invalid_updates_are_rejected_before_they_apply():
+    client = FakeSessionClient()
+    adapter = await open_adapter(client, {"instructions": "warm jazz piano"})
+    out_of_range = {"sampling": {"top_k": 0}}
     with pytest.raises(ProtocolError) as rejected:
-        asyncio.run(adapter.update_at_input({"sglang": {"sampling": {"top_k": 0}}}, 0))
+        await adapter.update({"audio": MONO_AUDIO, "sglang": out_of_range}, 0)
     assert rejected.value.code == "invalid_request"
+    two_styles = {"sampling": {"magenta_rt3": {"style_tokens": [1] * 12}}}
     with pytest.raises(ProtocolError):
-        asyncio.run(
-            adapter.update_at_input(
-                {
-                    "instructions": "techno",
-                    "sglang": {"sampling": {"magenta_rt3": {"style_tokens": [1] * 12}}},
-                },
-                0,
-            )
+        await adapter.update(
+            {"audio": MONO_AUDIO, "instructions": "techno", "sglang": two_styles}, 0
         )
-    assert client.controls == []
+    assert client.controlled == []
+    await adapter.close()
 
 
 def test_a_reference_recording_becomes_an_audio_style_prompt():
-    adapter = MagentaRT3RealtimeAdapter(RecordingClient())
     reference = AudioReference(
         media_type="audio/wav", data=base64.b64encode(silent_wav()).decode()
     )
-    request = adapter.build_session_request(
+    request = build_session_request(
         {"audio": MONO_AUDIO, "sglang": {"reference_audio": reference}}
     )
     assert request.params["style_audio"] == reference.data
     with pytest.raises(ProtocolError):
-        adapter.build_session_request(
+        build_session_request(
             {
                 "audio": MONO_AUDIO,
                 "sglang": {
@@ -175,26 +162,28 @@ def silent_wav() -> bytes:
     return buffer.getvalue()
 
 
-def test_the_output_channel_count_rides_on_the_open_request_only():
-    client = RecordingClient()
-    adapter = MagentaRT3RealtimeAdapter(client)
-    adapter.session_identity = SessionIdentity("s")
+@pytest.mark.asyncio
+async def test_the_output_channel_count_rides_on_the_open_request_only():
+    client = FakeSessionClient()
     stereo_audio = {
         direction: {"format": {"type": "audio/pcm", "rate": 48_000, "channels": 2}}
         for direction in ("input", "output")
     }
-    mono_request = adapter.build_session_request({"audio": MONO_AUDIO})
     stereo_session = {"audio": stereo_audio, "sglang": {"sampling": {"seed": 1}}}
-    stereo_request = adapter.build_session_request(stereo_session)
+    mono_request = build_session_request({"audio": MONO_AUDIO})
     assert mono_request.params["output_channels"] == 1
+
+    adapter = await open_adapter(client, stereo_session)
+    ((stereo_request, _, _),) = client.opened
     assert stereo_request.params["output_channels"] == 2
-    asyncio.run(adapter.update(stereo_session))
-    assert client.controls == []
+    await adapter.update(stereo_session, 0)
+    assert client.controlled == []
+    await adapter.close()
 
 
 def test_negotiation_grants_stereo_in_and_out():
     deployment = create_realtime_deployment(
-        RecordingClient(), MagentaRT3SessionPipelineConfig(model_path="model")
+        FakeSessionClient(), MagentaRT3SessionPipelineConfig(model_path="model")
     )
     negotiation = SessionNegotiation(
         model="mrt3", capabilities=deployment.capabilities, limits=deployment.limits
@@ -259,7 +248,7 @@ class StageClient(FakeSessionClient):
 async def test_the_accompaniment_is_one_response_that_ends_with_the_input():
     """The response opened on the first frame, which has no samples, and the stage's turn on the second, so the turn's end closed nothing and the client never got a response.done."""
     client = StageClient()
-    adapter = MagentaRT3RealtimeAdapter(client)
+    adapter = create_adapter(client)
     events = []
 
     async def sink(event, unit=None):
