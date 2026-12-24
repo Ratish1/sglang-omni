@@ -22,14 +22,13 @@ from sglang_omni.models.magenta_rt3.session_hooks import (
     session_control_request,
 )
 from sglang_omni.proto.request import OmniRequest
-from sglang_omni.proto.session import OutputChunk, SessionLimits, TimedChunk
+from sglang_omni.proto.session import OutputChunk, SessionLimits
 from sglang_omni.proto.streams import (
     CONFIGURE,
-    CONTROL,
     PCM16,
-    SESSION_CONTROL,
     AudioPort,
     SessionPorts,
+    session_control,
 )
 from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
@@ -148,19 +147,17 @@ class MagentaRT3RealtimeAdapter(SessionBridge):
         if params != self.style_params:
             await self.client.control_session(
                 self.session_identity,
-                TimedChunk(
-                    CONTROL,
+                session_control(
+                    CONFIGURE,
                     0,
                     0,
-                    0,
-                    {
-                        "type": CONFIGURE,
-                        **params,
+                    None,
+                    **params,
+                    **{
                         APPLY_FROM_SAMPLE: accepted_samples
                         // UNIT_SAMPLES
-                        * UNIT_SAMPLES,
+                        * UNIT_SAMPLES
                     },
-                    format=SESSION_CONTROL,
                 ),
                 stages=[INGEST_STAGE],
             )

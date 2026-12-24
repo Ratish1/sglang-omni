@@ -45,12 +45,10 @@ from sglang_omni.models.minicpm_o.thinker_state import (
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import OutputChunk, SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import (
-    CONTROL,
     INTERRUPT,
     PCM16,
     PCM16_BYTES_PER_SAMPLE,
     REPLY_TRUNCATED,
-    SESSION_CONTROL,
     TOOL_RESPONSE,
     TRUNCATE,
     TURN_DONE,
@@ -59,6 +57,7 @@ from sglang_omni.proto.streams import (
     AudioPort,
     SessionPorts,
     control_type,
+    session_control,
 )
 from sglang_omni.proto.tools import ToolResponse, tool_response_chunk, tool_responses_of
 from sglang_omni.scheduling.sglang_backend.ar_session import (
@@ -955,17 +954,12 @@ class RealtimeAdapter(SessionBridge):
             reply.keep_through_unit = reply.last_delivered_unit
             await self.client.control_session(
                 self.session_identity,
-                TimedChunk(
-                    CONTROL,
+                session_control(
+                    INTERRUPT,
                     0,
                     0,
-                    0,
-                    {
-                        "type": INTERRUPT,
-                        "keep_through_unit": reply.keep_through_unit,
-                    },
-                    format=SESSION_CONTROL,
-                    turn=reply.turn,
+                    reply.turn,
+                    keep_through_unit=reply.keep_through_unit,
                 ),
             )
 
@@ -993,18 +987,13 @@ class RealtimeAdapter(SessionBridge):
             reply.keep_through_unit = keep_through_unit
             await self.client.control_session(
                 self.session_identity,
-                TimedChunk(
-                    CONTROL,
+                session_control(
+                    TRUNCATE,
                     0,
                     0,
-                    0,
-                    {
-                        "type": TRUNCATE,
-                        "t_ms": audio_end_ms,
-                        "keep_through_unit": keep_through_unit,
-                    },
-                    format=SESSION_CONTROL,
-                    turn=reply.turn,
+                    reply.turn,
+                    t_ms=audio_end_ms,
+                    keep_through_unit=keep_through_unit,
                 ),
             )
 

@@ -59,6 +59,7 @@ from sglang_omni.proto.streams import (
     YIELD_OUTPUT,
     ImagePort,
     SessionPorts,
+    session_control,
 )
 from sglang_omni.serve.realtime.constants import CLOSE_REASON_INTERNAL
 from sglang_omni.serve.realtime.output import (
@@ -391,18 +392,12 @@ class SessionBridge(InteractionAdapter):
             self.input_done = None
 
     async def append_control(
-        self, control: dict[str, object], *, turn: int | None = None
+        self, control: str, *, turn: int | None = None, **fields: object
     ) -> None:
         async with self.append_lock:
             await self.append_chunk(
-                TimedChunk(
-                    CONTROL,
-                    self.input_end_ms,
-                    0,
-                    self.next_input_sequence,
-                    control,
-                    format=SESSION_CONTROL,
-                    turn=turn,
+                session_control(
+                    control, self.input_end_ms, self.next_input_sequence, turn, **fields
                 )
             )
 
@@ -410,14 +405,7 @@ class SessionBridge(InteractionAdapter):
         assert self.session_identity is not None
         await self.client.control_session(
             self.session_identity,
-            TimedChunk(
-                CONTROL,
-                self.input_end_ms,
-                0,
-                0,
-                {"type": INTERRUPT},
-                format=SESSION_CONTROL,
-            ),
+            session_control(INTERRUPT, self.input_end_ms, 0, None),
             # note (ratish): A native model answers every unit, so a stop follows the unit in flight.
             should_preempt=not self.ports.answers_units,
         )
@@ -425,8 +413,7 @@ class SessionBridge(InteractionAdapter):
     async def truncate(self, item_id: str, audio_end_ms: float) -> None:
         if item_id in self.item_turns:
             await self.append_control(
-                {"type": TRUNCATE, "t_ms": audio_end_ms},
-                turn=self.item_turns[item_id],
+                TRUNCATE, turn=self.item_turns[item_id], t_ms=audio_end_ms
             )
         else:
             raise ProtocolError(
@@ -434,7 +421,7 @@ class SessionBridge(InteractionAdapter):
             )
 
     async def commit(self) -> None:
-        await self.append_control({"type": COMMIT})
+        await self.append_control(COMMIT)
 
     async def update(self, config: SessionConfiguration) -> bool:
         params = session_params(config)
@@ -445,7 +432,7 @@ class SessionBridge(InteractionAdapter):
             != (name in self.params, self.params.get(name))
         }
         if changed:
-            await self.append_control({"type": CONFIGURE, **changed})
+            await self.append_control(CONFIGURE, **changed)
         else:
             pass
         self.params = params
