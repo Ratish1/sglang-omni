@@ -348,18 +348,25 @@ async def test_an_adapter_without_cancel_reports_not_supported():
     await runtime.close("client_closed")
 
 
-class LoudFrameDetector(SileroSpeechDetector):
-    """The VAD stage's detector with any non-silent frame as speech, in place of Silero's probability."""
+class LoudFrame:
+    """Stands in for Silero: any non-silent frame is speech."""
 
-    def infer(self, frame: np.ndarray) -> float:
+    def predict(self, frame: np.ndarray, sample_rate: int) -> float:
         return float(np.abs(frame).max() > 0)
+
+    def reset(self) -> None:
+        pass
+
+
+def loud_frame_detector(config: VADConfig) -> SileroSpeechDetector:
+    return SileroSpeechDetector(config, model=LoudFrame())
 
 
 class VADAdapter(PlainAdapter):
     """Runs each processed span through the VAD stage, keeping the boundaries it emits and each span's sample range."""
 
     def __init__(self) -> None:
-        self.hooks = VADHooks(VADConfig(silence_duration_ms=800), LoudFrameDetector)
+        self.hooks = VADHooks(VADConfig(silence_duration_ms=800), loud_frame_detector)
         self.identity = SessionIdentity("vad")
         self.boundaries: list[TimedChunk] = []
         self.spans: list[tuple[int, int]] = []
