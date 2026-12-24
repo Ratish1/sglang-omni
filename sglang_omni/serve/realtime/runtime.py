@@ -41,7 +41,7 @@ from sglang_omni.serve.realtime.control import (
     UnitCompleted,
     Updated,
 )
-from sglang_omni.serve.realtime.input_queue import CallAnswer, InputQueue
+from sglang_omni.serve.realtime.input_queue import CallAnswer, Commit, InputQueue
 from sglang_omni.serve.realtime.negotiation import SessionNegotiation
 from sglang_omni.serve.realtime.output import (
     OutputEvent,
@@ -106,7 +106,6 @@ class SessionRuntime:
         self.bytes_per_sample = PCM16_BYTES_PER_SAMPLE
         self.unit_bytes = capabilities.native_unit_bytes
         self.input_queue = InputQueue()
-        self.pending_commits = 0
         self.pending_frames: dict[int, list[tuple[float, bytes]]] = {}
         self.ready_observations: dict[int, SessionUnitReadyObservation] | None = None
         self.next_unit_index = 0
@@ -137,12 +136,32 @@ class SessionRuntime:
         return self.input_queue.audio_bytes // self.bytes_per_sample
 
     @property
+    def uncut_audio_by_turn(self) -> list[int]:
+        """Bytes from the start of the next unit to cut, including its audio already handed to the adapter: those before each waiting commit, then those behind the last."""
+        first_turn, *later_turns = self.input_queue.audio_by_turn()
+        open_unit_bytes = self.open_unit_samples * self.bytes_per_sample
+        return [open_unit_bytes + first_turn, *later_turns]
+
+    @property
     def uncut_unit_bytes(self) -> int:
-        """Bytes from the start of the next unit to cut, including its audio already handed to the adapter."""
-        return (
-            self.open_unit_samples * self.bytes_per_sample
-            + self.input_queue.audio_bytes
+        return sum(self.uncut_audio_by_turn)
+
+    def unit_index_at(self, t_ms: float) -> int:
+        """The unit that media time t_ms falls in; a waiting commit ends its unit early, so the audio behind it starts a new one."""
+        *closed_turns, _ = self.uncut_audio_by_turn
+        unit_index = self.next_unit_index
+        start_sample = (
+            self.accepted_samples - self.uncut_unit_bytes // self.bytes_per_sample
         )
+        for turn_bytes in closed_turns:
+            end_sample = start_sample + turn_bytes // self.bytes_per_sample
+            if t_ms < self.capabilities.input_duration_ms(end_sample):
+                break
+            else:
+                unit_index += math.ceil(turn_bytes / self.unit_bytes)
+                start_sample = end_sample
+        elapsed_ms = t_ms - self.capabilities.input_duration_ms(start_sample)
+        return unit_index + math.floor(elapsed_ms / self.capabilities.native_unit_ms)
 
     def mark_ready_units(
         self, first_ready_unit_index: int, ready_unit_count: int
@@ -446,14 +465,11 @@ class SessionRuntime:
     async def append_image(self, image: bytes, t_ms: float, event_id: str) -> None:
         async with self.command_lock:
             self.require_open()
-            pending_start_ms = self.capabilities.input_duration_ms(
-                self.accepted_samples - self.pending_samples - self.open_unit_samples
+            unit_index = self.unit_index_at(t_ms)
+            pending_units = sum(
+                math.ceil(turn_bytes / self.unit_bytes)
+                for turn_bytes in self.uncut_audio_by_turn
             )
-            pending_unit_offset = math.floor(
-                (t_ms - pending_start_ms) / self.capabilities.native_unit_ms
-            )
-            unit_index = self.next_unit_index + pending_unit_offset
-            pending_units = math.ceil(self.uncut_unit_bytes / self.unit_bytes)
             if "image" not in self.capabilities.input_modalities:
                 raise ProtocolError("not_supported", "image input is not granted")
             elif self.is_input_ended:
@@ -473,7 +489,10 @@ class SessionRuntime:
                 >= self.granted["input_image_format"]["max_frames_per_unit"]
             ):
                 raise ProtocolError("buffer_overflow", "unit frame count exceeds limit")
-            elif pending_unit_offset > pending_units + MAX_FRAME_LOOKAHEAD_UNITS:
+            elif (
+                unit_index
+                > self.next_unit_index + pending_units + MAX_FRAME_LOOKAHEAD_UNITS
+            ):
                 raise ProtocolError("buffer_overflow", "frame exceeds lookahead budget")
             else:
                 self.pending_frames.setdefault(unit_index, []).append((t_ms, image))
@@ -572,7 +591,7 @@ class SessionRuntime:
             elif self.is_input_ended:
                 raise ProtocolError("invalid_state", "audio input already ended")
             else:
-                self.pending_commits += 1
+                self.input_queue.append_commit()
                 self.mark_activity()
             self.input_ready.set()
 
@@ -648,7 +667,7 @@ class SessionRuntime:
             not self.forwards_partial_units
             or unit_samples * self.bytes_per_sample == unit_bytes
             or is_eos
-            or bool(self.pending_commits and not self.input_queue.audio_bytes)
+            or isinstance(self.input_queue.front(), Commit)
         )
         if (
             real_samples
@@ -772,9 +791,12 @@ class SessionRuntime:
                     elif isinstance(front, CallAnswer):
                         answer = front
                         unit = None
+                    elif isinstance(front, Commit) and not self.open_unit_samples:
+                        self.input_queue.pop()
+                        unit = None
                     elif (
                         not self.is_input_ended
-                        and not self.pending_commits
+                        and not isinstance(front, Commit)
                         and (
                             front is None
                             if self.forwards_partial_units
@@ -782,13 +804,6 @@ class SessionRuntime:
                         )
                     ):
                         continue
-                    elif (
-                        front is None
-                        and self.pending_commits
-                        and not self.open_unit_samples
-                    ):
-                        self.pending_commits -= 1
-                        unit = None
                     elif frame_samples is not None:
                         unit, receipt = self.cut_native_input_frame(frame_samples)
                     else:

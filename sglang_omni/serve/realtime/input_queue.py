@@ -25,11 +25,15 @@ class CallAnswer:
             self.completion.set_result(None)
 
 
-InputItem = bytearray | CallAnswer
+class Commit:
+    """The client ends its turn here."""
+
+
+InputItem = bytearray | Commit | CallAnswer
 
 
 class InputQueue:
-    """Spans of audio and the answers between them."""
+    """Spans of audio, and the commits and answers between them."""
 
     def __init__(self) -> None:
         self.items: deque[InputItem] = deque()
@@ -47,6 +51,21 @@ class InputQueue:
             self.items[-1].extend(pcm)
         else:
             self.items.append(bytearray(pcm))
+
+    def append_commit(self) -> None:
+        self.items.append(Commit())
+
+    def audio_by_turn(self) -> list[int]:
+        """The bytes of audio before each commit, then those behind the last."""
+        byte_counts = [0]
+        for item in self.items:
+            if isinstance(item, bytearray):
+                byte_counts[-1] += len(item)
+            elif isinstance(item, Commit):
+                byte_counts.append(0)
+            else:
+                pass
+        return byte_counts
 
     def append_answer(self, answer: CallAnswer, unit_bytes: int) -> None:
         """Queue an answer behind the whole units; a unit still filling up is not split, so the answer goes before it."""
@@ -71,7 +90,7 @@ class InputQueue:
         return self.items.popleft()
 
     def take_audio(self, byte_count: int) -> bytes:
-        """The audio at the front, at most byte_count of it and none past an answer."""
+        """The audio at the front, at most byte_count of it and none past a commit or an answer."""
         if not self.items or not isinstance(self.items[0], bytearray):
             return b""
         else:
@@ -85,4 +104,6 @@ class InputQueue:
         return pcm
 
     def drop_audio(self) -> None:
-        self.items = deque(self.answers)
+        self.items = deque(
+            item for item in self.items if not isinstance(item, bytearray)
+        )

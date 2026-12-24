@@ -358,6 +358,75 @@ async def test_a_client_commit_follows_the_audio_appended_before_it():
     await vad_only.close("client_closed")
 
 
+class HeldAdapter(PlainAdapter):
+    """Holds its first unit until released and notes what it takes, in order."""
+
+    def __init__(self) -> None:
+        self.taken: list[tuple] = []
+        self.has_started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def process(self, unit: Unit) -> int:
+        self.taken.append((unit.start_sample, unit.real_samples, unit.images, unit.eos))
+        self.has_started.set()
+        await self.release.wait()
+        return unit.real_samples
+
+    async def commit(self) -> None:
+        self.taken.append(("commit",))
+
+
+async def turns_taken(*steps: str) -> list[tuple]:
+    """What the adapter takes of 100 ms, 100 ms, a commit and the steps, all sent while its first unit runs."""
+    adapter = HeldAdapter()
+    capabilities = replace(
+        TURN_BASED, supports_client_commit=True, input_modalities=("audio", "image")
+    )
+    runtime = SessionRuntime("m", capabilities, lambda: adapter, RuntimeLimits())
+    await runtime.update({"audio": {"input": {"turn_detection": None}}}, "open")
+    audio = b"\1\0" * 1600
+    await runtime.append(audio, 0, None, "a0")
+    await adapter.has_started.wait()
+    await runtime.append(audio, 1, None, "a1")
+    await runtime.append(audio[:1600], 2, None, "a2")
+    await runtime.commit()
+    for step in steps:
+        if step == "audio":
+            await runtime.append(audio, 3, None, "a3")
+        elif step == "frame":
+            await runtime.append_image(JPEG, 270.0, "frame")
+        else:
+            await runtime.end("end")
+    adapter.release.set()
+    for _ in range(100):
+        await asyncio.sleep(0)
+    await runtime.close("client_closed")
+    return adapter.taken
+
+
+@pytest.mark.asyncio
+async def test_a_commit_closes_the_audio_before_it_and_not_what_follows():
+    assert await turns_taken("audio") == [
+        (0, 1600, (), False),
+        (1600, 1600, (), False),
+        (3200, 800, (), False),
+        ("commit",),
+        (4000, 1600, (), False),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_frame_goes_with_the_audio_of_its_own_turn():
+    taken = await turns_taken("audio", "frame")
+    assert taken[-2:] == [("commit",), (4000, 1600, (JPEG,), False)]
+
+
+@pytest.mark.asyncio
+async def test_a_commit_before_the_input_s_end_is_not_lost():
+    taken = await turns_taken("end")
+    assert taken[-3:] == [(3200, 800, (), False), ("commit",), (4000, 0, (), True)]
+
+
 @pytest.mark.asyncio
 async def test_session_updated_shows_the_turn_settings_in_effect():
     deployment = TurnDetectionDefaults(detector=VADConfig(silence_duration_ms=600))
