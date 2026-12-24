@@ -1564,11 +1564,13 @@ Send 16 kHz mono PCM16 audio at real-time pace as `{"type": "input_audio_buffer.
 | Event | Meaning |
 | --- | --- |
 | `input_audio_buffer.speech_started`, `input_audio_buffer.speech_stopped` | The start and the end of your utterance. |
+| `input_audio_buffer.committed` | Your utterance was taken, named by its `item_id`: right after `speech_stopped`, or, when you end your turns yourself and the server reports no speech, once your `input_audio_buffer.commit` became a turn. A commit without audio has none. |
 | `conversation.item.input_audio_transcription.delta`, `.completed` | Partial and final transcript of what you said. |
 | `response.created` | A reply begins. |
 | `response.output_text.delta`, `response.output_audio.delta` | Reply text and reply audio, base64 PCM16 at 24 kHz mono. In a profile whose `openai_speech` nodes that publish audio set `skip_screen_blocks`, which `/v1/realtime/capabilities` and `session.updated` report as `skips_screen_blocks`, text between `<screen>` and `</screen>` is for the screen: the reply audio never says it, also when the text arrives as `response.output_audio_transcript.delta` for a session with audio output only. |
 | `sglang.response.progress` | In a profile that publishes its aligner's `session`: `text_end`, the length of the reply text whose audio has been produced, and `audio_ms`, where that audio ends in the reply's audio, so a client can mark the text as it plays. A forced-alignment boundary carries `aligned: true` and can arrive after `response.done`. |
 | `sglang.response.screen` | Display-only `text` for the speech tool's `response_id` and `item_id`. It can arrive after `response.done` if the audio finished first. |
+| `conversation.item.truncated` | Your `conversation.item.truncate` reached the session, with its `item_id` and `audio_end_ms`. |
 | `sglang.response.heard` | After a `conversation.item.truncate`, in a profile that publishes its dialog's `session`: `text_end`, the length of the cut reply's text the history keeps, sent again whenever the cut moves, so a client can show what the history kept. |
 | `response.done` | The reply is complete; `response.status_details.reason` is `stop`, `empty_turn` when the utterance had no words, or `interrupted` when you spoke over it. |
 | `error` | The request or the session failed. |

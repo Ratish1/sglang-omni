@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
@@ -63,7 +64,9 @@ from sglang_omni.proto.streams import (
 )
 from sglang_omni.serve.realtime.constants import CLOSE_REASON_INTERNAL
 from sglang_omni.serve.realtime.output import (
+    AudioCommitted,
     InputTranscription,
+    ItemTruncated,
     OutputEvent,
     PlaybackControl,
     PlaybackControlCommand,
@@ -284,6 +287,10 @@ class SessionBridge(InteractionAdapter):
         self.user_count = 0
         self.user_item_id: str | None = None
         self.is_user_item_open = False
+        self.committed_item_id: str | None = None
+        self.has_audio_to_commit = False
+        # For each commit of the client that no turn has come back for: whether it had audio.
+        self.client_commits: deque[bool] = deque()
         self.turn_count = 0
         self.response = ResponseWriter(reply_format)
         self.response_turn: int | None = None
@@ -352,6 +359,7 @@ class SessionBridge(InteractionAdapter):
         # note (ratish): The Session adds the duration back to the start, and a duration taken from the unit's own samples rounds apart from the next unit's start.
         duration_ms = samples_to_ms(unit.start_sample + unit.real_samples, rate) - t_ms
         self.input_done = asyncio.get_running_loop().create_future()
+        self.has_audio_to_commit = self.has_audio_to_commit or unit.real_samples > 0
         try:
             async with self.append_lock:
                 # note (ratish): A native unit is one input, so its camera frames ride in its chunk; a graph's nodes read each frame as an input of its own.
@@ -415,12 +423,15 @@ class SessionBridge(InteractionAdapter):
             await self.append_control(
                 TRUNCATE, turn=self.item_turns[item_id], t_ms=audio_end_ms
             )
+            await self.output_sink(ItemTruncated(item_id, audio_end_ms))
         else:
             raise ProtocolError(
                 "item_not_found", f"assistant item {item_id!r} was not found", "item_id"
             )
 
     async def commit(self) -> None:
+        self.client_commits.append(self.has_audio_to_commit)
+        self.has_audio_to_commit = False
         await self.append_control(COMMIT)
 
     async def update(self, config: SessionConfiguration) -> bool:
@@ -650,10 +661,22 @@ class SessionBridge(InteractionAdapter):
         item_id = (
             self.user_item_id if self.user_item_id is not None else self.new_user_item()
         )
-        return [SpeechStopped(item_id, output.payload["t_ms"])]
+        self.client_commits.clear()
+        self.committed_item_id = item_id
+        return [
+            SpeechStopped(item_id, output.payload["t_ms"]),
+            AudioCommitted(item_id),
+        ]
 
     def on_turn_queued(self, output: OutputChunk) -> list[OutputEvent]:
-        return []
+        """In a session that reports no speech, the turn a client's commit became tells that its audio was taken. A reply no user asked for is queued too and commits nothing."""
+        if not self.client_commits or not self.client_commits.popleft():
+            return []
+        elif self.user_item_id in (None, self.committed_item_id):
+            self.committed_item_id = self.new_user_item()
+        else:
+            self.committed_item_id = self.user_item_id
+        return [AudioCommitted(self.committed_item_id)]
 
     def on_turn_started(self, output: OutputChunk) -> list[OutputEvent]:
         self.ended_response = None

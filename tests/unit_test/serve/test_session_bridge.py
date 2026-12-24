@@ -54,9 +54,11 @@ from sglang_omni.proto.streams import (
     SessionPorts,
 )
 from sglang_omni.serve.realtime.output import (
+    AudioCommitted,
     AudioDelta,
     AudioFinished,
     InputTranscription,
+    ItemTruncated,
     PlaybackControl,
     PluginChunk,
     ResponseFinished,
@@ -395,6 +397,7 @@ async def test_every_vocabulary_item_projects_through_the_table():
         SpeechStarted("item_user_0", 10.0),
         InputTranscription("item_user_0", "hi", False),
         SpeechStopped("item_user_0", 900.0),
+        AudioCommitted("item_user_0"),
         InputTranscription("item_user_0", "hi you", True),
         ResponseStarted("resp_0"),
         TextDelta("resp_0", "item_0", "Hello "),
@@ -590,6 +593,10 @@ async def test_a_truncate_names_the_turn_of_its_item():
     assert [(chunk.payload, chunk.turn) for chunk in h.client.appended] == [
         ({"type": TRUNCATE, "t_ms": 400.0}, 3),
         ({"type": TRUNCATE, "t_ms": 200.0}, 5),
+    ]
+    assert h.published[-2:] == [
+        ItemTruncated("item_0", 400.0),
+        ItemTruncated("item_1", 200.0),
     ]
     await h.bridge.close()
 
@@ -1008,5 +1015,45 @@ async def test_qwen3_omni_node_outputs_project_without_a_model_adapter():
         TextDelta("resp_1", "item_1", "Well"),
         TextFinished("resp_1", "item_1", "Well"),
         ResponseFinished("resp_1", "item_1", "Well", False, "cancelled", "interrupted"),
+    ]
+    await h.bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_an_utterance_the_server_ends_is_committed_once_where_its_speech_stops():
+    h = Harness()
+    await h.open()
+    h.client.control(SPEECH_STARTED, t_ms=0.0)
+    h.client.control(SPEECH_STOPPED, t_ms=400.0)
+    h.client.control(TURN_QUEUED, turn=1)
+    h.client.control(TURN_QUEUED, turn=2)
+    await settle()
+    assert h.published == [
+        SpeechStarted("item_user_0", 0.0),
+        SpeechStopped("item_user_0", 400.0),
+        AudioCommitted("item_user_0"),
+    ]
+    await h.bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_each_commit_of_a_client_is_confirmed_by_the_turn_it_became():
+    h = Harness()
+    await h.open(
+        {"audio": {"input": {**CONFIG["audio"]["input"], "turn_detection": None}}}
+    )
+    for index in range(2):
+        await h.bridge.process(unit(index))
+        await h.bridge.commit()
+    await h.bridge.commit()
+    h.client.control(TURN_QUEUED, turn=1)
+    h.client.emit(TRANSCRIPT, TRANSCRIPT_FORMAT, {"text": "hi", "is_final": True})
+    for turn in (2, 3, 4):
+        h.client.control(TURN_QUEUED, turn=turn)
+    await settle()
+    assert h.published == [
+        AudioCommitted("item_user_0"),
+        InputTranscription("item_user_0", "hi", True),
+        AudioCommitted("item_user_1"),
     ]
     await h.bridge.close()
