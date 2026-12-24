@@ -5,8 +5,6 @@ import asyncio
 import base64
 import json
 import logging
-import sys
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -646,19 +644,11 @@ def vad_session(
     return session, websocket
 
 
-class ContentStreamingVAD(StreamingVAD):
-    def infer(self, frame: np.ndarray) -> float:
-        return 1.0 if np.any(frame) else 0.0
-
-
 @pytest.mark.asyncio
 async def test_frame_vad_reports_the_same_boundaries_as_streaming_vad(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setitem(
-        sys.modules, "silero_vad", SimpleNamespace(load_silero_vad=lambda onnx: None)
-    )
-    reference = ContentStreamingVAD(VADConfig())
+    reference = StreamingVAD(VADConfig(), model=FakeSpeechModel())
     session, websocket = vad_session(monkeypatch)
     audio = (
         make_pcm(0.4, amplitude=0)

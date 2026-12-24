@@ -18,6 +18,7 @@ from sglang_omni.audio.vad import (
     VAD_FRAME_SAMPLES,
     VAD_SAMPLE_RATE,
     Emit,
+    SileroSpeechModel,
     StreamingVAD,
     VADConfig,
     VADEvent,
@@ -175,7 +176,11 @@ async def test_adjacent_turn_retains_suffix_and_second_commit():
 @pytest.fixture
 def deterministic_vad_frames(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep real frame accounting and boundaries; do not classify synthetic tones."""
-    monkeypatch.setattr(StreamingVAD, "infer", lambda self, frame: float(np.any(frame)))
+    monkeypatch.setattr(
+        SileroSpeechModel,
+        "predict",
+        lambda self, frame, sample_rate: float(np.any(frame)),
+    )
 
 
 @pytest.mark.asyncio
@@ -229,11 +234,11 @@ def test_vad_streams_share_one_silero_session_but_not_its_state(
     silence = np.zeros(VAD_FRAME_SAMPLES, dtype=np.float32)
     alone, listener, bystander = (StreamingVAD(VADConfig()) for _ in range(3))
 
-    expected = [alone.infer(frame) for frame in frames]
+    expected = [alone.model.predict(frame, VAD_SAMPLE_RATE) for frame in frames]
     interleaved = []
     for frame in frames:
-        interleaved.append(listener.infer(frame))
-        bystander.infer(silence)
+        interleaved.append(listener.model.predict(frame, VAD_SAMPLE_RATE))
+        bystander.model.predict(silence, VAD_SAMPLE_RATE)
 
     assert loads == 1
     assert max(expected) > 0.5

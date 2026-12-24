@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from sglang_omni.audio.vad import (
     VAD_FRAME_SAMPLES,
     Emit,
-    StreamingVAD,
+    SileroSpeechModel,
     VADConfig,
     VADEvent,
 )
@@ -62,12 +62,12 @@ def deterministic_silero(monkeypatch: pytest.MonkeyPatch) -> None:
         assert onnx
         return object()
 
-    def infer(self: StreamingVAD, frame: np.ndarray) -> float:
+    def predict(self: SileroSpeechModel, frame: np.ndarray, sample_rate: int) -> float:
         return 0.0
 
     silero_module.load_silero_vad = load_silero_vad
     monkeypatch.setitem(sys.modules, "silero_vad", silero_module)
-    monkeypatch.setattr(StreamingVAD, "infer", infer)
+    monkeypatch.setattr(SileroSpeechModel, "predict", predict)
 
 
 class ScriptedDetector:
@@ -317,11 +317,18 @@ def test_a_null_turn_detection_turns_the_detector_off_until_a_later_configure():
     assert detectors[0].script == [[(SPEECH_STOPPED, 0)]] and detectors[0].resets == 1
 
 
-class AnySoundIsSpeech(SileroSpeechDetector):
-    """The production detector with Silero's score replaced: any non-zero frame is speech."""
+class AnySound:
+    """Stands in for Silero: any non-zero frame is speech."""
 
-    def infer(self, frame: np.ndarray) -> float:
+    def predict(self, frame: np.ndarray, sample_rate: int) -> float:
         return 0.9 if np.abs(frame).max() > 0 else 0.0
+
+    def reset(self) -> None:
+        pass
+
+
+def any_sound_is_speech(config: VADConfig) -> SileroSpeechDetector:
+    return SileroSpeechDetector(config, model=AnySound())
 
 
 def tone(amplitude: int) -> bytes:
@@ -359,7 +366,7 @@ def test_a_voice_much_quieter_than_the_last_utterance_starts_no_speech(
     """The user asks at 8000, a background voice talks at 2000 (-12 dB), then the user interrupts, starting at 2000 and going on at 5000 (-4 dB)."""
     hooks = VADHooks(
         VADConfig(silence_duration_ms=800, background_margin_db=margin_db),
-        AnySoundIsSpeech,
+        any_sound_is_speech,
     )
     node = Node(hooks, "a")
     script = [8000] * 6 + [0] * 10 + [2000] * 10 + [0] * 14 + [2000] * 2 + [5000] * 4
@@ -382,7 +389,7 @@ def test_a_short_silence_pauses_the_speech_inside_the_graph_and_the_stop_ends_at
     )
     config = create_scheduler(**resolve_stage_typed_kwargs(stage)).session_hooks.config
     node = Node(
-        VADHooks(config, AnySoundIsSpeech),
+        VADHooks(config, any_sound_is_speech),
         "a",
         params={"turn_detection": {"type": "server_vad", "silence_duration_ms": 500}},
     )
@@ -421,7 +428,7 @@ def test_a_pause_marked_complete_ends_the_utterance_sooner_and_a_mark_for_anothe
 ):
     """The 100 ms unit whose audio brought the speech.stopped. Marked in time, the pause at 512 ms waits 600 ms (19 frames); marked late it ends on the next frame; a client's shorter silence still wins; and a mark that arrives during the next pause, after the speech resumed, or after a commit leaves the next pause at 800 ms."""
     config = VADConfig(silence_duration_ms=silence_duration_ms, pause_duration_ms=300)
-    node = Node(VADHooks(config, AnySoundIsSpeech), "a")
+    node = Node(VADHooks(config, any_sound_is_speech), "a")
     unit = 0
     stopped_in_units = []
     for step in steps:
@@ -449,7 +456,7 @@ def test_speech_opens_a_turn_on_the_frame_that_completes_the_minimum_and_reports
     min_speech_duration_ms, frames_needed
 ):
     """A sound one frame short of the minimum opens no turn; longer speech opens one on the frame that completes the minimum, timed at its first frame."""
-    detector = AnySoundIsSpeech(
+    detector = any_sound_is_speech(
         VADConfig(prefix_padding_ms=0, min_speech_duration_ms=min_speech_duration_ms)
     )
     short_sound = [
@@ -472,7 +479,7 @@ def test_one_louder_frame_of_a_background_voice_opens_no_turn_once_a_minimum_is_
     min_speech_duration_ms, background_events
 ):
     """The user speaks at 8000, then a background voice at 2000 (-12 dB) has one frame at 5000 (-4 dB): that frame alone clears the 6 dB margin, the 96 ms around it do not."""
-    detector = AnySoundIsSpeech(
+    detector = any_sound_is_speech(
         VADConfig(
             silence_duration_ms=64,
             background_margin_db=6.0,

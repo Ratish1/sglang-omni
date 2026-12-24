@@ -22,7 +22,7 @@ from sglang_omni.audio.segmentation import (
 )
 from sglang_omni.audio.semantic_vad import SemanticVADConfig
 from sglang_omni.audio.smart_turn import SmartTurnEOU
-from sglang_omni.audio.vad import VAD_FRAME_SAMPLES, StreamingVAD, VADConfig
+from sglang_omni.audio.vad import VAD_FRAME_SAMPLES, SileroSpeechModel, VADConfig
 from sglang_omni.config.manager import ConfigManager
 from sglang_omni.config.runtime import resolve_stage_factory_args
 from sglang_omni.config.session_audio import (
@@ -167,7 +167,7 @@ def fake_silero_module() -> types.ModuleType:
 
 
 def deterministic_speech_probability(
-    detector: StreamingVAD, frame: np.ndarray
+    model: SileroSpeechModel, frame: np.ndarray, sample_rate: int
 ) -> float:
     return float(np.any(frame))
 
@@ -175,7 +175,7 @@ def deterministic_speech_probability(
 @pytest.fixture(autouse=True)
 def deterministic_silero(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "silero_vad", fake_silero_module())
-    monkeypatch.setattr(StreamingVAD, "infer", deterministic_speech_probability)
+    monkeypatch.setattr(SileroSpeechModel, "predict", deterministic_speech_probability)
 
 
 class FakeEndOfTurn:
@@ -1620,7 +1620,7 @@ class CapturingDialogHooks(QwenInputHooks):
 
 def create_graph_turn_scheduler(name: str, events: Queue[object]) -> SessionScheduler:
     sys.modules["silero_vad"] = fake_silero_module()
-    StreamingVAD.infer = deterministic_speech_probability
+    SileroSpeechModel.predict = deterministic_speech_probability
     events.put(("scheduler_ready", name))
     return SessionScheduler(
         TurnDetectionHooks(

@@ -15,6 +15,8 @@ from sglang_omni.audio.vad import (
     SileroSpeechModel,
     SpeechProbabilityModel,
     VADEvent,
+    frame_samples,
+    take_frames,
 )
 
 logger = logging.getLogger(__name__)
@@ -112,22 +114,13 @@ class SemanticTurnDetector:
         self.eou_broken = False
 
     def process(self, pcm_bytes: bytes) -> list[Emit]:
-        if not pcm_bytes:
-            return []
-        else:
-            pass
-        self.leftover_pcm.extend(pcm_bytes)
         emits: list[Emit] = []
-        frame_bytes_count = VAD_FRAME_SAMPLES * 2
 
-        while len(self.leftover_pcm) >= frame_bytes_count:
-            frame_bytes = bytes(self.leftover_pcm[:frame_bytes_count])
-            del self.leftover_pcm[:frame_bytes_count]
+        for frame_bytes in take_frames(self.leftover_pcm, pcm_bytes):
             frame_start = self.samples_consumed
             self.samples_consumed += VAD_FRAME_SAMPLES
-            frame = np.frombuffer(frame_bytes, dtype="<i2").astype(np.float32) / 32768.0
             speech = (
-                self.speech_model.predict(frame, VAD_SAMPLE_RATE)
+                self.speech_model.predict(frame_samples(frame_bytes), VAD_SAMPLE_RATE)
                 >= self.config.speech_threshold
             )
 

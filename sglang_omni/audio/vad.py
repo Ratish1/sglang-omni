@@ -4,7 +4,7 @@ import asyncio
 import copy
 import logging
 import math
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 # silero-vad operates on 512-sample windows @ 16 kHz (32 ms each).
 VAD_FRAME_SAMPLES = 512
+VAD_FRAME_BYTES = VAD_FRAME_SAMPLES * 2
 VAD_SAMPLE_RATE = 16000
 
 
@@ -104,6 +105,19 @@ class SileroSpeechModel:
             pass
 
 
+def take_frames(leftover_pcm: bytearray, pcm_bytes: bytes) -> Iterator[bytes]:
+    """The whole frames of leftover_pcm and pcm_bytes; what is left of them stays in leftover_pcm."""
+    leftover_pcm.extend(pcm_bytes)
+    while len(leftover_pcm) >= VAD_FRAME_BYTES:
+        frame_bytes = bytes(leftover_pcm[:VAD_FRAME_BYTES])
+        del leftover_pcm[:VAD_FRAME_BYTES]
+        yield frame_bytes
+
+
+def frame_samples(frame_bytes: bytes) -> np.ndarray:
+    return np.frombuffer(frame_bytes, dtype="<i2").astype(np.float32) / 32768.0
+
+
 @dataclass(frozen=True)
 class ScoredFrame:
     start_sample: int
@@ -166,15 +180,12 @@ class StatelessVAD:
 
     def score(self, pcm_bytes: bytes, start_sample: int) -> list[ScoredFrame]:
         frame_start = start_sample - len(self.leftover_pcm) // 2
-        self.leftover_pcm.extend(pcm_bytes)
         frames: list[ScoredFrame] = []
-        while len(self.leftover_pcm) >= VAD_FRAME_SAMPLES * 2:
-            frame_bytes = bytes(self.leftover_pcm[: VAD_FRAME_SAMPLES * 2])
-            del self.leftover_pcm[: VAD_FRAME_SAMPLES * 2]
-            frame = np.frombuffer(frame_bytes, dtype="<i2").astype(np.float32) / 32768.0
-            frames.append(
-                ScoredFrame(frame_start, self.model.predict(frame, VAD_SAMPLE_RATE))
+        for frame_bytes in take_frames(self.leftover_pcm, pcm_bytes):
+            probability = self.model.predict(
+                frame_samples(frame_bytes), VAD_SAMPLE_RATE
             )
+            frames.append(ScoredFrame(frame_start, probability))
             frame_start += VAD_FRAME_SAMPLES
         return frames
 
@@ -217,9 +228,13 @@ class StreamingVAD:
     calls so the caller doesn't have to align to 32 ms.
     """
 
-    def __init__(self, config: VADConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: VADConfig | None = None,
+        model: SpeechProbabilityModel | None = None,
+    ) -> None:
         self.config = config or VADConfig()
-        self.vad_model = load_silero_stream()
+        self.model = model or SileroSpeechModel()
         self.leftover_pcm = bytearray()
         self.samples_consumed = 0
         self.is_speech = False
@@ -251,24 +266,15 @@ class StreamingVAD:
         open turn; True means speech resumes an externally owned turn. External
         calls may complete at most one frame.
         """
-        frame_bytes_count = VAD_FRAME_SAMPLES * 2
         if is_turn_open is not None:
-            assert len(self.leftover_pcm) + len(pcm_bytes) < 2 * frame_bytes_count
+            assert len(self.leftover_pcm) + len(pcm_bytes) < 2 * VAD_FRAME_BYTES
         else:
             pass
-        if not pcm_bytes:
-            return []
-        else:
-            pass
-        self.leftover_pcm.extend(pcm_bytes)
         emits: list[Emit] = []
 
-        while len(self.leftover_pcm) >= frame_bytes_count:
-            frame_bytes = bytes(self.leftover_pcm[:frame_bytes_count])
-            del self.leftover_pcm[:frame_bytes_count]
-            frame = np.frombuffer(frame_bytes, dtype="<i2").astype(np.float32) / 32768.0
-
-            prob = self.infer(frame)
+        for frame_bytes in take_frames(self.leftover_pcm, pcm_bytes):
+            frame = frame_samples(frame_bytes)
+            prob = self.model.predict(frame, VAD_SAMPLE_RATE)
             power = float(np.mean(np.square(frame)))
             self.samples_consumed += VAD_FRAME_SAMPLES
             speech = prob >= self.config.threshold
@@ -408,12 +414,6 @@ class StreamingVAD:
         self.run_start_offset = None
         self.run_frame_powers.clear()
 
-    def infer(self, frame: np.ndarray) -> float:
-        with torch.inference_mode():
-            tensor = torch.from_numpy(frame).unsqueeze(0)
-            prob = self.vad_model(tensor, VAD_SAMPLE_RATE).item()
-        return float(prob)
-
     def reset(self, *, preserve_utterance: bool = False) -> None:
         """Reset detector stream state while retaining the last finalized reference."""
         self.leftover_pcm.clear()
@@ -429,10 +429,7 @@ class StreamingVAD:
             self.utterance_frames = 0
         else:
             pass
-        if hasattr(self.vad_model, "reset_states"):
-            self.vad_model.reset_states()  # type: ignore[union-attr]
-        else:
-            pass
+        self.model.reset()
 
 
 def power_db(power: float) -> float:
