@@ -38,7 +38,15 @@ from sglang_omni.proto.session import (
     SessionLimits,
     TimedChunk,
 )
-from sglang_omni.proto.streams import VOICE_UNIT
+from sglang_omni.proto.streams import (
+    CONTROL,
+    SESSION_CONTROL,
+    SESSION_REPLY_TURN,
+    TURN_DONE,
+    TURN_END_REASON,
+    TURN_STARTED,
+    VOICE_UNIT,
+)
 from sglang_omni.serve.openai_api import create_app
 from sglang_omni.utils.hf import try_resolve_arch_from_miburi_layout
 from sglang_omni.utils.imports import import_string
@@ -256,6 +264,7 @@ class ScriptedPipeline:
         *,
         eos: bool = False,
         kind: Literal["data", "input_done"] = "data",
+        turn: int | None = None,
     ) -> None:
         self.outputs.put_nowait(
             OutputChunk(
@@ -269,7 +278,17 @@ class ScriptedPipeline:
                 format=format,
                 eos=eos,
                 kind=kind,
+                turn=turn,
             )
+        )
+
+    def put_control(self, chunk: TimedChunk, control: str, **fields: str) -> None:
+        self.put(
+            chunk,
+            CONTROL,
+            {"type": control, **fields},
+            SESSION_CONTROL,
+            turn=SESSION_REPLY_TURN,
         )
 
     async def append_session(
@@ -280,13 +299,35 @@ class ScriptedPipeline:
         ready_timestamp_ns: int | None = None,
         ready_run_id: str | None = None,
     ) -> int:
+        if chunk.seq == 0:
+            self.put_control(chunk, TURN_STARTED)
+        else:
+            pass
         if chunk.payload:
             reply = {"text": f"w{chunk.seq} ", "pcm": b"\1\0" * SAMPLES_PER_FRAME}
-            self.put(chunk, "audio", reply, VOICE_UNIT, eos=chunk.eos)
+            self.put(
+                chunk,
+                "audio",
+                reply,
+                VOICE_UNIT,
+                eos=chunk.eos,
+                turn=SESSION_REPLY_TURN,
+            )
             self.put(chunk, MOTION, b"\0" * 16, SMPLX_MOTION)
         else:
             reply = {"text": "", "pcm": b""}
-            self.put(chunk, "audio", reply, VOICE_UNIT, eos=chunk.eos)
+            self.put(
+                chunk,
+                "audio",
+                reply,
+                VOICE_UNIT,
+                eos=chunk.eos,
+                turn=SESSION_REPLY_TURN,
+            )
+        if chunk.eos:
+            self.put_control(chunk, TURN_DONE, **{TURN_END_REASON: "input_audio_ended"})
+        else:
+            pass
         self.put(chunk, "audio", None, VOICE_UNIT, kind="input_done")
         return chunk.seq
 
@@ -343,3 +384,4 @@ def test_a_realtime_session_advertises_motion_and_streams_it_beside_the_reply(
         (SMPLX_MOTION, base64.b64encode(b"\0" * 16).decode("ascii"))
     ] * 2
     assert [event["type"] for event in events].count("response.output_audio.delta") == 2
+    assert events[-1]["response"]["status"] == "completed"
