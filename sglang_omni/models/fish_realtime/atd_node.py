@@ -3,6 +3,7 @@
 
 from pydantic import Field, StrictBool
 
+from sglang_omni.audio.turn_settings import TurnDetectionDefaults, VADConfig
 from sglang_omni.config.schema import FactoryArgs, StageConfig
 from sglang_omni.proto.streams import (
     COMMIT,
@@ -27,6 +28,14 @@ FISH_ATD_USER_BACKCHANNEL = "<|user_backchannel|>"
 FISH_ATD_BACKGROUND_USER_SILENT = "<|background_user_silent|>"
 FISH_ATD_BACKGROUND_USER_SPEAK = "<|background_user_speak|>"
 
+# A session without turn_detection has the turn model end its turns, and that model has no eagerness.
+# note (Wenyao Gao): a missing type means server_vad, as in serve/realtime/negotiation.py.
+FISH_TURN_DEFAULTS = TurnDetectionDefaults(
+    unset_type=SEMANTIC_VAD,
+    untyped_type=SERVER_VAD,
+    detector=VADConfig(silence_duration_ms=800),
+    eagerness=None,
+)
 FISH_ATD_PORTS = SessionPorts(
     input=(AudioPort(PCM16, 16000),),
     output=AudioPort(PCM16, 16000),

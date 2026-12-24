@@ -115,7 +115,8 @@ class TurnDetectionDefaults:
     unset_type: TurnDetectionKind = SERVER_VAD
     untyped_type: TurnDetectionKind = SERVER_VAD
     detector: VADConfig = field(default_factory=VADConfig)
-    eagerness: str = "medium"
+    # None where semantic_vad is the model's own and has no eagerness to set.
+    eagerness: str | None = "medium"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -147,12 +148,20 @@ def read_turn_detection(
         if (value := getattr(requested, name)) is not None
     }
     kind = requested.type or defaults.untyped_type
+    if requested.eagerness is not None and defaults.eagerness is None:
+        raise ValueError("semantic_vad has no eagerness to set here")
+    else:
+        pass
     if kind == SEMANTIC_VAD:
         # A pause the end-of-turn model scores is not the silence that ends a server_vad turn.
         given.pop("silence_duration_ms", None)
-        eagerness = requested.eagerness
+    else:
+        pass
+    if kind == SEMANTIC_VAD and defaults.eagerness is not None:
         policy = SemanticVADConfig.from_eagerness(
-            defaults.eagerness if eagerness in (None, "auto") else eagerness
+            defaults.eagerness
+            if requested.eagerness in (None, "auto")
+            else requested.eagerness
         )
     else:
         policy = None

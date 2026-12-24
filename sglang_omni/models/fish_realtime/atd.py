@@ -1,24 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 """Drive a single preloaded Fish ATD reference engine on the microphone clock."""
 
-from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Protocol
 
 import numpy as np
 
-from sglang_omni.audio.turn_settings import VADConfig
+from sglang_omni.audio.turn_settings import (
+    RequestedTurns,
+    TurnDetectionKind,
+    TurnSettings,
+)
 from sglang_omni.audio.vad import VAD_FRAME_SAMPLES, StreamingVAD, VADEvent
 from sglang_omni.models.fish_realtime.atd_node import (
     FISH_ATD_DECISION,
     FISH_ATD_USER_TURN_END,
     FISH_ATD_USER_TURN_TAKEN,
     FISH_PLAYBACK,
+    FISH_TURN_DEFAULTS,
 )
 from sglang_omni.models.fish_realtime.checkpoint import atd_module, atd_package
-from sglang_omni.models.vad.node import TURN_DETECTION_FIELDS
-from sglang_omni.models.vad.session import turn_detection_config
 from sglang_omni.proto import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import (
@@ -30,7 +32,6 @@ from sglang_omni.proto.streams import (
     PCM16,
     PCM16_BYTES_PER_SAMPLE,
     SEGMENTATION_MODE,
-    SEMANTIC_VAD,
     SERVER_VAD,
     SESSION_CONTROL,
     SESSION_CONTROL_INTERNAL,
@@ -49,11 +50,8 @@ ATD_FRAME_BYTES = 5120 * PCM16_BYTES_PER_SAMPLE
 ATD_LOOKAHEAD_BYTES = 240 * PCM16_BYTES_PER_SAMPLE
 SERVER_VAD_FRAME_BYTES = VAD_FRAME_SAMPLES * PCM16_BYTES_PER_SAMPLE
 BYTES_PER_MS = PCM16_BYTES_PER_SAMPLE * SESSION_INPUT_SAMPLE_RATE_HZ // 1000
-SERVER_VAD_SILENCE_DURATION_MS = 800
 PCM16_FULL_SCALE = 32768
 CONTIGUITY_TOLERANCE_MS = 0.001
-
-TurnMode = Literal["semantic_vad", "server_vad"]
 
 
 class ChunkResult(Protocol):
@@ -70,7 +68,8 @@ class FishAtdHooks(SessionHooks):
     def __init__(self, engine: StreamingEngine) -> None:
         self.engine = engine
         self.session_identity: SessionIdentity | None = None
-        self.mode: TurnMode | None = None
+        self.mode: TurnDetectionKind | None = None
+        self.turns = RequestedTurns(defaults=FISH_TURN_DEFAULTS)
         self.server_vad: StreamingVAD | None = None
         self.is_playing = False
         self.playback_turn = -1
@@ -79,45 +78,19 @@ class FishAtdHooks(SessionHooks):
         self.is_first_frame = True
         self.pending_start_ms: float | None = None
 
-    @staticmethod
-    def turn_settings(
-        settings: Mapping[str, object],
-    ) -> tuple[TurnMode | None, VADConfig]:
-        """The turn mode a Session selects, with the Silero settings server_vad uses."""
-        # note (Wenyao Gao): session.update deep-merges turn_detection, so a
-        # semantic_vad update can carry server_vad fields from earlier; a missing
-        # type means server_vad, as in serve/realtime/negotiation.py.
-        turn_detection = settings.get("turn_detection", {"type": SEMANTIC_VAD})
-        vad_config = VADConfig(silence_duration_ms=SERVER_VAD_SILENCE_DURATION_MS)
-        if turn_detection is None:
-            return None, vad_config
-        elif not isinstance(turn_detection, Mapping) or not (
-            turn_detection.keys() <= {"type", *TURN_DETECTION_FIELDS}
-        ):
-            raise ValueError(
-                "Fish turn_detection takes a type and the server_vad fields "
-                f"{', '.join(TURN_DETECTION_FIELDS)}; semantic_vad has no tuning fields"
-            )
-        elif turn_detection.get("type", SERVER_VAD) == SEMANTIC_VAD:
-            return SEMANTIC_VAD, vad_config
-        elif turn_detection.get("type", SERVER_VAD) == SERVER_VAD:
-            return SERVER_VAD, turn_detection_config(vad_config, settings)
-        else:
-            raise ValueError(
-                f"Fish has no turn_detection type {turn_detection['type']!r}"
-            )
-
-    def set_mode(self, mode: TurnMode | None, vad_config: VADConfig) -> None:
-        self.server_vad = StreamingVAD(vad_config) if mode == SERVER_VAD else None
-        self.mode = mode
+    def set_mode(self, settings: TurnSettings | None) -> None:
+        self.mode = None if settings is None else settings.type
+        self.server_vad = (
+            StreamingVAD(settings.detector) if self.mode == SERVER_VAD else None
+        )
 
     def open(self, session_identity: SessionIdentity, request: OmniRequest) -> None:
         if self.session_identity is not None:
             raise ValueError("Fish ATD is already in use")
         else:
             pass
-        mode, vad_config = self.turn_settings(request.params)
-        self.set_mode(mode, vad_config)
+        self.turns = RequestedTurns(defaults=FISH_TURN_DEFAULTS)
+        self.set_mode(self.turns.read(request.params))
         self.is_playing = False
         self.playback_turn = -1
         self.is_mode_announced = False
@@ -206,7 +179,8 @@ class FishAtdHooks(SessionHooks):
             if event_type == CONFIGURE:
                 assert isinstance(chunk.payload, dict)
                 if "turn_detection" in chunk.payload:
-                    mode, vad_config = self.turn_settings(chunk.payload)
+                    settings = self.turns.read(chunk.payload)
+                    mode = None if settings is None else settings.type
                     if mode != self.mode:
                         self.flush_pending_audio(chunk, context)
                         if mode is not None and self.mode is not None:
@@ -221,9 +195,9 @@ class FishAtdHooks(SessionHooks):
                             pass
                         self.engine.reset()
                         self.clear_pending_audio()
-                        self.set_mode(mode, vad_config)
+                        self.set_mode(settings)
                     elif self.server_vad is not None:
-                        self.server_vad.config = vad_config
+                        self.server_vad.config = settings.detector
                     else:
                         pass
                 else:
