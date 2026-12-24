@@ -22,7 +22,6 @@ from sglang_omni.proto.streams import (
     AUDIO,
     COMMIT,
     CONFIGURE,
-    CONTROL,
     PAUSE_COMPLETE,
     PCM16,
     SEMANTIC_VAD,
@@ -35,6 +34,7 @@ from sglang_omni.proto.streams import (
     SPEECH_STARTED,
     SPEECH_STOPPED,
     control_type,
+    session_control,
 )
 from sglang_omni.scheduling.session import (
     DEFAULT_MAX_CONCURRENCY,
@@ -120,23 +120,16 @@ def boundary_chunk(
     event: str, t_ms: float, silence_duration_ms: int | None = None
 ) -> TimedChunk:
     """A speech boundary at t_ms; a speech.paused also carries the silence_duration_ms after which its detector stops the utterance there."""
-    return TimedChunk(
-        CONTROL,
-        t_ms,
-        0,
-        0,
-        {"type": event, "t_ms": t_ms}
-        | (
-            {}
-            if silence_duration_ms is None
-            else {"silence_duration_ms": silence_duration_ms}
-        ),
-        format=(
-            SESSION_CONTROL_INTERNAL
-            if event in (SPEECH_PAUSED, SPEECH_RESUMED)
-            else SESSION_CONTROL
-        ),
+    fields = (
+        {}
+        if silence_duration_ms is None
+        else {"silence_duration_ms": silence_duration_ms}
     )
+    boundary = session_control(event, t_ms, 0, None, t_ms=t_ms, **fields)
+    if event in (SPEECH_PAUSED, SPEECH_RESUMED):
+        return replace(boundary, format=SESSION_CONTROL_INTERNAL)
+    else:
+        return boundary
 
 
 @dataclass(kw_only=True)

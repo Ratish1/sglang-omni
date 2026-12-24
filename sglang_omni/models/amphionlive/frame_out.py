@@ -15,7 +15,7 @@ from sglang_omni.models.amphionlive.frame_payloads import (
 )
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
-from sglang_omni.proto.streams import CONTROL, INTERRUPT, SESSION_CONTROL
+from sglang_omni.proto.streams import INTERRUPT, session_control
 from sglang_omni.scheduling.session import (
     SessionContext,
     SessionHooks,
@@ -62,15 +62,7 @@ class FrameOutput(SessionHooks):
             or frame["previous_reply_finished"]
         ):
             context.emit(
-                TimedChunk(
-                    CONTROL,
-                    chunk.t_start_ms,
-                    0.0,
-                    chunk.seq,
-                    {"type": INTERRUPT},
-                    format=SESSION_CONTROL,
-                    turn=previous,
-                )
+                session_control(INTERRUPT, chunk.t_start_ms, chunk.seq, previous)
             )
             self.turns[identity] = None
         else:

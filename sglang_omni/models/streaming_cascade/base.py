@@ -26,7 +26,6 @@ from sglang_omni.proto.streams import (
     PCM16,
     PCM_F32,
     PREFETCH,
-    SESSION_CONTROL,
     SESSION_CONTROL_INTERNAL,
     TENTATIVE_BARGE_IN_ORIGIN_GROUP_ID,
     TEXT,
@@ -34,6 +33,7 @@ from sglang_omni.proto.streams import (
     TRANSCRIPT,
     TRANSCRIPT_FORMAT,
     control_type,
+    session_control,
 )
 from sglang_omni.scheduling.session import ChunkEmitter
 
@@ -116,15 +116,7 @@ class ChatMessage(BaseModel):
 def control_chunk(
     control_type: str, t_start_ms: float = 0, turn: int | None = None, **fields: object
 ) -> TimedChunk:
-    return TimedChunk(
-        CONTROL,
-        t_start_ms,
-        0,
-        0,
-        {"type": control_type, **fields},
-        format=SESSION_CONTROL,
-        turn=turn,
-    )
+    return session_control(control_type, t_start_ms, 0, turn, **fields)
 
 
 def with_language(

@@ -27,7 +27,6 @@ from sglang_omni.proto.streams import (
     PCM16,
     REPLY_DELIVERED,
     SEGMENTATION_MODE,
-    SESSION_CONTROL,
     SPEECH_STARTED,
     SPEECH_STOPPED,
     TRUNCATE,
@@ -37,6 +36,7 @@ from sglang_omni.proto.streams import (
     TURN_QUEUED,
     TURN_STARTED,
     control_type,
+    session_control,
 )
 from sglang_omni.scheduling.session import ChunkEmitter, SessionContext, SessionHooks
 
@@ -112,17 +112,7 @@ class QwenInputHooks(SessionHooks):
         )
 
     def emit_control(self, state: QwenInputState, event: str, turn: int) -> None:
-        state.emit(
-            TimedChunk(
-                CONTROL,
-                state.input_end_ms,
-                0,
-                0,
-                {"type": event},
-                format=SESSION_CONTROL,
-                turn=turn,
-            )
-        )
+        state.emit(session_control(event, state.input_end_ms, 0, turn))
 
     def emit_truncate(
         self, state: QwenInputState, turn: int, audio_end_ms: float
@@ -240,15 +230,11 @@ class QwenInputHooks(SessionHooks):
             return payload
         elif event_type == CONFIGURE:
             # Note (ruoyu): A client's appended configure reaches only the readers of input:session, so the dialog hands it to the model node's control edge.
+            settings = {
+                name: value for name, value in chunk.payload.items() if name != "type"
+            }
             state.emit(
-                TimedChunk(
-                    CONTROL,
-                    state.input_end_ms,
-                    0,
-                    0,
-                    chunk.payload,
-                    format=SESSION_CONTROL,
-                )
+                session_control(CONFIGURE, state.input_end_ms, 0, None, **settings)
             )
             return payload
         elif event_type == REPLY_DELIVERED:
