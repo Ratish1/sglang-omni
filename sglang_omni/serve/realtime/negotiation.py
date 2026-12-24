@@ -167,13 +167,8 @@ class SessionNegotiation:
                 "not_applicable", "VAD is only available for turn-based sessions"
             )
         else:
-            try:
-                in_effect = self.turn_detection_in_effect(candidate)
-            except ValueError as exc:
-                raise ProtocolError(
-                    "not_applicable", str(exc), "session.audio.input.turn_detection"
-                ) from exc
-            if in_effect["type"] not in self.capabilities.turn_detection.types:
+            defaults = self.capabilities.turn_detection
+            if turn_detection.get("type", defaults.untyped_type) not in defaults.types:
                 raise ProtocolError(
                     "not_applicable",
                     "turn detection type is unavailable",
@@ -181,6 +176,12 @@ class SessionNegotiation:
                 )
             else:
                 pass
+            try:
+                self.turn_detection_in_effect(candidate)
+            except ValueError as exc:
+                raise ProtocolError(
+                    "not_applicable", str(exc), "session.audio.input.turn_detection"
+                ) from exc
 
     def turn_detection_in_effect(
         self, candidate: SessionConfiguration

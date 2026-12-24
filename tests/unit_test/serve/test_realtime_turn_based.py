@@ -96,13 +96,14 @@ def test_turn_based_grants_server_vad_and_native_keeps_its_contract():
     assert granted["output_modalities"] == ["text", "audio"]
     assert granted["rejections"] == []
     assert config["audio"]["input"]["turn_detection"] == {"silence_duration_ms": 800}
-    with pytest.raises(ProtocolError) as info:
-        negotiate(
-            TURN_BASED,
-            {"audio": {"input": {"turn_detection": {"type": "semantic_vad"}}}},
-        )
-    assert info.value.code == "not_applicable"
-    assert info.value.param == "session.audio.input.turn_detection.type"
+    for unavailable in ("semantic_vad", "push_to_talk"):
+        with pytest.raises(ProtocolError) as info:
+            negotiate(
+                TURN_BASED,
+                {"audio": {"input": {"turn_detection": {"type": unavailable}}}},
+            )
+        assert info.value.code == "not_applicable"
+        assert info.value.param == "session.audio.input.turn_detection.type"
     native = Capabilities(output_modalities=("text", "audio"))
     _, granted = negotiate(native, {"output_modalities": ["text", "audio"]})
     assert granted["output_modalities"] == ["text"]
