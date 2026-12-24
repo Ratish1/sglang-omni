@@ -91,6 +91,44 @@ def end_of_turn_probability(
     )
 
 
+class PauseJudge:
+    """How long a pause has to last to end the turn: what the end-of-turn model's one score of it asks for, or a fixed time once the model has failed."""
+
+    def __init__(self, eou_model: SemanticEOUModel) -> None:
+        self.eou_model = eou_model
+        self.probability: float | None = None
+        self.is_model_broken = False
+
+    def score(self, utterance_pcm: bytes, config: SemanticVADConfig) -> None:
+        if self.is_model_broken:
+            return
+        else:
+            pass
+        try:
+            self.probability = end_of_turn_probability(
+                self.eou_model, utterance_pcm, config.max_utterance_seconds
+            )
+        except Exception:
+            logger.warning(
+                "Smart Turn inference failed; using fixed-silence fallback",
+                exc_info=True,
+            )
+            self.is_model_broken = True
+
+    def required_silence_ms(self, config: SemanticVADConfig) -> int:
+        if self.is_model_broken:
+            return config.fallback_silence_ms
+        else:
+            return config.required_silence_ms(self.probability)
+
+    def forget_pause(self) -> None:
+        self.probability = None
+
+    def reset(self) -> None:
+        self.probability = None
+        self.is_model_broken = False
+
+
 class SemanticTurnDetector:
     """Silero speech detection with Smart Turn end-of-utterance scoring."""
 
@@ -102,16 +140,14 @@ class SemanticTurnDetector:
         speech_model: SpeechProbabilityModel | None = None,
     ) -> None:
         self.config = config or SemanticVADConfig()
-        self.eou_model = eou_model
+        self.judge = PauseJudge(eou_model)
         self.speech_model = speech_model or SileroSpeechModel()
         self.leftover_pcm = bytearray()
         self.samples_consumed = 0
         self.is_speech = False
         self.last_speech_offset = 0
         self.silence_run_samples = 0
-        self.candidate_probability: float | None = None
         self.utterance_audio = bytearray()
-        self.eou_broken = False
 
     def process(self, pcm_bytes: bytes) -> list[Emit]:
         emits: list[Emit] = []
@@ -127,7 +163,7 @@ class SemanticTurnDetector:
             if speech:
                 self.last_speech_offset = self.samples_consumed
                 self.silence_run_samples = 0
-                self.candidate_probability = None
+                self.judge.forget_pause()
                 if not self.is_speech:
                     self.is_speech = True
                     self.utterance_audio.clear()
@@ -154,55 +190,24 @@ class SemanticTurnDetector:
             self.silence_run_samples += VAD_FRAME_SAMPLES
             silence_ms = self.silence_run_samples * 1000 // VAD_SAMPLE_RATE
 
-            if self.eou_broken:
-                if silence_ms >= self.config.fallback_silence_ms:
-                    emits.append(self.end_turn())
-                else:
-                    pass
-                continue
-            else:
-                pass
-
             if (
-                self.candidate_probability is None
+                self.judge.probability is None
                 and silence_ms >= self.config.candidate_pause_ms
             ):
-                try:
-                    self.candidate_probability = self.predict_eou()
-                except Exception:
-                    logger.warning(
-                        "Smart Turn inference failed; using fixed-silence fallback",
-                        exc_info=True,
-                    )
-                    self.eou_broken = True
-                    if silence_ms >= self.config.fallback_silence_ms:
-                        emits.append(self.end_turn())
-                    else:
-                        pass
-                    continue
+                self.judge.score(bytes(self.utterance_audio), self.config)
             else:
                 pass
-
-            if silence_ms >= self.config.required_silence_ms(
-                self.candidate_probability
-            ):
+            if silence_ms >= self.judge.required_silence_ms(self.config):
                 emits.append(self.end_turn())
             else:
                 pass
 
         return emits
 
-    def predict_eou(self) -> float:
-        return end_of_turn_probability(
-            self.eou_model,
-            bytes(self.utterance_audio),
-            self.config.max_utterance_seconds,
-        )
-
     def end_turn(self) -> Emit:
         self.is_speech = False
         self.silence_run_samples = 0
-        self.candidate_probability = None
+        self.judge.forget_pause()
         self.utterance_audio.clear()
         return Emit(VADEvent.SPEECH_STOPPED, self.last_speech_offset)
 
@@ -212,7 +217,6 @@ class SemanticTurnDetector:
         self.is_speech = False
         self.last_speech_offset = 0
         self.silence_run_samples = 0
-        self.candidate_probability = None
+        self.judge.reset()
         self.utterance_audio.clear()
-        self.eou_broken = False
         self.speech_model.reset()
