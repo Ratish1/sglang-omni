@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass
 
 from pydantic import ValidationError
 
+from sglang_omni.audio.turn_settings import turn_detection_in_effect
 from sglang_omni.serve.realtime.schema import (
     DEFAULT_MAX_TAIL_UNITS,
     GrantedCapabilities,
@@ -175,7 +176,21 @@ class SessionNegotiation:
                 "session.audio.input.turn_detection.type",
             )
         else:
-            pass
+            try:
+                self.turn_detection_in_effect(candidate)
+            except ValueError as exc:
+                raise ProtocolError(
+                    "not_applicable", str(exc), "session.audio.input.turn_detection"
+                ) from exc
+
+    def turn_detection_in_effect(
+        self, candidate: SessionConfiguration
+    ) -> dict[str, object] | None:
+        assert self.capabilities.turn_detection is not None
+        return turn_detection_in_effect(
+            candidate.get("audio", {}).get("input", {}),
+            self.capabilities.turn_detection,
+        )
 
     def validate_extension(self, candidate: SessionConfiguration) -> None:
         extension = candidate.get("sglang", {})

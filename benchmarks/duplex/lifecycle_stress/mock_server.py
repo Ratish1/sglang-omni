@@ -33,6 +33,7 @@ from benchmarks.duplex.lifecycle_stress.records import (
 )
 from benchmarks.duplex.lifecycle_stress.session_client import INTERRUPTED_REASON
 from sglang_omni.admission import QueueFullError
+from sglang_omni.audio.turn_settings import TurnDetectionDefaults
 from sglang_omni.client.client import Client
 from sglang_omni.serve.openai_api import create_app
 from sglang_omni.serve.realtime.manager import RealtimeDeployment
@@ -346,7 +347,7 @@ def build_mock_app(settings: MockSettings) -> FastAPI:
     if settings.takes_turns:
         capabilities = Capabilities(
             interaction="turn_based",
-            turn_control=(TURN_DETECTION_TYPE, None),
+            turn_detection=TurnDetectionDefaults(types=(TURN_DETECTION_TYPE,)),
             output_modalities=RECORDER_OUTPUT_MODALITIES,
             native_unit_ms=settings.unit_ms,
             supports_cancel=settings.supports_cancel,

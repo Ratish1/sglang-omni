@@ -25,9 +25,8 @@ from sglang_omni.audio.vad import (
 )
 from sglang_omni.client import Client, GenerateRequest, Message, SamplingParams
 from sglang_omni.client.audio import DEFAULT_SAMPLE_RATE
-from sglang_omni.proto.streams import SESSION_UNIT_MS
+from sglang_omni.proto.streams import SEMANTIC_VAD, SERVER_VAD, SESSION_UNIT_MS
 from sglang_omni.serve.realtime.audio_buffer import RealtimeAudioBuffer
-from sglang_omni.serve.realtime.events import TurnDetectionType
 from sglang_omni.serve.realtime.manager import RealtimeDeployment
 from sglang_omni.serve.realtime.output import (
     AudioCommitted,
@@ -79,7 +78,9 @@ TRANSCRIPTION_MAX_NEW_TOKENS = 600
 LENGTH_FINISH_REASON = "length"
 DEFAULT_TEMPERATURE = 0.8
 INPUT_SAMPLE_RATE_HZ = 16000
-TURN_DEFAULTS = TurnDetectionDefaults()
+TURN_DEFAULTS = TurnDetectionDefaults(
+    types=(SERVER_VAD, SEMANTIC_VAD), takes_interrupt_response=True
+)
 
 logger = logging.getLogger(__name__)
 
@@ -144,7 +145,6 @@ class CompletionTurnAdapter(InteractionAdapter):
         self.temperature = DEFAULT_TEMPERATURE
         self.max_new_tokens: int | None = None
         self.turns: TurnSettings = read_turn_detection({}, TURN_DEFAULTS)
-        self.interrupts_reply = True
         self.vad: TurnDetector = StreamingVAD(self.turns.detector)
         # note (ratish): The detector reads in a thread, so a clear or a new detector waits until the audio before it is placed.
         self.input_lock = asyncio.Lock()
@@ -193,17 +193,14 @@ class CompletionTurnAdapter(InteractionAdapter):
     async def update(self, config: SessionConfiguration) -> bool:
         """Apply the negotiated settings; a turn detector that cannot be built rejects the update before any setting changes, and one that replaces another starts without the audio no turn took."""
         input_config = config.get("audio", {}).get("input", {})
-        turn_detection = input_config.get("turn_detection", {})
-        if turn_detection is None:
+        settings = read_turn_detection(input_config, TURN_DEFAULTS)
+        if settings is None:
             raise ProtocolError(
                 "not_applicable",
                 "this session ends turns by its detector, and manual turns are not granted",
                 "session.audio.input.turn_detection",
             )
-        else:
-            pass
-        settings = read_turn_detection(input_config, TURN_DEFAULTS)
-        if detector_config(settings) == detector_config(self.turns):
+        elif detector_config(settings) == detector_config(self.turns):
             replacement_vad: TurnDetector | None = None
         else:
             try:
@@ -239,9 +236,6 @@ class CompletionTurnAdapter(InteractionAdapter):
             else:
                 pass
             self.turns = settings
-            self.interrupts_reply = (
-                turn_detection.get("interrupt_response") is not False
-            )
         return has_dropped_audio
 
     async def process(self, unit: Unit) -> int:
@@ -322,7 +316,7 @@ class CompletionTurnAdapter(InteractionAdapter):
             response_has_audio = self.active_response_has_audio or (
                 self.response_start_pending and "audio" in self.output_modalities
             )
-            if response_has_audio and self.interrupts_reply:
+            if response_has_audio and self.turns.interrupts_reply:
                 await self.cancel_active_response("interrupted")
             else:
                 pass
@@ -936,11 +930,12 @@ def completion_turn_capabilities(
         output_sample_rate_hz=DEFAULT_SAMPLE_RATE,
         output_modalities=output_modalities,
         max_granted_modalities=len(output_modalities),
-        turn_control=(
-            (TurnDetectionType.SERVER_VAD.value, TurnDetectionType.SEMANTIC_VAD.value)
+        turn_detection=(
+            TURN_DEFAULTS
             if smart_turn_model is not None
-            else (TurnDetectionType.SERVER_VAD.value,)
+            else dataclasses.replace(TURN_DEFAULTS, types=(SERVER_VAD,))
         ),
+        supports_manual_turns=False,
         native_unit_ms=SESSION_UNIT_MS,
         tail_policy="flush",
         sampling_parameters=("temperature", "max_new_tokens"),

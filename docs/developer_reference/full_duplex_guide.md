@@ -283,7 +283,7 @@ HF_HUB_OFFLINE=1 CUDA_VISIBLE_DEVICES=0 sgl-omni serve --config examples/fish_re
 curl --fail http://127.0.0.1:8000/v1/realtime/capabilities
 ```
 
-Expect `interaction: turn_based`, `native_full_duplex: false`, `supports_cancel: true` and `"turn_control":["semantic_vad","server_vad",null]`. Select a mode with `session.audio.input.turn_detection` in `session.update`. With `server_vad`, Fish applies `threshold`, `silence_duration_ms` and `min_speech_duration_ms` and ignores `prefix_padding_ms`, since its `lookback_ms` (960 ms) sets the audio kept before speech; with `semantic_vad` it ignores those fields and rejects other tuning fields, such as `eagerness`.
+Expect `interaction: turn_based`, `native_full_duplex: false`, `supports_cancel: true` and `"turn_control":["semantic_vad","server_vad",null]`. Select a mode with `session.audio.input.turn_detection` in `session.update`. With `server_vad`, Fish applies `threshold`, `silence_duration_ms` and `min_speech_duration_ms` and ignores `prefix_padding_ms`, since its `lookback_ms` (960 ms) sets the audio kept before speech; with `semantic_vad` it ignores those fields, and an `eagerness` is refused with `not_applicable`. `session.updated` shows only the fields the chosen mode goes by.
 
 | Value | Turn handling |
 | --- | --- |
@@ -1815,7 +1815,7 @@ A realtime client sends its settings in `session.update`. The first `session.upd
 | `instructions` | `system_prompt` of every node that has it (the `dialog`) | Any time; applies to the next prompt. At most 65536 characters, else `instructions exceed context or have invalid type`. |
 | `sglang.sampling.temperature` | `temperature` of every node that has it (`openai_chat`), 0 to 2 | Any time; applies to the next reply, a reply in progress keeps its value. |
 | `sglang.sampling.max_new_tokens_per_unit` | `max_tokens` of `openai_chat`, at least 1 | Any time; applies to the next reply, a reply in progress keeps its value. |
-| `audio.input.turn_detection` | `type: server_vad` reaches the session's VAD owner: `threshold`, `prefix_padding_ms`, `silence_duration_ms`, `min_speech_duration_ms`; with a fused `turn_detection` node, `type: semantic_vad` and `eagerness` reach that node, and `server_vad` makes it publish VAD boundaries directly | Any time. `null` turns detection off and utterances end only at `input_audio_buffer.commit`; send it in the first `session.update` (see {ref}`Allowed, with consequences <allowed-with-consequences>`). `interrupt_response` is accepted and has no effect. |
+| `audio.input.turn_detection` | `type: server_vad` reaches the session's VAD owner: `threshold`, `prefix_padding_ms`, `silence_duration_ms`, `min_speech_duration_ms`; with a fused `turn_detection` node, `type: semantic_vad` and `eagerness` reach that node, and `server_vad` makes it publish VAD boundaries directly | Any time. `null` turns detection off and utterances end only at `input_audio_buffer.commit`; send it in the first `session.update` (see {ref}`Allowed, with consequences <allowed-with-consequences>`). `interrupt_response` is accepted and has no effect. `session.updated` shows the settings in effect, the deployment's defaults included, and `interrupt_response` as `true`. |
 | `output_modalities` | `["text", "audio"]` or `["text"]` | Any time. |
 | `sglang.avatar` | `avatar` of the Session's `params`, with its `image` as `{"media_type", "data"}` and `data` as the picture's bytes. The talking-avatar stage reads it when the Session opens; the cascade's other nodes take it and change nothing. A field the capabilities do not list under `avatar_settings` is refused with `unsupported avatar settings` | Never; set it in the first `session.update`. |
 
@@ -2311,7 +2311,7 @@ Every failure ends the realtime session with an `error` event.
 - `max_text_chars` at or above `max_history_chars` loads, and then every turn fails with `conversation exceeds max_history_chars`.
 - A reasoning language model can still open a think block of its own with `chat_template_kwargs: {enable_thinking: false}`. With `--reasoning-parser` on its server the block goes to `reasoning_content`, which the cascade never reads; without it the block is spoken and kept in the history.
 - A reply cut by `max_tokens` (finish reason `length`) is spoken and kept as it is. Its `turn.done` carries `reply_truncated`, so `response.done` reports `incomplete` with the reason `max_output_tokens`.
-- Speech always interrupts a running reply; `interrupt_response` does not change that.
+- Speech always interrupts a running reply; `interrupt_response` does not change that, and `session.updated` shows it as `true`.
 
 (verifying-a-deployment)=
 

@@ -35,6 +35,8 @@ FISH_TURN_DEFAULTS = TurnDetectionDefaults(
     unset_type=SEMANTIC_VAD,
     untyped_type=SERVER_VAD,
     detector=VADConfig(silence_duration_ms=800),
+    # The dialog's lookback_ms, not prefix_padding_ms, sets the audio kept before speech.
+    detector_fields=("threshold", "silence_duration_ms", "min_speech_duration_ms"),
     eagerness=None,
 )
 FISH_ATD_PORTS = SessionPorts(

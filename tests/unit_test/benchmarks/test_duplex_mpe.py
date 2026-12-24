@@ -5212,6 +5212,7 @@ control_module = sys.modules["sglang_omni.serve.realtime.control"]
 negotiation_module = sys.modules["sglang_omni.serve.realtime.negotiation"]
 projection_module = sys.modules["sglang_omni.serve.realtime.projection"]
 types_module = sys.modules["sglang_omni.serve.realtime.types"]
+from sglang_omni.audio.turn_settings import TurnDetectionDefaults
 
 shared_endpoint_spec = RealtimeEndpointSpec(
     websocket_url="ws://127.0.0.1:9999/v1/realtime",
@@ -5227,7 +5228,7 @@ capabilities = types_module.Capabilities(
     output_sample_rate_hz=24000,
     output_modalities=("text", "audio"),
     max_granted_modalities=2,
-    turn_control=("server_vad", "semantic_vad", None),
+    turn_detection=TurnDetectionDefaults(types=("server_vad", "semantic_vad")),
     supports_truncate=True,
 )
 negotiator = negotiation_module.SessionNegotiation(

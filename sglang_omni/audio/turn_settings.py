@@ -117,6 +117,7 @@ class TurnDetectionRequest(BaseModel):
     silence_duration_ms: Milliseconds | None = None
     min_speech_duration_ms: MinimumSpeechDurationMs | None = None
     eagerness: Eagerness | None = None
+    interrupt_response: bool | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -128,8 +129,12 @@ class TurnDetectionDefaults:
     unset_type: TurnDetectionKind = SERVER_VAD
     untyped_type: TurnDetectionKind = SERVER_VAD
     detector: VADConfig = field(default_factory=VADConfig)
+    # The fields that detector goes by.
+    detector_fields: tuple[str, ...] = DETECTOR_FIELDS
     # None where semantic_vad is the model's own and has no eagerness to set.
     eagerness: str | None = "medium"
+    # Where False, speech interrupts a reply whatever interrupt_response says.
+    takes_interrupt_response: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -139,6 +144,7 @@ class TurnSettings:
     type: TurnDetectionKind
     detector: VADConfig
     policy: SemanticVADConfig | None = None
+    interrupts_reply: bool = True
 
 
 def read_turn_detection(
@@ -179,8 +185,35 @@ def read_turn_detection(
     else:
         policy = None
     return TurnSettings(
-        type=kind, detector=replace(defaults.detector, **given), policy=policy
+        type=kind,
+        detector=replace(defaults.detector, **given),
+        policy=policy,
+        interrupts_reply=(
+            not defaults.takes_interrupt_response
+            or requested.interrupt_response is not False
+        ),
     )
+
+
+def turn_detection_in_effect(
+    settings: Mapping[str, object], defaults: TurnDetectionDefaults
+) -> dict[str, object] | None:
+    """The turn_detection a client is shown: what its session goes by, whether the client or the deployment chose it."""
+    turns = read_turn_detection(settings, defaults)
+    if turns is None:
+        return None
+    elif turns.type == SEMANTIC_VAD and turns.policy is None:
+        chosen = {}
+    else:
+        chosen = {
+            name: getattr(turns.detector, name) for name in defaults.detector_fields
+        }
+    if turns.policy is None:
+        pass
+    else:
+        del chosen["silence_duration_ms"]
+        chosen["eagerness"] = turns.policy.eagerness
+    return {"type": turns.type, **chosen, "interrupt_response": turns.interrupts_reply}
 
 
 @dataclass(kw_only=True)

@@ -77,7 +77,7 @@ async def test_partial_turn_detection_update_preserves_interrupt_opt_out(
     await adapter.update(merge_config(first, turn_detection_config({"threshold": 0.7})))
 
     assert adapter.turns.detector.threshold == 0.7
-    assert adapter.interrupts_reply is False
+    assert adapter.turns.interrupts_reply is False
 
     adapter.active_response_has_audio = True
     adapter.cancel_active_response = AsyncMock()  # type: ignore[method-assign]
@@ -105,7 +105,7 @@ async def test_interrupt_only_update_does_not_rebuild_semantic_detector(
     assert adapter.vad is active_detector
     builder.assert_not_called()
     assert adapter.turns.policy.eagerness == "high"
-    assert adapter.interrupts_reply is False
+    assert adapter.turns.interrupts_reply is False
 
 
 @pytest.mark.asyncio
@@ -127,4 +127,4 @@ async def test_type_switch_preserves_interrupt_opt_out(
 
     assert builder.call_args.args[0].type == "semantic_vad"
     assert adapter.vad is semantic_detector
-    assert adapter.interrupts_reply is False
+    assert adapter.turns.interrupts_reply is False

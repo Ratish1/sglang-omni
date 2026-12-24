@@ -324,6 +324,18 @@ class SessionRuntime:
                 }
             else:
                 pass
+            if self.capabilities.turn_detection is None:
+                pass
+            else:
+                public_config["audio"] = {
+                    **candidate["audio"],
+                    "input": {
+                        **candidate["audio"]["input"],
+                        "turn_detection": self.negotiation.turn_detection_in_effect(
+                            candidate
+                        ),
+                    },
+                }
             self.notify(
                 Updated(
                     self.session_id,

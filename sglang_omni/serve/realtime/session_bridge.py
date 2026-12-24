@@ -148,10 +148,7 @@ def capabilities_of(
         ),
         output_modalities=output_modalities,
         max_granted_modalities=len(output_modalities),
-        turn_control=(
-            *(() if ports.turn_detection is None else ports.turn_detection.types),
-            None,
-        ),
+        turn_detection=ports.turn_detection,
         native_unit_ms=ports.unit_ms,
         tail_policy="flush",
         input_modalities=ports.input_modalities,

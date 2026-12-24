@@ -8,6 +8,7 @@ from collections.abc import Awaitable
 from dataclasses import asdict, dataclass
 from typing import Protocol, get_args
 
+from sglang_omni.audio.turn_settings import TurnDetectionDefaults
 from sglang_omni.pipeline.types import SessionIdleTimeoutError, SessionOutputBudgetError
 from sglang_omni.profiler.duplex_events import SessionUnitReadyObservation
 from sglang_omni.proto.avatar import AvatarSetting
@@ -114,7 +115,9 @@ class Capabilities:
     output_sample_rate_hz: int = DEFAULT_SAMPLE_RATE_HZ
     output_modalities: tuple[str, ...] = ("text",)
     max_granted_modalities: int = 1
-    turn_control: tuple[str | None, ...] = (None,)
+    # What ends a user turn: the deployment's detector, None where it has none, and the client.
+    turn_detection: TurnDetectionDefaults | None = None
+    supports_manual_turns: bool = True
     native_unit_ms: int = 20
     tail_policy: TailPolicy = "flush"
     partial_style: PartialStyle = "append_only"
@@ -207,6 +210,11 @@ class Capabilities:
             raise ValueError("audio channel counts are mono, optionally stereo")
         else:
             pass
+
+    @property
+    def turn_control(self) -> tuple[str | None, ...]:
+        types = () if self.turn_detection is None else self.turn_detection.types
+        return (*types, None) if self.supports_manual_turns else types
 
     @property
     def native_unit_bytes(self) -> int:

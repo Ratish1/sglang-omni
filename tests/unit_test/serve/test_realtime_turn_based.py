@@ -12,13 +12,14 @@ from typing import Literal
 import numpy as np
 import pytest
 
+from sglang_omni.audio.turn_settings import TurnDetectionDefaults
 from sglang_omni.audio.vad import VADConfig
 from sglang_omni.models.vad.session import SileroSpeechDetector, VADHooks
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
 from sglang_omni.proto.streams import AUDIO, PCM16, SPEECH_STARTED, SPEECH_STOPPED
 from sglang_omni.scheduling.session import SessionContext
-from sglang_omni.serve.realtime.control import ImageAccepted, UnitCompleted
+from sglang_omni.serve.realtime.control import ImageAccepted, UnitCompleted, Updated
 from sglang_omni.serve.realtime.negotiation import SessionNegotiation
 from sglang_omni.serve.realtime.output import (
     InputTranscription,
@@ -58,7 +59,7 @@ def test_capabilities_are_derived_from_the_ports():
         output_sample_rate_hz=24000,
         output_modalities=("text", "audio"),
         max_granted_modalities=2,
-        turn_control=("server_vad", None),
+        turn_detection=TurnDetectionDefaults(),
         native_unit_ms=200,
         tail_policy="flush",
         sampling_parameters=("temperature", "max_new_tokens_per_unit"),
@@ -354,6 +355,41 @@ async def test_a_client_commit_follows_the_audio_appended_before_it():
     with pytest.raises(ProtocolError, match="not granted"):
         await vad_only.commit()
     await vad_only.close("client_closed")
+
+
+@pytest.mark.asyncio
+async def test_session_updated_shows_the_turn_settings_in_effect():
+    deployment = TurnDetectionDefaults(detector=VADConfig(silence_duration_ms=600))
+    capabilities = capabilities_of(replace(PORTS, turn_detection=deployment))
+    runtime = SessionRuntime("m", capabilities, lambda: PlainAdapter(), RuntimeLimits())
+    await runtime.update({}, "open")
+    for turn_detection in (
+        {"threshold": 0.7, "interrupt_response": False},
+        None,
+        {"min_speech_duration_ms": 96},
+    ):
+        audio = {"input": {"turn_detection": turn_detection}}
+        await runtime.update({"audio": audio}, "change")
+    shown = [
+        envelope.event.config["audio"]["input"]["turn_detection"]
+        for envelope in iter(runtime.output_buffer.dequeue, None)
+        if isinstance(envelope.event, Updated)
+    ]
+    await runtime.close("client_closed")
+    untouched = {
+        "type": "server_vad",
+        "threshold": 0.5,
+        "prefix_padding_ms": 300,
+        "silence_duration_ms": 600,
+        "min_speech_duration_ms": 0,
+        "interrupt_response": True,
+    }
+    assert shown == [
+        untouched,
+        {**untouched, "threshold": 0.7},
+        None,
+        {**untouched, "min_speech_duration_ms": 96},
+    ]
 
 
 @pytest.mark.asyncio
