@@ -67,6 +67,7 @@ from sglang_omni.proto.streams import (
     edge_event,
     holds_turn_end,
     is_interrupted_reply,
+    session_control,
 )
 from sglang_omni.sglive.playback import Playback
 from sglang_omni.sglive.recovery import OutputControlDecision, TentativeBargeInPolicy
@@ -231,15 +232,7 @@ class SessionGraphRunner(CoordinatorSessions):
         else:
             self.apply_output_control(
                 graph.session_identity,
-                TimedChunk(
-                    CONTROL,
-                    0,
-                    0,
-                    0,
-                    {"type": decision.command},
-                    format=SESSION_CONTROL,
-                    turn=decision.reply_turn,
-                ),
+                session_control(decision.command, 0, 0, decision.reply_turn),
             )
 
     def apply_output_control(
@@ -320,15 +313,7 @@ class SessionGraphRunner(CoordinatorSessions):
             return
         else:
             pass
-        event = TimedChunk(
-            CONTROL,
-            0,
-            0,
-            0,
-            {"type": control_type(accepted_event)},
-            format=SESSION_CONTROL,
-            turn=accepted_event.turn,
-        )
+        event = session_control(control_type(accepted_event), 0, 0, accepted_event.turn)
         try:
             queue.put_nowait(event)
         except asyncio.QueueFull:
@@ -491,18 +476,7 @@ class SessionGraphRunner(CoordinatorSessions):
             pass
         else:
             audio_ms = graph.playback.sent_ms(name, turn)
-            delivered = TimedChunk(
-                CONTROL,
-                0,
-                0,
-                0,
-                {
-                    "type": REPLY_DELIVERED,
-                    "audio_ms": audio_ms,
-                },
-                format=SESSION_CONTROL,
-                turn=turn,
-            )
+            delivered = session_control(REPLY_DELIVERED, 0, 0, turn, audio_ms=audio_ms)
             encoded_bytes = wire_size(delivered.to_dict())
             for reader in graph.graph.reading_nodes(name, SESSION_CONTROL):
                 await self.put_graph_inbox(
@@ -832,16 +806,7 @@ class SessionGraphRunner(CoordinatorSessions):
             if held_turn is not None:
                 graph.playback.release_hold(held_turn)
                 self.notify_output_control(
-                    graph,
-                    TimedChunk(
-                        CONTROL,
-                        0,
-                        0,
-                        0,
-                        {"type": RESUME_OUTPUT},
-                        format=SESSION_CONTROL,
-                        turn=held_turn,
-                    ),
+                    graph, session_control(RESUME_OUTPUT, 0, 0, held_turn)
                 )
             else:
                 pass
