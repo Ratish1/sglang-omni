@@ -16,6 +16,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from sglang_omni.admission import QueueFullError
 from sglang_omni.client.client import Client
+from sglang_omni.proto.tools import ToolResponse
 from sglang_omni.serve.openai_api import ServerStatus, create_app
 from sglang_omni.serve.realtime.manager import RealtimeDeployment
 from sglang_omni.serve.realtime.output import (
@@ -565,7 +566,9 @@ def test_a_function_call_output_reaches_the_adapter_as_the_answer_to_its_call() 
         updated = websocket.receive_json()
 
     assert updated["type"] == "session.updated"
-    adapter.answer_call.assert_awaited_once_with("call", "Sunny.")
+    adapter.answer_call.assert_awaited_once_with(
+        ToolResponse(id="call", name="lookup", response="Sunny.")
+    )
 
 
 def test_full_admission_queue_releases_adapter_and_allows_retry(
