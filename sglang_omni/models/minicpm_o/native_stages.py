@@ -4,7 +4,7 @@
 import logging
 import threading
 from collections import OrderedDict, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -66,11 +66,9 @@ from sglang_omni.proto.streams import (
     AUDIO,
     PCM16_BYTES_PER_SAMPLE,
     REPLY_TRUNCATED,
-    TURN_DONE,
     TURN_END_REASON,
-    TURN_STARTED,
     VOICE_UNIT,
-    session_control,
+    ReplyTurn,
 )
 from sglang_omni.scheduling.omni_scheduler import OmniScheduler
 from sglang_omni.scheduling.session import (
@@ -322,9 +320,9 @@ class PerceptionHooks(BatchedSessionHooks):
 class SpeechState:
     session_id: str
     clock_ms: float = 0
+    # The number of the model's current turn, whose reply opens at the first unit that says or hands off something.
     turn: int = 0
-    # A turn opens at its first unit that says or hands off something.
-    is_turn_open: bool = False
+    reply: ReplyTurn = field(default_factory=ReplyTurn)
 
 
 def vocoder_runs_unit(payload: StagePayload, chunk: TimedChunk) -> bool:
@@ -390,11 +388,8 @@ class SpeechHooks(BatchedSessionHooks):
         else:
             pass
         duration_ms = (len(pcm) // PCM16_BYTES_PER_SAMPLE) * 1000 / OUTPUT_SAMPLE_RATE
-        if (text or pcm or delegates) and not state.is_turn_open:
-            state.is_turn_open = True
-            context.emit(
-                session_control(TURN_STARTED, state.clock_ms, chunk.seq, state.turn)
-            )
+        if text or pcm or delegates:
+            state.reply.open(context.emit, state.turn, state.clock_ms, chunk.seq)
         else:
             pass
         context.emit(
@@ -422,22 +417,14 @@ class SpeechHooks(BatchedSessionHooks):
             return
         else:
             pass
-        if state.is_turn_open:
-            state.is_turn_open = False
-            # A reply whose speech the talker's budget or the input's end cut is truncated.
-            if not is_speech_cut:
-                end_fields = {}
-            elif eos:
-                end_fields = {REPLY_TRUNCATED: True, TURN_END_REASON: "input_end"}
-            else:
-                end_fields = {REPLY_TRUNCATED: True}
-            context.emit(
-                session_control(
-                    TURN_DONE, state.clock_ms, chunk.seq, state.turn, **end_fields
-                )
-            )
+        # A reply whose speech the talker's budget or the input's end cut is truncated.
+        if not is_speech_cut:
+            end_fields = {}
+        elif eos:
+            end_fields = {REPLY_TRUNCATED: True, TURN_END_REASON: "input_end"}
         else:
-            pass
+            end_fields = {REPLY_TRUNCATED: True}
+        state.reply.end(context.emit, state.clock_ms, chunk.seq, **end_fields)
         state.turn += 1
 
     def append_batch(self, appends: list[SessionAppend]) -> list[StagePayload]:
