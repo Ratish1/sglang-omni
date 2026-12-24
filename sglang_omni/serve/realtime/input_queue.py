@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from sglang_omni.serve.realtime.types import ProtocolError
 
+# note (cuzmi): The task runner of MiniCPM-o's checkpoint hands the model no longer result than this.
 MAX_CALL_OUTPUT_CHARACTERS = 3000
 
 

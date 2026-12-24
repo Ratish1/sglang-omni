@@ -90,7 +90,6 @@ logger = logging.getLogger(__name__)
 TRUNCATE_WINDOW_UNITS = 10
 # note (CuzMi): A stacked unit carries its first frame and one stacked frame of the rest.
 STACKED_UNIT_IMAGES = 2
-# note (cuzmi): The checkpoint's own task runner hands the model no longer result than this.
 PROTOCOL_TOKENS = (*REQUIRED_SPECIAL_TOKENS, *DELEGATE_SPECIAL_TOKENS)
 # note (bianyutong): Eight digest bytes give the sampler a 64-bit seed per session, drawn from the server seed and the session's identity.
 NOISE_SEED_BYTES = 8
