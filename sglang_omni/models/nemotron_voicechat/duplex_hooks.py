@@ -37,11 +37,9 @@ from sglang_omni.proto.streams import (
     TOOL,
     TOOL_CALL,
     TOOL_RESPONSE,
-    TURN_DONE,
-    TURN_STARTED,
     VOICE_UNIT,
+    ReplyTurn,
     control_type,
-    session_control,
 )
 from sglang_omni.scheduling.session import SessionContext, SessionHooks
 
@@ -177,8 +175,8 @@ class CodecState:
     emitted_samples: int = 0
     is_ended: bool = False
     tool_call_count: int = 0
-    # note (ratish): The session is one reply: its turn opens with its first unit and ends with the input.
-    is_turn_open: bool = False
+    # note (ratish): The session is one reply, which opens with its first unit and ends with the input. It takes the turn its input names, as on a graph that numbers the replies, and is the session's one reply otherwise.
+    reply: ReplyTurn = field(default_factory=ReplyTurn)
 
 
 class CodecHooks(SessionHooks):
@@ -274,15 +272,12 @@ class CodecHooks(SessionHooks):
             "text_token": model_output.get("text_token"),
             "function_token": model_output.get("function_token"),
         }
-        # note (ratish): The reply keeps the turn its input names, as on a graph that numbers the replies, and is the session's one reply otherwise.
-        turn = SESSION_REPLY_TURN if chunk.turn is None else chunk.turn
-        if not state.is_turn_open:
-            state.is_turn_open = True
-            context.emit(
-                session_control(TURN_STARTED, chunk.t_start_ms, chunk.seq, turn)
-            )
-        else:
-            pass
+        state.reply.open(
+            context.emit,
+            SESSION_REPLY_TURN if chunk.turn is None else chunk.turn,
+            chunk.t_start_ms,
+            chunk.seq,
+        )
         duration_ms = len(pcm) * 1000 / (PCM16_SAMPLE_BYTES * OUTPUT_SAMPLE_RATE)
         context.emit(
             TimedChunk(
@@ -293,7 +288,7 @@ class CodecHooks(SessionHooks):
                 payload.data,
                 format=VOICE_UNIT,
                 eos=eos,
-                turn=turn,
+                turn=state.reply.turn,
             )
         )
         tool_calls = model_output.get(TOOL_CALLS)
@@ -318,12 +313,7 @@ class CodecHooks(SessionHooks):
         else:
             pass
         if eos:
-            state.is_turn_open = False
-            context.emit(
-                session_control(
-                    TURN_DONE, chunk.t_start_ms + duration_ms, chunk.seq, turn
-                )
-            )
+            state.reply.end(context.emit, chunk.t_start_ms + duration_ms, chunk.seq)
         else:
             pass
         return payload
