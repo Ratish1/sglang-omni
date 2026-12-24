@@ -18,8 +18,7 @@ from pydantic import (
 )
 from typing_extensions import NotRequired, Required, TypedDict
 
-from sglang_omni.audio.segmentation import MinimumSpeechDurationMs
-from sglang_omni.audio.turn_settings import Eagerness, Milliseconds, SpeechThreshold
+from sglang_omni.audio.turn_settings import TurnDetectionConfig
 from sglang_omni.proto.avatar import (
     MAX_AVATAR_PROMPT_CHARACTERS,
     MAX_AVATAR_SEED,
@@ -67,16 +66,6 @@ class ImageFormat(TypedDict):
     default_max_slice_nums: int
     max_stack_frames: int
     max_stack_slice_nums: int
-
-
-class TurnDetectionConfig(TypedDict, total=False):
-    type: str
-    threshold: SpeechThreshold | None
-    prefix_padding_ms: Milliseconds | None
-    silence_duration_ms: Milliseconds | None
-    min_speech_duration_ms: MinimumSpeechDurationMs | None
-    eagerness: Eagerness | None
-    interrupt_response: bool
 
 
 class AudioInputConfig(TypedDict, total=False):

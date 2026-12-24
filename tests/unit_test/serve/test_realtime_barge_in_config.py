@@ -39,11 +39,11 @@ def turn_detection_config(turn_detection: dict) -> dict:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("interrupt_response", "expected_calls"),
-    [(None, 1), (False, 0)],
+    ("choice", "expected_calls"),
+    [({}, 1), ({"interrupt_response": False}, 0)],
 )
 async def test_speech_start_honors_interrupt_response(
-    interrupt_response: bool | None,
+    choice: dict[str, bool],
     expected_calls: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -51,9 +51,7 @@ async def test_speech_start_honors_interrupt_response(
     await adapter.update(
         {
             "output_modalities": ["text", "audio"],
-            **turn_detection_config(
-                {"type": "server_vad", "interrupt_response": interrupt_response}
-            ),
+            **turn_detection_config({"type": "server_vad", **choice}),
         }
     )
     adapter.active_response_has_audio = True

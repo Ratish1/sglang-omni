@@ -7,7 +7,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import Field, TypeAdapter
+from typing_extensions import TypedDict
 
 from sglang_omni.audio.segmentation import MinimumSpeechDurationMs
 from sglang_omni.proto.streams import SEMANTIC_VAD, SERVER_VAD
@@ -108,16 +109,19 @@ class SemanticVADConfig:
             return self.max_pause_ms
 
 
-class TurnDetectionRequest(BaseModel):
+class TurnDetectionConfig(TypedDict, total=False):
     """turn_detection as a client writes it; a field that is None or absent is the deployment's to choose."""
 
-    type: TurnDetectionKind | None = None
-    threshold: SpeechThreshold | None = None
-    prefix_padding_ms: Milliseconds | None = None
-    silence_duration_ms: Milliseconds | None = None
-    min_speech_duration_ms: MinimumSpeechDurationMs | None = None
-    eagerness: Eagerness | None = None
-    interrupt_response: bool | None = None
+    type: str
+    threshold: SpeechThreshold | None
+    prefix_padding_ms: Milliseconds | None
+    silence_duration_ms: Milliseconds | None
+    min_speech_duration_ms: MinimumSpeechDurationMs | None
+    eagerness: Eagerness | None
+    interrupt_response: bool
+
+
+CONFIG_CHECK = TypeAdapter(TurnDetectionConfig)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -152,22 +156,23 @@ def read_turn_detection(
 ) -> TurnSettings | None:
     """The turn_detection of a session's settings, read whole against the deployment's defaults; None when the client ends the turns itself."""
     if "turn_detection" not in settings:
-        requested = TurnDetectionRequest(type=defaults.unset_type)
+        requested = TurnDetectionConfig(type=defaults.unset_type)
     elif settings["turn_detection"] is None:
         return None
     elif isinstance(settings["turn_detection"], Mapping):
-        requested = TurnDetectionRequest.model_validate(
-            dict(settings["turn_detection"])
-        )
+        requested = CONFIG_CHECK.validate_python(dict(settings["turn_detection"]))
     else:
         raise ValueError("turn_detection must be an object")
     given = {
-        name: value
+        name: requested[name]
         for name in DETECTOR_FIELDS
-        if (value := getattr(requested, name)) is not None
+        if requested.get(name) is not None
     }
-    kind = requested.type or defaults.untyped_type
-    if requested.eagerness is not None and defaults.eagerness is None:
+    kind = requested.get("type", defaults.untyped_type)
+    eagerness = requested.get("eagerness")
+    if kind not in (SERVER_VAD, SEMANTIC_VAD):
+        raise ValueError(f"turn_detection has no type {kind!r}")
+    elif eagerness is not None and defaults.eagerness is None:
         raise ValueError("semantic_vad has no eagerness to set here")
     else:
         pass
@@ -178,9 +183,7 @@ def read_turn_detection(
         pass
     if kind == SEMANTIC_VAD and defaults.eagerness is not None:
         policy = SemanticVADConfig.from_eagerness(
-            defaults.eagerness
-            if requested.eagerness in (None, "auto")
-            else requested.eagerness
+            defaults.eagerness if eagerness in (None, "auto") else eagerness
         )
     else:
         policy = None
@@ -190,7 +193,7 @@ def read_turn_detection(
         policy=policy,
         interrupts_reply=(
             not defaults.takes_interrupt_response
-            or requested.interrupt_response is not False
+            or requested.get("interrupt_response", True)
         ),
     )
 
