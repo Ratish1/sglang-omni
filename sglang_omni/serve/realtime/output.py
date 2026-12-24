@@ -1,5 +1,6 @@
 """Transport independent outputs from realtime interaction adapters."""
 
+import json
 from dataclasses import dataclass
 from typing import Literal
 
@@ -206,12 +207,14 @@ class ResponseWriter:
         self.item_id = ""
         self.text = ""
         self.has_audio = reply_format.has_audio
+        self.call_count = 0
 
     def start(self, response_id: str, item_id: str) -> ResponseStarted:
         self.response_id = response_id
         self.item_id = item_id
         self.text = ""
         self.has_audio = self.reply_format.has_audio
+        self.call_count = 0
         return ResponseStarted(response_id)
 
     def write_text(self, text: str) -> TextDelta:
@@ -221,6 +224,20 @@ class ResponseWriter:
     def write_audio(self, pcm: bytes) -> AudioDelta:
         self.has_audio = True
         return AudioDelta(self.response_id, self.item_id, pcm)
+
+    def write_call(
+        self, call_id: str, name: str, arguments: dict[str, object]
+    ) -> FunctionCallFinished:
+        # note (cuzmi): The message is the response's first output item and its calls follow it.
+        self.call_count += 1
+        return FunctionCallFinished(
+            self.response_id,
+            item_id=f"{self.response_id}-function-call-{self.call_count}",
+            output_index=self.call_count,
+            call_id=call_id,
+            name=name,
+            arguments=json.dumps(arguments),
+        )
 
     def finish(self, status: ResponseStatus, reason: str) -> list[OutputEvent]:
         """Close the response: its whole text when its producer has words, the end of its audio when it has any, and its end with status and reason."""

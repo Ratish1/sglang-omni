@@ -39,6 +39,7 @@ from sglang_omni.proto.streams import (
     TURN_STARTED,
     YIELD_OUTPUT,
 )
+from sglang_omni.proto.tools import ToolResponse
 from sglang_omni.serve.realtime.control import (
     Closed,
     ControlEvent,
@@ -2791,9 +2792,9 @@ async def test_ordered_tool_input_skips_cancelled_result_without_separate_eos(
     answers: list[tuple[str, str]] = []
 
     class OrderedAdapter(GatedAdapter):
-        async def answer_call(self, call_id: str, output: str) -> None:
+        async def answer_call(self, result: ToolResponse) -> None:
             assert len(self.units) == 2
-            answers.append((call_id, output))
+            answers.append((result.id, result.response))
 
     adapter = OrderedAdapter([])
     async with open_runtime(
@@ -2841,8 +2842,8 @@ async def test_an_ordered_answer_goes_before_the_unit_still_filling_up(
             )
             return await super().process(unit)
 
-        async def answer_call(self, call_id: str, output: str) -> None:
-            taken.append(output)
+        async def answer_call(self, result: ToolResponse) -> None:
+            taken.append(result.response)
 
     adapter = OrderedAdapter([])
     async with open_runtime(
@@ -2881,11 +2882,11 @@ async def test_a_call_is_answered_once_with_an_output_a_model_can_take(
     is_ordered: bool,
 ) -> None:
     """A refused answer leaves its call open; where answers are ordered the call is looked at first."""
-    answers: list[tuple[str, str]] = []
+    answers: list[ToolResponse] = []
 
     class CallingAdapter(GatedAdapter):
-        async def answer_call(self, call_id: str, output: str) -> None:
-            answers.append((call_id, output))
+        async def answer_call(self, result: ToolResponse) -> None:
+            answers.append(result)
 
     capabilities = Capabilities(
         ordered_tool_inputs=is_ordered, function_names=("lookup",)
@@ -2910,7 +2911,7 @@ async def test_a_call_is_answered_once_with_an_output_a_model_can_take(
         ("invalid_request", param)
         for param in ("item.call_id", "item.output", "item.output", twice_wrong)
     ]
-    assert answers == [("call", "Sunny.")]
+    assert answers == [ToolResponse(id="call", name="lookup", response="Sunny.")]
 
 
 @pytest.mark.asyncio
@@ -2919,8 +2920,8 @@ async def test_unordered_tool_result_after_input_end() -> None:
     answers: list[tuple[str, str]] = []
 
     class DirectAdapter(GatedAdapter):
-        async def answer_call(self, call_id: str, output: str) -> None:
-            answers.append((call_id, output))
+        async def answer_call(self, result: ToolResponse) -> None:
+            answers.append((result.id, result.response))
 
     adapter = DirectAdapter([])
     capabilities = Capabilities(function_names=("lookup",))

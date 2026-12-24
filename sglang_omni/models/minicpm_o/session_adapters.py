@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """MiniCPM-o unit conversion for the shared session runtime."""
 
-import json
 import logging
 from array import array
 from dataclasses import dataclass, field, replace
@@ -30,7 +29,7 @@ from sglang_omni.models.minicpm_o.native_config import (
     MiniCPMODuplexSampling,
     MiniCPMODuplexWindow,
 )
-from sglang_omni.models.minicpm_o.routing import DELEGATE_FUNCTION_NAME, THINKER_STAGE
+from sglang_omni.models.minicpm_o.routing import DELEGATE_FUNCTION_NAME
 from sglang_omni.models.minicpm_o.special_tokens import (
     DELEGATE_SPECIAL_TOKENS,
     REQUIRED_SPECIAL_TOKENS,
@@ -65,7 +64,7 @@ from sglang_omni.proto.streams import (
     control_type,
     session_control,
 )
-from sglang_omni.proto.tools import ToolResponse, tool_response_chunk, tool_responses_of
+from sglang_omni.proto.tools import tool_responses_of
 from sglang_omni.scheduling.sglang_backend.ar_session import (
     ARSessionAdapter,
     ARSessionPreparation,
@@ -76,11 +75,7 @@ from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
     runtime_limits_for_pipeline,
 )
-from sglang_omni.serve.realtime.output import (
-    FunctionCallFinished,
-    OutputEvent,
-    ReplyFormat,
-)
+from sglang_omni.serve.realtime.output import ReplyFormat
 from sglang_omni.serve.realtime.schema import SessionConfiguration
 from sglang_omni.serve.realtime.session_bridge import SessionBridge
 from sglang_omni.serve.realtime.types import Capabilities, Unit, samples_to_ms
@@ -747,7 +742,7 @@ def build_session_request(
 
 
 class RealtimeAdapter(SessionBridge):
-    """The bridge with what a native duplex reply needs beside its turns: the record of the units the client was given, which a stop and a truncate cut by, the tail after the input's end and the ids of the model's calls."""
+    """The bridge with what a native duplex reply needs beside its turns: the record of the units the client was given, which a stop and a truncate cut by, and the tail after the input's end."""
 
     def __init__(
         self,
@@ -756,11 +751,6 @@ class RealtimeAdapter(SessionBridge):
         limits: SessionLimits,
     ) -> None:
         self.reply: Reply | None = None
-        # The calls the client was given in this session.
-        self.call_serial = 0
-        # The response the latest call belongs to, and its calls so far.
-        self.call_response_id: str | None = None
-        self.call_count = 0
         self.tail_cap_reached = False
         super().__init__(
             client,
@@ -826,32 +816,6 @@ class RealtimeAdapter(SessionBridge):
             reply.delivered_units[-1] = replace(latest, is_partial=False)
         else:
             pass
-
-    def on_voice_unit(self, output: OutputChunk) -> list[OutputEvent]:
-        """The unit's words and audio, then each task it hands to the client: a call item of the reply, answered by its call id."""
-        events = super().on_voice_unit(output)
-        response_id = self.response.response_id
-        if self.call_response_id != response_id:
-            self.call_response_id, self.call_count = response_id, 0
-        else:
-            pass
-        for call in output.payload["calls"]:
-            assert response_id is not None
-            call_id = f"{output.session_identity.id}-call-{self.call_serial}"
-            self.call_serial += 1
-            self.call_count += 1
-            events.append(
-                FunctionCallFinished(
-                    response_id,
-                    item_id=f"{response_id}-function-call-{self.call_count}",
-                    # note (cuzmi): The message is the response's first output item and its calls follow it.
-                    output_index=self.call_count,
-                    call_id=call_id,
-                    name=call["name"],
-                    arguments=json.dumps(call["arguments"]),
-                )
-            )
-        return events
 
     async def finish_tail(self, last_unit: Unit, max_tail_units: int) -> None:
         """Feed bounded silence so the reply can end without more client audio."""
@@ -970,22 +934,6 @@ class RealtimeAdapter(SessionBridge):
                     keep_through_unit=keep_through_unit,
                 ),
             )
-
-    async def answer_call(self, call_id: str, output: str) -> None:
-        """Hand the thinker the result of a call the model made; the model reads it at its next idle unit, so a reply it is speaking goes on."""
-        assert self.session_identity is not None
-        await self.client.control_session(
-            self.session_identity,
-            tool_response_chunk(
-                [
-                    ToolResponse(
-                        id=call_id, name=DELEGATE_FUNCTION_NAME, response=output
-                    )
-                ],
-                None,
-            ),
-            stages=[THINKER_STAGE],
-        )
 
 
 def build_realtime_deployment(

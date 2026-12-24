@@ -62,6 +62,7 @@ from sglang_omni.proto.streams import (
     SessionPorts,
     session_control,
 )
+from sglang_omni.proto.tools import ToolResponse, tool_response_chunk
 from sglang_omni.serve.realtime.constants import CLOSE_REASON_INTERNAL
 from sglang_omni.serve.realtime.output import (
     AudioCommitted,
@@ -293,6 +294,7 @@ class SessionBridge(InteractionAdapter):
         # For each commit of the client that no turn has come back for: whether it had audio.
         self.client_commits: deque[bool] = deque()
         self.turn_count = 0
+        self.call_count = 0
         self.response = ResponseWriter(reply_format)
         self.response_turn: int | None = None
         # note (Haoling Pu): a truncate still cuts the last ended response until the next reply starts.
@@ -433,6 +435,13 @@ class SessionBridge(InteractionAdapter):
             raise ProtocolError(
                 "item_not_found", f"assistant item {item_id!r} was not found", "item_id"
             )
+
+    async def answer_call(self, result: ToolResponse) -> None:
+        """Hand the model the result of a call it made at once; it reads it at its next idle unit, so a reply it is speaking goes on."""
+        assert self.session_identity is not None
+        await self.client.control_session(
+            self.session_identity, tool_response_chunk([result], None)
+        )
 
     async def commit(self) -> None:
         self.client_commits.append(self.has_audio_to_commit)
@@ -609,9 +618,10 @@ class SessionBridge(InteractionAdapter):
         return events
 
     def on_voice_unit(self, output: OutputChunk) -> list[OutputEvent]:
-        """What a native model says in one unit: its words, then their audio; a silent unit says nothing."""
+        """What a native model says in one unit: its words, their audio, then each function it asks the client to run; a silent unit says nothing."""
         text, pcm = output.payload["text"], output.payload["pcm"]
-        events = self.start_response(output) if text or pcm else []
+        calls = output.payload.get("calls", [])
+        events = self.start_response(output) if text or pcm or calls else []
         if text:
             events.append(self.response.write_text(text))
         else:
@@ -620,6 +630,12 @@ class SessionBridge(InteractionAdapter):
             events.append(self.response.write_audio(pcm))
         else:
             pass
+        for call in calls:
+            call_id = f"{output.session_identity.id}-call-{self.call_count}"
+            self.call_count += 1
+            events.append(
+                self.response.write_call(call_id, call["name"], call["arguments"])
+            )
         return events
 
     def on_audio(self, output: OutputChunk) -> list[OutputEvent]:

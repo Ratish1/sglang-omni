@@ -886,15 +886,9 @@ CALL_ID = "session-call-0"
 TASK = "weather in Nanjing"
 
 
-def answer_of(call_id: str, output: str) -> tuple[TimedChunk, list[str], bool]:
-    """The control an answer to call_id sends: the output, to the thinker alone, in no turn, so no stop cancels it."""
-    return (
-        tool_response_chunk(
-            [ToolResponse(id=call_id, name="delegate", response=output)], None
-        ),
-        ["thinker"],
-        False,
-    )
+WEATHER = ToolResponse(id=CALL_ID, name="delegate", response="Sunny.")
+# In no turn, so no stop cancels it.
+WEATHER_CONTROL = (tool_response_chunk([WEATHER], None), None, False)
 
 
 @pytest.mark.asyncio
@@ -904,13 +898,13 @@ async def test_an_answer_goes_to_the_thinker_under_the_call_the_client_was_given
     coordinator = VoiceCoordinator()
     adapter, events = await open_adapter(coordinator)
     await run_unit(adapter, coordinator, 0, 1, voice(HEARD_PCM, delegates=(TASK,)))
-    await adapter.answer_call(CALL_ID, "Sunny.")
+    await adapter.answer_call(WEATHER)
     await adapter.close()
 
     assert [
         event.call_id for event in events if isinstance(event, FunctionCallFinished)
     ] == [CALL_ID]
-    assert coordinator.controlled == [answer_of(CALL_ID, "Sunny.")]
+    assert coordinator.controlled == [WEATHER_CONTROL]
 
 
 def test_a_unit_holds_every_frame_the_client_is_granted_at_its_largest() -> None:
@@ -1190,10 +1184,10 @@ async def test_partial_audio_preserves_final_delegate_call() -> None:
         assert [
             event.call_id for event in events if isinstance(event, FunctionCallFinished)
         ] == [CALL_ID]
-        await adapter.answer_call(CALL_ID, "Sunny.")
+        await adapter.answer_call(WEATHER)
         await adapter.cancel()
         assert coordinator.controlled == [
-            answer_of(CALL_ID, "Sunny."),
+            WEATHER_CONTROL,
             interrupt_of_turn_1(0),
         ]
     finally:

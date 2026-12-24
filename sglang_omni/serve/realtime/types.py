@@ -17,6 +17,7 @@ from sglang_omni.proto.session import (
     DEFAULT_SESSION_UPDATE_TIMEOUT_S,
 )
 from sglang_omni.proto.streams import PluginPort
+from sglang_omni.proto.tools import ToolResponse
 from sglang_omni.serve.realtime.constants import (
     CLOSE_REASON_CONTEXT_LIMIT,
     CLOSE_REASON_INTERNAL,
@@ -369,7 +370,7 @@ class InteractionAdapter:
     async def truncate(self, item_id: str, audio_end_ms: float) -> None:
         raise ProtocolError("not_supported", "this session does not truncate responses")
 
-    async def answer_call(self, call_id: str, output: str) -> None:
+    async def answer_call(self, result: ToolResponse) -> None:
         raise ProtocolError("not_supported", "this session makes no function calls")
 
     async def commit(self) -> None:

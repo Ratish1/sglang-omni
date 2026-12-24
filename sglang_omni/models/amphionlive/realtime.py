@@ -47,6 +47,7 @@ from sglang_omni.models.amphionlive.talker_utils import (
 )
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import OutputChunk, SessionLimits, TimedChunk
+from sglang_omni.proto.tools import ToolResponse
 from sglang_omni.serve.realtime.adapters import CoordinatorAdapter
 from sglang_omni.serve.realtime.manager import (
     RealtimeDeployment,
@@ -268,10 +269,12 @@ class AmphionLiveRealtimeAdapter(CoordinatorAdapter):
         )
         self.next_input_sequence += 1
 
-    async def answer_call(self, call_id: str, output: str) -> None:
+    async def answer_call(self, result: ToolResponse) -> None:
         async with self.input_lock:
             self.output_converter.tool_output_rejected = False
-            await self.insert_message({"role": "tool", "text": output, "spoken": None})
+            await self.insert_message(
+                {"role": "tool", "text": result.response, "spoken": None}
+            )
             if self.output_converter.tool_output_rejected:
                 raise ProtocolError(
                     "invalid_request",

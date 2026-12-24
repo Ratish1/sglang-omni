@@ -20,6 +20,7 @@ from sglang_omni.profiler.duplex_events import (
     SessionUnitReadyObservation,
     capture_session_unit_ready,
 )
+from sglang_omni.proto.tools import ToolResponse
 from sglang_omni.serve.realtime.constants import (
     CLOSE_REASON_CLEANUP_TIMEOUT,
     CLOSE_REASON_CLIENT_CLOSED,
@@ -113,7 +114,8 @@ class SessionRuntime:
         self.unit_bytes = capabilities.native_unit_bytes
         self.input_queue = InputQueue()
         # The function calls the client was given and has not answered.
-        self.open_call_ids: set[str] = set()
+        # The function of each call the client was given and has not answered, by call id.
+        self.open_calls: dict[str, str] = {}
         self.pending_frames: dict[int, list[tuple[float, bytes]]] = {}
         self.ready_observations: dict[int, SessionUnitReadyObservation] | None = None
         self.next_unit_index = 0
@@ -254,7 +256,7 @@ class SessionRuntime:
                 )
             )
             if isinstance(event, FunctionCallFinished):
-                self.open_call_ids.add(event.call_id)
+                self.open_calls[event.call_id] = event.name
             else:
                 pass
             self.output_buffer.emit(event, unit, modalities)
@@ -266,15 +268,18 @@ class SessionRuntime:
         else:
             pass
 
-    def require_open_call(self, call_id: str) -> None:
-        if call_id not in self.open_call_ids:
+    def call_result(self, call_id: str, output: str) -> ToolResponse:
+        """The client's result as the result of the call it names."""
+        if call_id not in self.open_calls:
             raise ProtocolError(
                 "invalid_request",
                 "call_id names no function call awaiting output",
                 "item.call_id",
             )
         else:
-            pass
+            return ToolResponse(
+                id=call_id, name=self.open_calls[call_id], response=output
+            )
 
     async def update(self, patch: object, event_id: str) -> None:
         async with self.command_lock:
@@ -603,9 +608,9 @@ class SessionRuntime:
                 )
             else:
                 check_call_output(output)
-                self.require_open_call(call_id)
-                self.open_call_ids.remove(call_id)
-                await self.adapter.answer_call(call_id, output)
+                result = self.call_result(call_id, output)
+                del self.open_calls[call_id]
+                await self.adapter.answer_call(result)
                 self.mark_activity()
                 return
         await answer.completion
@@ -845,15 +850,13 @@ class SessionRuntime:
                             await self.adapter.commit()
                         else:
                             try:
-                                self.require_open_call(answer.call_id)
+                                result = self.call_result(answer.call_id, answer.output)
                                 check_call_output(answer.output)
-                                await self.adapter.answer_call(
-                                    answer.call_id, answer.output
-                                )
+                                await self.adapter.answer_call(result)
                             except ProtocolError as exc:
                                 answer.finish(exc)
                             else:
-                                self.open_call_ids.remove(answer.call_id)
+                                del self.open_calls[answer.call_id]
                                 answer.finish()
                             self.input_queue.pop()
                     finally:

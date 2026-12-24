@@ -38,6 +38,7 @@ from sglang_omni.proto.session import (
     SessionLimits,
     TimedChunk,
 )
+from sglang_omni.proto.tools import ToolResponse
 from sglang_omni.serve.realtime.output import (
     AudioDelta,
     FunctionCallFinished,
@@ -167,11 +168,15 @@ class LiveSession:
             if isinstance(event, AudioDelta)
         ]
 
-    def latest_call_id(self) -> str:
-        return next(
-            event.call_id
+    async def answer(self, output: str) -> None:
+        """Answer the latest call the client was given."""
+        call = next(
+            event
             for event, _ in reversed(self.events)
             if isinstance(event, FunctionCallFinished)
+        )
+        await self.adapter.answer_call(
+            ToolResponse(id=call.call_id, name=call.name, response=output)
         )
 
 
@@ -214,7 +219,7 @@ async def test_speech_that_comes_after_its_unit_is_done_names_that_unit(tmp_path
     async with live_session(tmp_path) as session:
         await session.hear()
         await session.pipeline.speak(0, tool_calls=[WEATHER_CALL])
-        await session.adapter.answer_call(session.latest_call_id(), "18 degrees")
+        await session.answer("18 degrees")
         await session.hear(3)
 
         await session.pipeline.speak(
@@ -230,11 +235,10 @@ async def test_a_result_the_thinker_has_no_room_for_leaves_its_call_open(tmp_pat
     async with live_session(tmp_path) as session:
         await session.hear()
         await session.pipeline.speak(0, tool_calls=[WEATHER_CALL])
-        call_id = session.latest_call_id()
 
         session.pipeline.has_room = False
         with pytest.raises(ProtocolError, match="exceeds remaining context"):
-            await session.adapter.answer_call(call_id, "a long report")
+            await session.answer("a long report")
 
         session.pipeline.has_room = True
-        await session.adapter.answer_call(call_id, "18 degrees")
+        await session.answer("18 degrees")
