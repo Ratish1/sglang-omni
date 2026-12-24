@@ -324,17 +324,20 @@ class MagentaRT3Hooks(BatchedSessionHooks):
             state.reply.open(
                 append.context.emit, SESSION_REPLY_TURN, start_ms, append.chunk.seq
             )
-            append.context.emit(
-                TimedChunk(
-                    AUDIO,
-                    start_ms,
-                    duration_ms,
-                    append.chunk.seq,
-                    samples.astype("<i2").tobytes(),
-                    format=chunk_format,
-                    eos=append.chunk.eos,
+            if sample_count:
+                append.context.emit(
+                    TimedChunk(
+                        AUDIO,
+                        start_ms,
+                        duration_ms,
+                        append.chunk.seq,
+                        samples.astype("<i2").tobytes(),
+                        format=chunk_format,
+                        eos=append.chunk.eos,
+                    )
                 )
-            )
+            else:
+                pass
             if append.chunk.eos:
                 state.reply.end(
                     append.context.emit,

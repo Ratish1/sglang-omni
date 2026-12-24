@@ -153,10 +153,10 @@ def test_output_answers_every_input_frame_once_the_end_flushes_the_encoder(hooks
     stereo = stereo_session.output(PCM16_STEREO)
     mono = mono_session.output(PCM16)
     assert mono_session.output(PCM16_STEREO) == stereo_session.output(PCM16) == []
-    assert [len(unit) for unit in stereo] == [0] + [2 * FRAME_SAMPLES] * 4
-    assert [len(unit) for unit in mono] == [0] + [FRAME_SAMPLES] * 4
-    assert not stereo[1].any()
-    assert np.concatenate(stereo[2:]).any()
+    assert [len(unit) for unit in stereo] == [2 * FRAME_SAMPLES] * 4
+    assert [len(unit) for unit in mono] == [FRAME_SAMPLES] * 4
+    assert not stereo[0].any()
+    assert np.concatenate(stereo[1:]).any()
     for stereo_unit, mono_unit in zip(stereo, mono):
         pairs = stereo_unit.reshape(-1, 2).astype(np.int32)
         assert np.array_equal(mono_unit, np.floor_divide(pairs.sum(axis=1), 2))
@@ -166,7 +166,7 @@ def test_output_answers_every_input_frame_once_the_end_flushes_the_encoder(hooks
             for chunk in session.emitted
             if chunk.format != SESSION_CONTROL
         ]
-        assert starts == [0.0, 0.0, 40.0, 80.0, 120.0]
+        assert starts == [0.0, 40.0, 80.0, 120.0]
 
 
 def test_stereo_input_reaches_the_encoder_per_channel(hooks, monkeypatch):
@@ -273,7 +273,7 @@ def test_bad_audio_or_controls_fail_only_their_session(hooks):
         broken.configure({"top_k": 0})
     generate.append_batch([healthy.ingest_unit(bytes(FRAME_SAMPLES * 2))])
     generate.append_batch([healthy.ingest_unit(bytes(FRAME_SAMPLES * 2))])
-    assert [len(unit) for unit in healthy.output(PCM16)] == [0, FRAME_SAMPLES]
+    assert [len(unit) for unit in healthy.output(PCM16)] == [FRAME_SAMPLES]
 
 
 def test_an_empty_end_of_input_emits_the_flushed_last_answer(hooks):

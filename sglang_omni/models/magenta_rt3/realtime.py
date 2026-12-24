@@ -22,7 +22,7 @@ from sglang_omni.models.magenta_rt3.session_hooks import (
     session_control_request,
 )
 from sglang_omni.proto.request import OmniRequest
-from sglang_omni.proto.session import OutputChunk, SessionLimits
+from sglang_omni.proto.session import SessionLimits
 from sglang_omni.proto.streams import (
     CONFIGURE,
     PCM16,
@@ -110,10 +110,6 @@ class MagentaRT3RealtimeAdapter(SessionBridge):
                 has_audio=True,
             ),
         )
-
-    def on_audio(self, output: OutputChunk) -> list[OutputEvent]:
-        """A frame with no samples sends no delta."""
-        return super().on_audio(output) if output.payload else []
 
     def build_session_request(self, session: SessionConfiguration) -> OmniRequest:
         """The session's controls and output channel count, plus its reference audio as an audio style prompt."""
