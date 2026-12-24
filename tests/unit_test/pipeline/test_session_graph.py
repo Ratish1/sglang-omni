@@ -2265,6 +2265,35 @@ async def test_multiple_confirmed_groups_fence_older_reply_until_newer_origin_op
 
 
 @pytest.mark.asyncio
+async def test_a_reply_older_than_what_the_user_said_stops_though_the_user_speaks_again():
+    runner = NodeOutputsRunner([])
+    graph, dialog = output_control_runtime(runner)
+    boundary, transcript = attach_tentative_barge_in_sources(runner, graph)
+    notifications: list[TimedChunk] = []
+    graph.playback.send_output_control = notifications.append
+
+    runner.emit_session_output(
+        boundary, "start-1", 0, control_chunk(SPEECH_STARTED, **{SPEECH_ID: 1})
+    )
+    runner.emit_session_output(
+        transcript, "confirmed-final", 1, automatic_final([1], "Question")
+    )
+    runner.emit_session_output(
+        boundary, "start-2", 2, control_chunk(SPEECH_STARTED, **{SPEECH_ID: 2})
+    )
+
+    runner.emit_session_output(
+        dialog, "delayed-older-reply", 3, messages_chunk([], 1, origin_group_id=0)
+    )
+    runner.emit_session_output(transcript, "empty-final", 4, automatic_final([2], ""))
+
+    assert [(control_type(event), event.turn) for event in notifications] == [
+        (INTERRUPT, 1)
+    ]
+    assert graph.playback.active_reply_turn is None
+
+
+@pytest.mark.asyncio
 async def test_automatic_speech_recovery_metadata_is_isolated_by_owner():
     runner = NodeOutputsRunner([])
     graph, dialog = output_control_runtime(runner)
