@@ -619,6 +619,14 @@ class SessionRuntime:
                 return
         await answer.completion
 
+    async def say(self, text: str) -> None:
+        """Have the session speak the text verbatim."""
+        async with self.command_lock:
+            self.require_open()
+            assert self.adapter is not None
+            await self.adapter.say(text)
+            self.mark_activity()
+
     async def commit(self) -> None:
         """End the user's turn where the client says it ends, after the audio appended before it."""
         async with self.command_lock:

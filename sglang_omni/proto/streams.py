@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -288,6 +288,10 @@ class SessionPorts:
     opens_with_unit: bool = False
     # note (ratish): The model's history is cut by whole units, so a stop and a truncate name the last unit to keep. The connection then records the units of the latest reply, which would grow without end for a model whose session is one reply.
     cuts_by_unit: bool = False
+    # note (BKtensor): Raises ValueError for the settings of a CONFIGURE control the Session's nodes would refuse, so the realtime endpoint can answer the client instead of sending them on.
+    settings_check: Callable[[Mapping[str, object]], None] | None = field(
+        default=None, compare=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         audio_ports = [port for port in self.input if isinstance(port, AudioPort)]
@@ -332,6 +336,7 @@ class SessionPorts:
             ),
             controls=self.controls | node.controls,
             hot_settings=self.hot_settings | node.hot_settings,
+            settings_check=self.settings_check or node.settings_check,
             sampling_parameters=self.sampling_parameters
             + tuple(
                 parameter
